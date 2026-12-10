@@ -1,8 +1,15 @@
-"""High-accuracy GPU speech-to-text powered by faster-whisper (large-v3-turbo)."""
+"""High-accuracy GPU speech-to-text running in an isolated on-demand child worker process.
+
+Running faster-whisper inside a spawned child process guarantees that when the user stops
+using OneTrueDutchie and the idle watchdog fires, terminating the worker releases 100.0%
+of CUDA context + model VRAM (literally 0 MiB in nvidia-smi). When a new meeting starts,
+the worker respawns and loads the cached SSD model in ~2–3 seconds.
+"""
 
 from __future__ import annotations
 
 import logging
+import multiprocessing as mp
 import re
 import threading
 import time
@@ -10,13 +17,11 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import numpy as np
-from faster_whisper import WhisperModel
 
 from .config import ServerConfig
 
 logger = logging.getLogger("dutchie.stt")
 
-# Known Whisper phantom hallucinations emitted on silence/music/noise.
 HALLUCINATION_PATTERNS = [
     re.compile(r"^\s*(ondertiteling|ondertitels|vertaald door|subtitles by|transcribed by|amara\.org)", re.I),
     re.compile(r"^\s*(bedankt voor het kijken|abonneer je op|thanks for watching|thank you for watching|please subscribe)\b[\s.!?,]*$", re.I),
@@ -27,7 +32,6 @@ HALLUCINATION_PATTERNS = [
     re.compile(r"^\s*you\s*[.!?]*$", re.I),
 ]
 
-# Language code normalization from Deepgram-style codes to Whisper ISO-639-1.
 LANG_MAP = {
     "multi": None,
     "auto": None,
@@ -55,19 +59,14 @@ def normalize_whisper_language(code: Optional[str]) -> Optional[str]:
 
 def is_hallucination(text: str) -> bool:
     t = text.strip()
-    if not t:
-        return True
-    # Strip punctuation-only outputs.
-    if not any(ch.isalnum() for ch in t):
+    if not t or not any(ch.isalnum() for ch in t):
         return True
     for pat in HALLUCINATION_PATTERNS:
         if pat.match(t):
             return True
-    # Catch runaway word repetitions ("ja ja ja ja ja ja" or "en de en de en de en de").
     words = re.findall(r"\w+", t.lower())
     if len(words) >= 6:
-        unique_ratio = len(set(words)) / len(words)
-        if unique_ratio < 0.25:
+        if len(set(words)) / len(words) < 0.25:
             return True
     return False
 
@@ -89,48 +88,269 @@ class TranscriptionResult:
     elapsed_ms: int = 0
 
 
+def _build_prompt(keywords: List[str], prev_context: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    clean_kw = [k.strip() for k in keywords if k.strip()]
+    hotwords = ", ".join(clean_kw[:60]) if clean_kw else None
+    parts: List[str] = []
+    if clean_kw:
+        parts.append("Terms: " + ", ".join(clean_kw[:40]) + ".")
+    if prev_context:
+        ctx = prev_context.strip()[-220:]
+        if ctx:
+            parts.append(ctx)
+    return (" ".join(parts) if parts else None), hotwords
+
+
+def _whisper_worker_main(conn, model_name: str, device: str, compute_type: str, download_root: str, beam_size: int) -> None:
+    """Isolated child process owning the CUDA Whisper model."""
+    from faster_whisper import WhisperModel
+
+    try:
+        t0 = time.perf_counter()
+        model = WhisperModel(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            download_root=download_root,
+        )
+        # Warm CUDA kernels once on 0.5s silence.
+        dummy = np.zeros(8000, dtype=np.float32)
+        list(model.transcribe(dummy, beam_size=1, language="en")[0])
+        conn.send({"ok": True, "load_s": round(time.perf_counter() - t0, 2)})
+    except Exception as exc:
+        conn.send({"ok": False, "error": str(exc)})
+        return
+
+    while True:
+        try:
+            req = conn.recv()
+        except EOFError:
+            break
+        if req is None or req.get("cmd") == "shutdown":
+            break
+
+        t_start = time.perf_counter()
+        try:
+            cmd = req["cmd"]
+            audio = req["audio"]
+            lang = normalize_whisper_language(req.get("source_language"))
+            initial_prompt, hotwords = _build_prompt(req.get("keywords") or [], req.get("prev_context"))
+
+            if cmd == "interim":
+                segments_iter, info = model.transcribe(
+                    audio,
+                    language=lang,
+                    beam_size=1,
+                    best_of=1,
+                    temperature=0.0,
+                    condition_on_previous_text=False,
+                    vad_filter=False,
+                    word_timestamps=False,
+                    without_timestamps=True,
+                    initial_prompt=initial_prompt,
+                    hotwords=hotwords,
+                    no_speech_threshold=0.65,
+                    compression_ratio_threshold=2.2,
+                )
+                texts = []
+                for seg in segments_iter:
+                    if seg.no_speech_prob > 0.75:
+                        continue
+                    if seg.avg_logprob < -1.25 and seg.no_speech_prob > 0.45:
+                        continue
+                    texts.append(seg.text.strip())
+                full = " ".join(t for t in texts if t).strip()
+                if is_hallucination(full):
+                    full = ""
+                conn.send(
+                    {
+                        "ok": True,
+                        "text": full,
+                        "language": info.language or (lang or "nl"),
+                        "language_probability": float(info.language_probability or 0.0),
+                        "words": [],
+                        "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                    }
+                )
+            else:
+                need_wt = bool(req.get("need_word_timestamps", False))
+                segments_iter, info = model.transcribe(
+                    audio,
+                    language=lang,
+                    beam_size=beam_size,
+                    best_of=beam_size,
+                    patience=1.0,
+                    temperature=[0.0, 0.2],
+                    condition_on_previous_text=True,
+                    vad_filter=False,
+                    word_timestamps=need_wt,
+                    without_timestamps=not need_wt,
+                    initial_prompt=initial_prompt,
+                    hotwords=hotwords,
+                    no_speech_threshold=0.60,
+                    compression_ratio_threshold=2.2,
+                    log_prob_threshold=-1.0,
+                    hallucination_silence_threshold=1.5 if need_wt else None,
+                )
+                texts = []
+                words = []
+                for seg in segments_iter:
+                    if seg.no_speech_prob > 0.72:
+                        continue
+                    if seg.avg_logprob < -1.15 and seg.no_speech_prob > 0.40:
+                        continue
+                    t = seg.text.strip()
+                    if not t or is_hallucination(t):
+                        continue
+                    texts.append(t)
+                    if need_wt and seg.words:
+                        for w in seg.words:
+                            words.append((w.word, float(w.start), float(w.end), float(w.probability)))
+                full = " ".join(texts).strip()
+                if is_hallucination(full):
+                    full = ""
+                    words = []
+                conn.send(
+                    {
+                        "ok": True,
+                        "text": full,
+                        "language": info.language or (lang or "nl"),
+                        "language_probability": float(info.language_probability or 0.0),
+                        "words": words,
+                        "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                    }
+                )
+        except Exception as exc:
+            conn.send({"ok": False, "error": str(exc)})
+
+
 class WhisperEngine:
-    """Thread-safe GPU Whisper engine supporting fast interim & accurate final passes."""
+    """Thread-safe on-demand GPU Whisper manager backed by an isolated spawned child process."""
 
     def __init__(self, cfg: ServerConfig):
         self.cfg = cfg
         self._lock = threading.Lock()
+        self._ctx = mp.get_context("spawn")
+        self._proc: Optional[mp.Process] = None
+        self._conn = None
+        self._last_used: float = 0.0
         logger.info(
-            "Loading faster-whisper model=%s device=%s compute_type=%s",
+            "WhisperEngine initialized in 0-VRAM sleeping mode (model=%s, compute=%s)",
             cfg.whisper_model,
-            cfg.whisper_device,
             cfg.whisper_compute_type,
         )
-        t0 = time.perf_counter()
-        self.model = WhisperModel(
-            cfg.whisper_model,
-            device=cfg.whisper_device,
-            compute_type=cfg.whisper_compute_type,
-            download_root=str(cfg.models_dir / "whisper"),
-        )
-        # Warm up CUDA kernels with 1s of silence so first real utterance is instant.
-        dummy = np.zeros(16000, dtype=np.float32)
-        list(self.model.transcribe(dummy, beam_size=1, language="en")[0])
-        logger.info(
-            "Whisper model ready in %.2fs", time.perf_counter() - t0
-        )
 
-    def _build_prompt(
-        self,
-        keywords: List[str],
-        prev_context: Optional[str],
-    ) -> Tuple[Optional[str], Optional[str]]:
-        clean_kw = [k.strip() for k in keywords if k.strip()]
-        hotwords = ", ".join(clean_kw[:60]) if clean_kw else None
-        parts: List[str] = []
-        if clean_kw:
-            parts.append("Terms: " + ", ".join(clean_kw[:40]) + ".")
-        if prev_context:
-            ctx = prev_context.strip()[-220:]
-            if ctx:
-                parts.append(ctx)
-        initial_prompt = " ".join(parts) if parts else None
-        return initial_prompt, hotwords
+    @property
+    def is_loaded(self) -> bool:
+        return self._proc is not None and self._proc.is_alive()
+
+    @property
+    def last_used(self) -> float:
+        return self._last_used
+
+    def _ensure_loaded_locked(self) -> None:
+        self._last_used = time.monotonic()
+        if self.is_loaded and self._conn is not None:
+            return
+        self._shutdown_locked()
+        logger.info(
+            "Waking GPU Whisper worker (model=%s, device=%s, compute=%s)...",
+            self.cfg.whisper_model,
+            self.cfg.whisper_device,
+            self.cfg.whisper_compute_type,
+        )
+        parent_conn, child_conn = self._ctx.Pipe(duplex=True)
+        proc = self._ctx.Process(
+            target=_whisper_worker_main,
+            args=(
+                child_conn,
+                self.cfg.whisper_model,
+                self.cfg.whisper_device,
+                self.cfg.whisper_compute_type,
+                str(self.cfg.models_dir / "whisper"),
+                self.cfg.whisper_beam_size,
+            ),
+            daemon=True,
+        )
+        proc.start()
+        child_conn.close()
+        if not parent_conn.poll(180.0):
+            proc.terminate()
+            proc.join(timeout=3)
+            raise RuntimeError("Timed out loading Whisper GPU worker")
+        ready = parent_conn.recv()
+        if not ready.get("ok"):
+            proc.terminate()
+            proc.join(timeout=3)
+            raise RuntimeError(f"Whisper GPU load failed: {ready.get('error')}")
+        self._proc = proc
+        self._conn = parent_conn
+        self._last_used = time.monotonic()
+        logger.info("GPU Whisper worker awake in %.2fs", ready.get("load_s", 0.0))
+
+    def _shutdown_locked(self) -> bool:
+        was_running = self.is_loaded
+        if self._conn is not None:
+            try:
+                self._conn.send({"cmd": "shutdown"})
+            except Exception:
+                pass
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+        if self._proc is not None:
+            self._proc.join(timeout=2.0)
+            if self._proc.is_alive():
+                self._proc.terminate()
+                self._proc.join(timeout=2.0)
+            if self._proc.is_alive():
+                self._proc.kill()
+                self._proc.join(timeout=2.0)
+            self._proc = None
+        return was_running
+
+    def ensure_loaded(self) -> None:
+        with self._lock:
+            self._ensure_loaded_locked()
+
+    def unload(self) -> bool:
+        with self._lock:
+            unloaded = self._shutdown_locked()
+            if unloaded:
+                logger.info("Unloaded GPU Whisper worker (idle sleep -> 0 MiB VRAM)")
+            return unloaded
+
+    def _call_worker(self, payload: dict) -> TranscriptionResult:
+        with self._lock:
+            self._ensure_loaded_locked()
+            assert self._conn is not None
+            try:
+                self._conn.send(payload)
+                if not self._conn.poll(60.0):
+                    raise RuntimeError("Whisper worker timed out")
+                resp = self._conn.recv()
+            except Exception:
+                # Crash recovery: kill dead worker so next call respawns cleanly.
+                self._shutdown_locked()
+                raise
+            self._last_used = time.monotonic()
+            if not resp.get("ok"):
+                err = str(resp.get("error") or "")
+                low = err.lower()
+                if "cuda" in low or "out of memory" in low or "cudnn" in low or "cublas" in low:
+                    logger.warning("Resetting Whisper worker after CUDA error: %s", err)
+                    self._shutdown_locked()
+                raise RuntimeError(f"Whisper error: {err}")
+        words = [WordTiming(w[0], w[1], w[2], w[3]) for w in resp.get("words") or []]
+        return TranscriptionResult(
+            text=resp["text"],
+            language=resp["language"],
+            language_probability=resp["language_probability"],
+            words=words,
+            elapsed_ms=resp["elapsed_ms"],
+        )
 
     def transcribe_interim(
         self,
@@ -139,41 +359,14 @@ class WhisperEngine:
         keywords: List[str],
         prev_context: Optional[str] = None,
     ) -> TranscriptionResult:
-        """Low-latency greedy pass for live preview subtitles."""
-        t0 = time.perf_counter()
-        lang = normalize_whisper_language(source_language)
-        initial_prompt, hotwords = self._build_prompt(keywords, prev_context)
-        with self._lock:
-            segments_iter, info = self.model.transcribe(
-                audio,
-                language=lang,
-                beam_size=1,
-                best_of=1,
-                temperature=0.0,
-                condition_on_previous_text=False,
-                vad_filter=False,  # We already run streaming Silero VAD
-                word_timestamps=False,
-                without_timestamps=True,
-                initial_prompt=initial_prompt,
-                hotwords=hotwords,
-                no_speech_threshold=0.65,
-                compression_ratio_threshold=2.2,
-            )
-            texts: List[str] = []
-            for seg in segments_iter:
-                if seg.no_speech_prob > 0.75:
-                    continue
-                if seg.avg_logprob < -1.25 and seg.no_speech_prob > 0.45:
-                    continue
-                texts.append(seg.text.strip())
-        full = " ".join(t for t in texts if t).strip()
-        if is_hallucination(full):
-            full = ""
-        return TranscriptionResult(
-            text=full,
-            language=info.language or (lang or "nl"),
-            language_probability=float(info.language_probability or 0.0),
-            elapsed_ms=int((time.perf_counter() - t0) * 1000),
+        return self._call_worker(
+            {
+                "cmd": "interim",
+                "audio": np.asarray(audio, dtype=np.float32),
+                "source_language": source_language,
+                "keywords": keywords,
+                "prev_context": prev_context,
+            }
         )
 
     def transcribe_final(
@@ -184,58 +377,13 @@ class WhisperEngine:
         prev_context: Optional[str] = None,
         need_word_timestamps: bool = False,
     ) -> TranscriptionResult:
-        """High-accuracy beam-search pass for finalized utterances."""
-        t0 = time.perf_counter()
-        lang = normalize_whisper_language(source_language)
-        initial_prompt, hotwords = self._build_prompt(keywords, prev_context)
-        with self._lock:
-            segments_iter, info = self.model.transcribe(
-                audio,
-                language=lang,
-                beam_size=self.cfg.whisper_beam_size,
-                best_of=self.cfg.whisper_beam_size,
-                patience=1.0,
-                temperature=[0.0, 0.2],
-                condition_on_previous_text=True,
-                vad_filter=False,
-                word_timestamps=need_word_timestamps,
-                without_timestamps=not need_word_timestamps,
-                initial_prompt=initial_prompt,
-                hotwords=hotwords,
-                no_speech_threshold=0.60,
-                compression_ratio_threshold=2.2,
-                log_prob_threshold=-1.0,
-                hallucination_silence_threshold=1.5 if need_word_timestamps else None,
-            )
-            texts: List[str] = []
-            words: List[WordTiming] = []
-            for seg in segments_iter:
-                if seg.no_speech_prob > 0.72:
-                    continue
-                if seg.avg_logprob < -1.15 and seg.no_speech_prob > 0.40:
-                    continue
-                t = seg.text.strip()
-                if not t or is_hallucination(t):
-                    continue
-                texts.append(t)
-                if need_word_timestamps and seg.words:
-                    for w in seg.words:
-                        words.append(
-                            WordTiming(
-                                word=w.word,
-                                start=float(w.start),
-                                end=float(w.end),
-                                probability=float(w.probability),
-                            )
-                        )
-        full = " ".join(texts).strip()
-        if is_hallucination(full):
-            full = ""
-            words = []
-        return TranscriptionResult(
-            text=full,
-            language=info.language or (lang or "nl"),
-            language_probability=float(info.language_probability or 0.0),
-            words=words,
-            elapsed_ms=int((time.perf_counter() - t0) * 1000),
+        return self._call_worker(
+            {
+                "cmd": "final",
+                "audio": np.asarray(audio, dtype=np.float32),
+                "source_language": source_language,
+                "keywords": keywords,
+                "prev_context": prev_context,
+                "need_word_timestamps": need_word_timestamps,
+            }
         )

@@ -4,15 +4,16 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey.svg?style=for-the-badge)](#prerequisites)
-[![v1.0.0](https://img.shields.io/badge/Release-v1.0.0-f97316?style=for-the-badge)](#quick-start)
+[![v1.1.0](https://img.shields.io/badge/Release-v1.1.0-f97316?style=for-the-badge)](#quick-start)
 
 Built originally to translate Dutch standups into English — now a complete, privacy-first live meeting copilot running **100% on your own GPU server** over Tailscale (or optionally with cloud providers).
 
 ---
 
-## Highlights (v1.0)
+## Highlights (v1.1)
 
-- **100% Private GPU Processing (`server/`)**: Run **Whisper `large-v3-turbo`**, **WeSpeaker ResNet34-LM**, **Silero VAD v5**, and a local **CUDA LLM (`Qwen3-4B-Instruct-2507` via `llama.cpp`)** on your own NVIDIA GPU server (even a 4 GB VRAM RTX 3050!). Zero cloud APIs, zero per-minute cost, encrypted end-to-end over Tailscale Serve HTTPS + Bearer token.
+- **100% Private GPU Processing (`server/`)**: Run full 32-layer **Whisper `large-v3`**, **WeSpeaker ResNet293-LM**, **Silero VAD v5**, and an on-demand local **CUDA LLM (`Qwen3-4B-Instruct-2507` via `llama.cpp`)** on your own NVIDIA GPU server (fits inside 4 GB VRAM!). Zero cloud APIs, zero per-minute cost, encrypted end-to-end over Tailscale Serve HTTPS + Bearer token.
+- **0 MiB Idle GPU Footprint**: Models load on demand in ~2–3 seconds when you start a meeting or ask a question, and automatically unload back to **0 MiB VRAM** after 3 minutes of inactivity (plus a manual **Free GPU Now** button).
 - **Crisp, Accurate Transcription**:
   - Dual-channel **stereo audio capture** (`Mic` + `System Audio` kept separate) with O(1) glitch-free 40 ms ring buffers, 80 Hz mic high-pass filtering, automatic AirPods/audio-route recovery, and cross-channel echo-bleed suppression.
   - Two-pass GPU streaming: stabilized live previews (`LocalAgreement`) + high-accuracy beam-search finals with custom vocabulary (`hotwords` + prompt context) and Whisper hallucination filtering.
@@ -39,19 +40,17 @@ Built originally to translate Dutch standups into English — now a complete, pr
                                   │ WSS / HTTPS (Tailscale WireGuard + TLS + Bearer)
                                   ▼
 ┌────────────────────────────────────────────────────────────────────┐
-│  Your Private GPU Server (server/docker-compose.yml)               │
-│  ├── dutchie-api (FastAPI + WebSocket, 127.0.0.1:18765)            │
-│  │    ├── Cross-channel Echo-Bleed Suppressor                      │
-│  │    ├── Silero VAD v5 (ONNX CPU, 0 MiB VRAM)                     │
-│  │    ├── faster-whisper large-v3-turbo (CUDA INT8, ~1.15 GB VRAM) │
-│  │    ├── WeSpeaker ResNet34-LM (ONNX CPU, 0 MiB VRAM, SQLite DB)  │
-│  │    └── OpenAI-compatible /v1/chat/completions proxy             │
-│  └── dutchie-llm (llama.cpp server-cuda, internal bridge)          │
-│       └── Qwen3-4B-Instruct-2507 (IQ4_XS + FA + Q4_0 KV, ~1.77 GB) │
+│  Your Private GPU Server (server/docker-compose.yml — 0 MiB idle!) │
+│  └── dutchie-api (FastAPI + WebSocket, 127.0.0.1:18765)            │
+│       ├── Wide-lag Echo-Bleed Suppressor + Semantic Dedup          │
+│       ├── Silero VAD v5 (ONNX CPU, 0 MiB VRAM)                     │
+│       ├── WeSpeaker ResNet293-LM (ONNX CPU, 0 MiB VRAM, AHC + DB)  │
+│       ├── On-demand Whisper large-v3 worker (CUDA INT8, ~1.98 GB)  │
+│       └── On-demand llama-server (Qwen3-4B, 12k ctx, ~1.12 GB)     │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-Fits comfortably inside **4 GB VRAM** (~2.95 GB total, >1 GB headroom) while transcribing in ~200–500 ms and translating live in ~400–900 ms.
+Occupies **0 MiB VRAM** when idle, wakes on demand in ~2–5 s, and fits comfortably inside **4 GB VRAM** (~3.1 GB peak) even during simultaneous Dutch→English transcription and translation.
 
 ---
 

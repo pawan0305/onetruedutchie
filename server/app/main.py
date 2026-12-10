@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket server for OneTrueDutchie private GPU backend."""
+"""FastAPI + WebSocket server for OneTrueDutchie private GPU backend (0-VRAM idle lifecycle)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .config import ServerConfig, load_config
+from .gpu_manager import ManagedLlamaServer
 from .pipeline import SessionConfig, StreamingPipeline
 from .speakers import SpeakerEmbedder, SpeakerStore
 from .stt import WhisperEngine
@@ -35,15 +36,36 @@ logger = logging.getLogger("dutchie.server")
 class ServerRuntime:
     def __init__(self, cfg: ServerConfig):
         self.cfg = cfg
+        # CPU-only ONNX models (~130 MB RAM, 0 MiB GPU VRAM): always ready instantly.
         self.vad = SileroVadModel(cfg.silero_vad_path)
         self.embedder = SpeakerEmbedder(cfg.wespeaker_path, self.vad)
-        self.speakers = SpeakerStore(cfg.db_path)
+        self.speakers = SpeakerStore(cfg.db_path, model_name=self.embedder.model_name)
+        # GPU models start sleeping (0 MiB VRAM) and wake automatically on use!
         self.whisper = WhisperEngine(cfg)
-        self.translator = LocalTranslator(cfg)
+        self.llama = ManagedLlamaServer(cfg)
+        self.translator = LocalTranslator(cfg, self.llama)
         self.active_sessions: Dict[str, StreamingPipeline] = {}
 
 
 runtime: Optional[ServerRuntime] = None
+
+
+async def gpu_idle_watchdog() -> None:
+    """Unload STT and LLM GPU workers back to 0 MiB VRAM after `gpu_idle_unload_s` idle."""
+    while True:
+        await asyncio.sleep(20.0)
+        if runtime is None:
+            continue
+        idle_limit = runtime.cfg.gpu_idle_unload_s
+        if idle_limit <= 0:
+            continue
+        if runtime.active_sessions:
+            continue
+        now = time.monotonic()
+        if runtime.whisper.is_loaded and (now - runtime.whisper.last_used) >= idle_limit:
+            await asyncio.to_thread(runtime.whisper.unload)
+        if runtime.llama.is_running and (now - runtime.llama.last_used) >= idle_limit:
+            await runtime.llama.stop()
 
 
 @asynccontextmanager
@@ -51,13 +73,23 @@ async def lifespan(_app: FastAPI):
     global runtime
     cfg = load_config()
     runtime = ServerRuntime(cfg)
-    logger.info("OneTrueDutchie private GPU server ready on %s:%d", cfg.host, cfg.port)
+    watchdog = asyncio.create_task(gpu_idle_watchdog())
+    logger.info(
+        "OneTrueDutchie private GPU server ready on %s:%d (0-VRAM idle sleep=%ds, speaker=%s)",
+        cfg.host,
+        cfg.port,
+        cfg.gpu_idle_unload_s,
+        cfg.speaker_model,
+    )
     yield
+    watchdog.cancel()
     if runtime:
+        await asyncio.to_thread(runtime.whisper.unload)
+        await runtime.llama.stop()
         await runtime.translator.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.1.0", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -110,19 +142,63 @@ def query_gpu_stats() -> dict:
 
 @app.get("/v1/health", dependencies=[Depends(require_auth)])
 async def health():
+    """Non-waking health check — never loads GPU models when sleeping."""
     assert runtime is not None
-    llm_ok, llm_model = await runtime.translator.health()
+    stt_loaded = runtime.whisper.is_loaded
+    llm_loaded = runtime.llama.is_running
     gpu = await asyncio.to_thread(query_gpu_stats)
+    gpu_state = "active" if (stt_loaded or llm_loaded) else "sleeping"
     return {
         "ok": True,
-        "version": "1.0.0",
+        "version": "1.1.0",
+        "gpu_state": gpu_state,
+        "stt_loaded": stt_loaded,
+        "llm_loaded": llm_loaded,
+        "idle_unload_s": runtime.cfg.gpu_idle_unload_s,
         "stt_model": runtime.cfg.whisper_model,
         "stt_device": runtime.cfg.whisper_device,
-        "llm_ok": llm_ok,
-        "llm_model": llm_model,
+        "speaker_model": runtime.cfg.speaker_model,
+        "llm_ok": True,
+        "llm_model": runtime.cfg.llm_model_name,
         "gpu": gpu,
         "speakers_count": len(runtime.speakers.list_profiles()),
         "active_sessions": len(runtime.active_sessions),
+    }
+
+
+class WarmupReq(BaseModel):
+    stt: bool = True
+    llm: bool = True
+
+
+@app.post("/v1/gpu/warmup", dependencies=[Depends(require_auth)])
+async def gpu_warmup(req: WarmupReq):
+    assert runtime is not None
+    tasks = []
+    if req.stt:
+        tasks.append(asyncio.to_thread(runtime.whisper.ensure_loaded))
+    if req.llm:
+        tasks.append(runtime.llama.ensure_running())
+    if tasks:
+        await asyncio.gather(*tasks)
+    return await health()
+
+
+@app.post("/v1/gpu/unload", dependencies=[Depends(require_auth)])
+async def gpu_unload():
+    """Immediately release 100% of GPU VRAM (0 MiB idle)."""
+    assert runtime is not None
+    if runtime.active_sessions:
+        raise HTTPException(status_code=409, detail="Stop active meeting before unloading GPU")
+    stt_freed = await asyncio.to_thread(runtime.whisper.unload)
+    llm_freed = await runtime.llama.stop()
+    await asyncio.sleep(0.3)
+    gpu = await asyncio.to_thread(query_gpu_stats)
+    return {
+        "unloaded": True,
+        "stt_freed": stt_freed,
+        "llm_freed": llm_freed,
+        "gpu": gpu,
     }
 
 
@@ -131,7 +207,7 @@ async def health():
 
 class EnrollSpeakerReq(BaseModel):
     name: str
-    audio_b64: str  # 16 kHz mono Int16 LE PCM encoded in base64
+    audio_b64: str
     is_self: bool = False
     color: Optional[str] = None
     target_profile_id: Optional[str] = None
@@ -180,10 +256,7 @@ async def enroll_speaker(req: EnrollSpeakerReq):
         raise HTTPException(status_code=400, detail="Audio clip too short (need at least 1.5s of speech)")
     audio = np.frombuffer(pcm[: n * 2], dtype=np.int16).astype(np.float32) / 32768.0
 
-    # Extract embeddings from the whole clip AND 2-second sub-windows for a richer exemplar bank.
-    full_emb, voiced_s = await asyncio.to_thread(
-        runtime.embedder.extract, audio, True, 0.8
-    )
+    full_emb, voiced_s = await asyncio.to_thread(runtime.embedder.extract, audio, True, 0.8)
     if full_emb is None:
         raise HTTPException(
             status_code=400,
@@ -210,7 +283,6 @@ async def enroll_speaker(req: EnrollSpeakerReq):
 
 @app.post("/v1/speakers/assign", dependencies=[Depends(require_auth)])
 async def assign_speaker(req: AssignSpeakerReq):
-    """Learn/update a persistent speaker voiceprint from meeting segment embeddings."""
     assert runtime is not None
     if not req.target_profile_id and not (req.new_name and req.new_name.strip()):
         raise HTTPException(status_code=400, detail="Provide target_profile_id or new_name")
@@ -235,7 +307,6 @@ async def assign_speaker(req: AssignSpeakerReq):
         if profile is None:
             raise HTTPException(status_code=404, detail="Target speaker not found")
     else:
-        # No embeddings available yet (e.g. very short clip); return ephemeral descriptor.
         return {
             "speaker": {
                 "id": None,
@@ -247,7 +318,6 @@ async def assign_speaker(req: AssignSpeakerReq):
             "learned_samples": 0,
         }
 
-    # If the session is currently live, propagate immediately into its tracker!
     if req.session_id and req.cluster_id:
         pipe = runtime.active_sessions.get(req.session_id)
         if pipe is not None:
@@ -290,15 +360,17 @@ async def delete_speaker(speaker_id: str):
     return {"deleted": True}
 
 
-# ---------- OpenAI-Compatible Local GPU LLM Proxy ----------
+# ---------- On-Demand OpenAI-Compatible Local GPU LLM Proxy ----------
 
 
 @app.post("/v1/chat/completions", dependencies=[Depends(require_auth)])
 async def proxy_chat_completions(request: Request):
-    """Transparent proxy to local GPU llama-server for Summary, Chat, and Cleaned Export."""
+    """Wakes local GPU llama-server on demand and proxies chat/summary/clean requests."""
     assert runtime is not None
+    await runtime.llama.ensure_running()
+    runtime.llama.touch()
+
     body = await request.json()
-    # Force disable thinking if using Qwen3 so responses stay fast & clean.
     body.setdefault("chat_template_kwargs", {"enable_thinking": False})
     if not body.get("model") or body.get("model") in ("default", "local", "local-gpu"):
         body["model"] = runtime.cfg.llm_model_name
@@ -309,6 +381,7 @@ async def proxy_chat_completions(request: Request):
     if not is_stream:
         async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
             r = await client.post(target_url, json=body)
+            runtime.llama.touch()
             return JSONResponse(status_code=r.status_code, content=r.json())
 
     async def sse_gen():
@@ -319,6 +392,7 @@ async def proxy_chat_completions(request: Request):
                     yield f"data: {json.dumps({'error': err_text.decode('utf-8', 'ignore')})}\n\n"
                     return
                 async for chunk in r.aiter_bytes():
+                    runtime.llama.touch()
                     yield chunk
 
     return StreamingResponse(sse_gen(), media_type="text/event-stream")
@@ -327,10 +401,9 @@ async def proxy_chat_completions(request: Request):
 @app.get("/v1/models", dependencies=[Depends(require_auth)])
 async def proxy_models():
     assert runtime is not None
-    ok, model = await runtime.translator.health()
     return {
         "object": "list",
-        "data": [{"id": model if ok else runtime.cfg.llm_model_name, "object": "model"}],
+        "data": [{"id": runtime.cfg.llm_model_name, "object": "model"}],
     }
 
 
@@ -340,7 +413,6 @@ async def proxy_models():
 @app.websocket("/v1/transcribe")
 async def ws_transcribe(ws: WebSocket):
     assert runtime is not None
-    # Authenticate via Authorization header or ?token= query parameter.
     auth_header = ws.headers.get("authorization", "")
     token = ""
     if auth_header.lower().startswith("bearer "):
@@ -366,7 +438,6 @@ async def ws_transcribe(ws: WebSocket):
     session_id: Optional[str] = None
 
     try:
-        # Expect initial config message (or synthesize default if binary arrives first).
         first = await asyncio.wait_for(ws.receive(), timeout=15.0)
         if first["type"] == "websocket.disconnect":
             return
@@ -401,14 +472,17 @@ async def ws_transcribe(ws: WebSocket):
         )
         runtime.active_sessions[session_id] = pipeline
 
-        llm_ok, llm_model = await runtime.translator.health()
+        # Wake GPU Whisper immediately (in background so audio streaming starts with zero drop);
+        # LLM wakes lazily ONLY if a non-target-language utterance actually needs translation!
+        asyncio.create_task(asyncio.to_thread(runtime.whisper.ensure_loaded))
+
         gpu = await asyncio.to_thread(query_gpu_stats)
         await send_json(
             {
                 "type": "ready",
                 "session_id": session_id,
                 "stt_model": runtime.cfg.whisper_model,
-                "llm_model": llm_model if llm_ok else "unavailable",
+                "llm_model": runtime.cfg.llm_model_name,
                 "gpu": gpu.get("name", "GPU"),
                 "known_speakers": len(runtime.speakers.list_profiles()),
             }

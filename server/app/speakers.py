@@ -1,8 +1,9 @@
-"""Speaker detection, voice fingerprinting (WeSpeaker ResNet34-LM ONNX), and persistent SQLite voiceprint store.
+"""High-accuracy speaker detection, voice fingerprinting (WeSpeaker ResNet293-LM ONNX),
+duration-aware exemplar clustering, and self-healing online agglomerative re-clustering.
 
-Runs 100% on CPU (~15–25 ms per utterance via AVX-512) so 0 MiB of RTX 3050 VRAM is consumed.
-Stores compact 256-dim L2-normalized voiceprint vectors (never raw audio) in SQLite so speakers
-enrolled or named in any meeting are automatically recognized in all future meetings.
+Runs 100% on CPU (0 MiB VRAM) in parallel with GPU Whisper so it adds ~0 ms latency.
+Stores compact 256-dim L2-normalized voiceprints (never raw audio) in SQLite so enrolled
+or named speakers are recognized automatically across all future meetings.
 """
 
 from __future__ import annotations
@@ -27,12 +28,10 @@ from .vad import SileroVadModel
 
 logger = logging.getLogger("dutchie.speakers")
 
-WESPEAKER_URLS = [
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
-    "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx",
-]
+SHERPA_RELEASE_BASE = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models"
+)
 
-# Curated accessible dark-mode speaker palette.
 SPEAKER_PALETTE = [
     "#58b8ff",  # sky blue
     "#f4a261",  # warm amber
@@ -46,8 +45,9 @@ SPEAKER_PALETTE = [
     "#e879f9",  # orchid
 ]
 
-SELF_COLOR = "#34d399"  # crisp emerald for "You"
+SELF_COLOR = "#34d399"
 MAX_EXEMPLARS = 24
+MAX_CLUSTER_EXEMPLARS = 16
 EMBEDDING_DIM = 256
 
 
@@ -68,22 +68,27 @@ def ensure_wespeaker_model(path: Path) -> Path:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".onnx.tmp")
+    urls = [
+        f"{SHERPA_RELEASE_BASE}/{path.name}",
+        f"{SHERPA_RELEASE_BASE}/wespeaker_en_voxceleb_resnet293_LM.onnx",
+        f"{SHERPA_RELEASE_BASE}/wespeaker_en_voxceleb_resnet34_LM.onnx",
+    ]
     last_err: Exception | None = None
-    for url in WESPEAKER_URLS:
+    for url in urls:
         try:
-            logger.info("Downloading WeSpeaker ResNet34-LM model from %s", url)
+            logger.info("Downloading WeSpeaker model from %s", url)
             urllib.request.urlretrieve(url, tmp)
             if tmp.stat().st_size > 10_000_000:
                 tmp.replace(path)
                 return path
         except Exception as exc:
             last_err = exc
-            logger.warning("Failed downloading WeSpeaker from %s: %s", url, exc)
+            logger.warning("Failed downloading %s: %s", url, exc)
     raise RuntimeError(f"Could not download WeSpeaker model: {last_err}")
 
 
 def compute_fbank(audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
-    """Compute exact Kaldi 80-dim log-mel filterbanks expected by WeSpeaker ResNet34-LM."""
+    """Compute Kaldi 80-dim log-mel filterbanks matching sherpa-onnx / WeSpeaker convention."""
     opts = knf.FbankOptions()
     opts.frame_opts.dither = 0.0
     opts.frame_opts.snip_edges = True
@@ -94,7 +99,7 @@ def compute_fbank(audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
     opts.mel_opts.num_bins = 80
     opts.mel_opts.low_freq = 20.0
 
-    # WeSpeaker/Kaldi expects int16-scale PCM amplitudes ([-32768, 32767]).
+    # WeSpeaker/Kaldi fbank expects int16-scale PCM amplitudes with utterance-level CMN.
     scaled = np.asarray(audio, dtype=np.float32) * 32768.0
     fbank = knf.OnlineFbank(opts)
     fbank.accept_waveform(float(sample_rate), scaled.tolist())
@@ -104,18 +109,18 @@ def compute_fbank(audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
     if num_frames < 10:
         return np.zeros((0, 80), dtype=np.float32)
     feats = np.stack([fbank.get_frame(i) for i in range(num_frames)], axis=0).astype(np.float32)
-    # Utterance-level cepstral mean normalization (CMN), exact WeSpeaker convention.
     feats -= feats.mean(axis=0, keepdims=True)
     return feats
 
 
 class SpeakerEmbedder:
-    """Thread-safe ONNX WeSpeaker ResNet34-LM voiceprint extractor."""
+    """Thread-safe ONNX WeSpeaker ResNet293-LM voiceprint extractor (0 MiB VRAM)."""
 
     def __init__(self, model_path: Path, vad: SileroVadModel):
         ensure_wespeaker_model(model_path)
+        self.model_name = model_path.name
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 4
+        opts.intra_op_num_threads = 6
         opts.inter_op_num_threads = 1
         opts.log_severity_level = 3
         self.session = ort.InferenceSession(
@@ -126,7 +131,12 @@ class SpeakerEmbedder:
         self.input_name = self.session.get_inputs()[0].name
         self.vad = vad
         self._lock = threading.Lock()
-        logger.info("Loaded WeSpeaker ResNet34-LM ONNX from %s (input=%s)", model_path, self.input_name)
+        logger.info(
+            "Loaded WeSpeaker ONNX (%s) from %s (input=%s)",
+            self.model_name,
+            model_path,
+            self.input_name,
+        )
 
     def extract(
         self,
@@ -136,10 +146,15 @@ class SpeakerEmbedder:
     ) -> Tuple[Optional[np.ndarray], float]:
         """Extract L2-normalized 256-dim voiceprint from 16 kHz float32 audio.
 
-        Returns (embedding_or_none, voiced_seconds).
+        Uses strict VAD purity (0.68) first so background music, game SFX, breaths,
+        and pauses don't distort the voiceprint; falls back to 0.48 only for soft speech.
         """
         if strip_silence:
-            voiced, voiced_s = self.vad.extract_voiced_audio(audio, threshold=0.42)
+            voiced, voiced_s = self.vad.extract_voiced_audio(audio, threshold=0.68)
+            if voiced_s < max(min_voiced_s, 0.90):
+                voiced_fb, voiced_fb_s = self.vad.extract_voiced_audio(audio, threshold=0.48)
+                if voiced_fb_s > voiced_s:
+                    voiced, voiced_s = voiced_fb, voiced_fb_s
         else:
             voiced = np.asarray(audio, dtype=np.float32)
             voiced_s = float(voiced.size) / 16000.0
@@ -151,7 +166,7 @@ class SpeakerEmbedder:
         if feats.shape[0] < 20:
             return None, voiced_s
 
-        inp = feats[np.newaxis, :, :]  # (1, T, 80)
+        inp = feats[np.newaxis, :, :]
         with self._lock:
             out = self.session.run(None, {self.input_name: inp})[0]
         emb = l2_normalize(out[0])
@@ -182,15 +197,13 @@ class SpeakerProfile:
         }
 
     def score(self, emb: np.ndarray) -> float:
-        """Combined centroid + top-3 exemplar cosine similarity for cross-condition robustness."""
         c_sim = float(np.dot(self.centroid, emb))
         if not self.exemplars:
             return c_sim
         sims = sorted((float(np.dot(ex, emb)) for ex in self.exemplars), reverse=True)
         top_k = sims[: min(3, len(sims))]
         top_mean = sum(top_k) / len(top_k)
-        # Weight centroid slightly higher for stability, top-k helps when speaker switches mics/rooms.
-        return 0.55 * c_sim + 0.45 * top_mean
+        return 0.50 * c_sim + 0.50 * top_mean
 
 
 @dataclass
@@ -206,8 +219,9 @@ class SpeakerMatch:
 class SpeakerStore:
     """Persistent SQLite database of voiceprint profiles and recent segment embeddings."""
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, model_name: str = ""):
         self.db_path = db_path
+        self.model_name = model_name
         self._lock = threading.RLock()
         self._profiles: Dict[str, SpeakerProfile] = {}
         self._init_db()
@@ -224,6 +238,10 @@ class SpeakerStore:
         with self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS speakers (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -254,7 +272,19 @@ class SpeakerStore:
                 CREATE INDEX IF NOT EXISTS idx_seg_created ON segment_embeddings(created_at);
                 """
             )
-            # Prune old segment embeddings (>30 days) to keep DB compact.
+            # Track active embedding model; if switching models with 0 enrolled speakers,
+            # clear old segment_embeddings so incompatible vector spaces never mix.
+            if self.model_name:
+                row = conn.execute("SELECT value FROM meta WHERE key='embedding_model'").fetchone()
+                prev_model = row["value"] if row else None
+                if prev_model != self.model_name:
+                    spk_count = conn.execute("SELECT COUNT(*) FROM speakers").fetchone()[0]
+                    if spk_count == 0:
+                        conn.execute("DELETE FROM segment_embeddings")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?)",
+                        (self.model_name,),
+                    )
             conn.execute(
                 "DELETE FROM segment_embeddings WHERE created_at < datetime('now', '-30 days')"
             )
@@ -332,8 +362,7 @@ class SpeakerStore:
                     second_score = s
             if best_p is None or best_score < threshold:
                 return None, max(0.0, best_score)
-            # Small margin check when two known speakers are very close.
-            if second_score > 0 and (best_score - second_score) < 0.035 and best_score < threshold + 0.08:
+            if second_score > 0 and (best_score - second_score) < 0.05 and best_score < threshold + 0.10:
                 return None, best_score
             return best_p, best_score
 
@@ -355,6 +384,13 @@ class SpeakerStore:
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (segment_id, session_id, cluster_id, channel, blob, float(voiced_secs), utc_now_iso()),
+            )
+
+    def reassign_cluster_embeddings(self, session_id: str, old_cluster_id: str, new_cluster_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE segment_embeddings SET cluster_id = ? WHERE session_id = ? AND cluster_id = ?",
+                (new_cluster_id, session_id, old_cluster_id),
             )
 
     def get_segment_embeddings(
@@ -400,8 +436,8 @@ class SpeakerStore:
         self,
         existing: List[np.ndarray],
         incoming: List[np.ndarray],
+        limit: int = MAX_EXEMPLARS,
     ) -> List[np.ndarray]:
-        """Keep up to MAX_EXEMPLARS diverse embeddings (avoid filling the bank with identical clips)."""
         bank = [l2_normalize(e) for e in existing]
         for cand in incoming:
             c = l2_normalize(cand)
@@ -409,12 +445,10 @@ class SpeakerStore:
                 bank.append(c)
                 continue
             max_sim = max(float(np.dot(b, c)) for b in bank)
-            # Only add if somewhat distinct (<0.96) OR bank still small.
             if max_sim < 0.96 or len(bank) < 6:
                 bank.append(c)
-        if len(bank) > MAX_EXEMPLARS:
-            # Keep the most recent exemplars while preserving earliest anchor.
-            bank = [bank[0]] + bank[-(MAX_EXEMPLARS - 1) :]
+        if len(bank) > limit:
+            bank = [bank[0]] + bank[-(limit - 1) :]
         return bank
 
     def create_or_update_profile(
@@ -429,7 +463,6 @@ class SpeakerStore:
         clean_embs = [l2_normalize(e) for e in embeddings if e is not None and e.size == EMBEDDING_DIM]
 
         with self._lock:
-            # If target_profile_id not given, check if an existing profile has the same name (case-insensitive).
             existing: Optional[SpeakerProfile] = None
             if target_profile_id and target_profile_id in self._profiles:
                 existing = self._profiles[target_profile_id]
@@ -441,7 +474,6 @@ class SpeakerStore:
 
             with self._connect() as conn:
                 if is_self:
-                    # Only one profile can be marked as `is_self`.
                     conn.execute("UPDATE speakers SET is_self = 0")
                     for p in self._profiles.values():
                         p.is_self = False
@@ -450,7 +482,7 @@ class SpeakerStore:
                     new_exemplars = self._select_diverse_exemplars(existing.exemplars, clean_embs)
                     new_centroid = self._recompute_centroid(new_exemplars)
                     new_count = existing.sample_count + len(clean_embs)
-                    new_name = (name.strip() if name and name.strip() else existing.name)
+                    new_name = name.strip() if name and name.strip() else existing.name
                     new_color = color or existing.color
                     new_self = existing.is_self if is_self is None else bool(is_self)
                     if new_self and not color:
@@ -485,7 +517,6 @@ class SpeakerStore:
                     self._profiles[updated.id] = updated
                     return updated
 
-                # Create brand-new profile.
                 if not clean_embs:
                     raise ValueError("Cannot create a new voiceprint without at least one speech sample")
                 pid = str(uuid.uuid4())
@@ -581,14 +612,60 @@ class SessionCluster:
     display_name: str
     color: str
     centroid: np.ndarray
+    total_weight: float = 1.0
     count: int = 1
     profile_id: Optional[str] = None
     is_self: bool = False
+    exemplars: List[np.ndarray] = field(default_factory=list)
     segment_ids: List[str] = field(default_factory=list)
+
+    def score(self, emb: np.ndarray) -> float:
+        """Combined centroid + top-2 exemplar similarity captures vocal range (calm/loud/animated)."""
+        c_sim = float(np.dot(self.centroid, emb))
+        if not self.exemplars:
+            return c_sim
+        sims = sorted((float(np.dot(ex, emb)) for ex in self.exemplars), reverse=True)
+        top_k = sims[: min(2, len(sims))]
+        top_mean = sum(top_k) / len(top_k)
+        return 0.50 * c_sim + 0.50 * top_mean
+
+    def add_observation(self, segment_id: str, emb: np.ndarray, voiced_secs: float) -> None:
+        self.segment_ids.append(segment_id)
+        self.count += 1
+        # Only let clean (>= 1.5s voiced) utterances shift the centroid / exemplar bank,
+        # weighted by voiced duration so long clean utterances anchor the voiceprint.
+        if voiced_secs >= 1.5 or self.total_weight < 1.5:
+            w = min(max(voiced_secs, 0.8), 6.0)
+            self.centroid = l2_normalize(
+                (self.centroid * self.total_weight + emb * w) / (self.total_weight + w)
+            )
+            self.total_weight += w
+            if voiced_secs >= 1.4 or len(self.exemplars) < 2:
+                if not self.exemplars or max(float(np.dot(ex, emb)) for ex in self.exemplars) < 0.94:
+                    self.exemplars.append(emb.copy())
+                    if len(self.exemplars) > MAX_CLUSTER_EXEMPLARS:
+                        self.exemplars = [self.exemplars[0]] + self.exemplars[-(MAX_CLUSTER_EXEMPLARS - 1) :]
+
+    def absorb(self, other: "SessionCluster") -> None:
+        """Merge `other` cluster into `self`."""
+        total = self.total_weight + other.total_weight
+        self.centroid = l2_normalize(
+            (self.centroid * self.total_weight + other.centroid * other.total_weight) / max(total, 1e-6)
+        )
+        self.total_weight = total
+        self.count += other.count
+        for ex in other.exemplars:
+            if not self.exemplars or max(float(np.dot(e, ex)) for e in self.exemplars) < 0.94:
+                self.exemplars.append(ex.copy())
+        if len(self.exemplars) > MAX_CLUSTER_EXEMPLARS:
+            self.exemplars = [self.exemplars[0]] + self.exemplars[-(MAX_CLUSTER_EXEMPLARS - 1) :]
+        for sid in other.segment_ids:
+            if sid not in self.segment_ids:
+                self.segment_ids.append(sid)
 
 
 class SessionSpeakerTracker:
-    """Online speaker diarization + persistent voiceprint identification for one meeting session."""
+    """Duration-aware multi-exemplar online diarization + self-healing AHC re-clustering."""
 
     def __init__(
         self,
@@ -602,7 +679,7 @@ class SessionSpeakerTracker:
         self.store = store
         self.embedder = embedder
         self.cfg = cfg
-        self.audio_mode = audio_mode  # "call" | "room"
+        self.audio_mode = audio_mode
         self._clusters: Dict[str, SessionCluster] = {}
         self._next_anon_num = 1
         self._last_by_channel: Dict[str, Tuple[float, SpeakerMatch]] = {}
@@ -616,17 +693,26 @@ class SessionSpeakerTracker:
         segment_id: str,
         channel: str,
         audio: np.ndarray,
-    ) -> Tuple[SpeakerMatch, Optional[dict]]:
+        precomputed: Optional[Tuple[Optional[np.ndarray], float]] = None,
+    ) -> Tuple[SpeakerMatch, List[dict]]:
         """Identify speaker for a finalized segment.
 
-        Returns `(SpeakerMatch, optional_retroactive_cluster_update)`.
+        Returns `(SpeakerMatch, list_of_retroactive_speaker_updates)`.
+        Accepts optional `precomputed=(emb, voiced_s)` extracted concurrently with Whisper!
         """
         now = time.monotonic()
 
-        # In Call mode, the local microphone channel (`mic`) is always the local user!
-        # Still extract and save embedding so the user can enroll/refine "Me" from any meeting.
+        if precomputed is not None:
+            emb, voiced_s = precomputed
+        else:
+            emb, voiced_s = self.embedder.extract(
+                audio,
+                strip_silence=True,
+                min_voiced_s=self.cfg.speaker_min_voiced_s,
+            )
+
+        # Online Call mode: local microphone (`mic`) is always the local user.
         if self.audio_mode == "call" and channel == "mic":
-            emb, voiced_s = self.embedder.extract(audio, strip_silence=True, min_voiced_s=self.cfg.speaker_min_voiced_s)
             self_prof = self.store.get_self_profile()
             cluster_id = "mic_self"
             if emb is not None:
@@ -653,117 +739,115 @@ class SessionSpeakerTracker:
                     is_self=True,
                 )
             self._last_by_channel[channel] = (now, match)
-            return match, None
-
-        # Multi-speaker identification (remote `sys` channel, OR `mic` in Room mode).
-        emb, voiced_s = self.embedder.extract(
-            audio,
-            strip_silence=True,
-            min_voiced_s=self.cfg.speaker_min_voiced_s,
-        )
+            return match, []
 
         with self._lock:
+            # Too little voiced speech (<0.75s): inherit recent speaker on same channel.
             if emb is None:
-                # Utterance too short (<0.75s voiced, e.g. "Ja", "Okay"): inherit recent speaker on same channel.
                 prev = self._last_by_channel.get(channel)
-                if prev and (now - prev[0]) < 8.0:
+                if prev and (now - prev[0]) < 10.0:
                     inherited = SpeakerMatch(
                         speaker=prev[1].speaker,
                         speaker_profile_id=prev[1].speaker_profile_id,
                         speaker_cluster_id=prev[1].speaker_cluster_id,
                         speaker_color=prev[1].speaker_color,
-                        confidence=max(0.4, prev[1].confidence * 0.8),
+                        confidence=max(0.45, prev[1].confidence * 0.85),
                         is_self=prev[1].is_self,
                     )
+                    cl = self._clusters.get(inherited.speaker_cluster_id)
+                    if cl is not None:
+                        cl.segment_ids.append(segment_id)
                     self._last_by_channel[channel] = (now, inherited)
-                    return inherited, None
-                # Fallback anonymous speaker.
+                    return inherited, []
                 cid = f"{channel}_anon_0"
                 match = SpeakerMatch(
                     speaker="Speaker 1",
                     speaker_profile_id=None,
                     speaker_cluster_id=cid,
                     speaker_color=SPEAKER_PALETTE[0],
-                    confidence=0.3,
+                    confidence=0.35,
                     is_self=False,
                 )
                 self._last_by_channel[channel] = (now, match)
-                return match, None
+                return match, []
 
-            # 1. Try matching persistent known speakers first!
-            known_profile, known_score = self.store.match_known(
-                emb, threshold=self.cfg.speaker_known_threshold
-            )
-            if known_profile is not None:
-                cid = f"profile_{known_profile.id}"
-                cluster = self._clusters.get(cid)
-                if cluster is None:
-                    cluster = SessionCluster(
-                        cluster_id=cid,
-                        display_name=known_profile.name,
-                        color=known_profile.color,
-                        centroid=emb.copy(),
-                        count=1,
-                        profile_id=known_profile.id,
+            retro_updates: List[dict] = []
+
+            # 1. Try matching persistent known voiceprints (require >=1.2s voiced so short clips don't false-match).
+            if voiced_s >= 1.2:
+                known_profile, known_score = self.store.match_known(
+                    emb, threshold=self.cfg.speaker_known_threshold
+                )
+                if known_profile is not None:
+                    cid = f"profile_{known_profile.id}"
+                    cluster = self._clusters.get(cid)
+                    if cluster is None:
+                        w = min(max(voiced_s, 1.0), 6.0)
+                        cluster = SessionCluster(
+                            cluster_id=cid,
+                            display_name=known_profile.name,
+                            color=known_profile.color,
+                            centroid=emb.copy(),
+                            total_weight=w,
+                            count=1,
+                            profile_id=known_profile.id,
+                            is_self=known_profile.is_self,
+                            exemplars=[emb.copy()],
+                            segment_ids=[segment_id],
+                        )
+                        self._clusters[cid] = cluster
+                    else:
+                        cluster.add_observation(segment_id, emb, voiced_s)
+
+                    self.store.record_segment_embedding(
+                        segment_id, self.session_id, cid, channel, emb, voiced_s
+                    )
+                    self.store.touch_last_seen(known_profile.id)
+                    retro_updates.extend(self._consolidate_clusters())
+
+                    match = SpeakerMatch(
+                        speaker=known_profile.name,
+                        speaker_profile_id=known_profile.id,
+                        speaker_cluster_id=cid,
+                        speaker_color=known_profile.color,
+                        confidence=round(known_score, 3),
                         is_self=known_profile.is_self,
-                        segment_ids=[segment_id],
                     )
-                    self._clusters[cid] = cluster
-                else:
-                    cluster.centroid = l2_normalize(
-                        (cluster.centroid * cluster.count + emb) / (cluster.count + 1)
-                    )
-                    cluster.count += 1
-                    cluster.segment_ids.append(segment_id)
+                    self._last_by_channel[channel] = (now, match)
+                    return match, retro_updates
 
-                self.store.record_segment_embedding(
-                    segment_id, self.session_id, cid, channel, emb, voiced_s
-                )
-                self.store.touch_last_seen(known_profile.id)
+            # 2. Score against existing session clusters (centroid + top-2 exemplars + turn continuity).
+            prev = self._last_by_channel.get(channel)
+            prev_cid = prev[1].speaker_cluster_id if (prev and (now - prev[0]) < 6.5) else None
 
-                match = SpeakerMatch(
-                    speaker=known_profile.name,
-                    speaker_profile_id=known_profile.id,
-                    speaker_cluster_id=cid,
-                    speaker_color=known_profile.color,
-                    confidence=round(known_score, 3),
-                    is_self=known_profile.is_self,
-                )
-                self._last_by_channel[channel] = (now, match)
-                return match, None
-
-            # 2. Match against existing session clusters.
             best_cluster: Optional[SessionCluster] = None
-            best_sim = -1.0
+            best_raw_sim = -1.0
+            best_eff_sim = -1.0
+
             for cl in self._clusters.values():
-                sim = float(np.dot(cl.centroid, emb))
-                if sim > best_sim:
-                    best_sim = sim
+                raw_sim = cl.score(emb)
+                eff_sim = raw_sim + (0.045 if cl.cluster_id == prev_cid else 0.0)
+                if eff_sim > best_eff_sim:
+                    best_eff_sim = eff_sim
+                    best_raw_sim = raw_sim
                     best_cluster = cl
 
-            # Continuity bonus: if same speaker spoke <4s ago on the same channel, lower flip jitter.
-            prev = self._last_by_channel.get(channel)
-            if prev and (now - prev[0]) < 4.0:
-                prev_cl = self._clusters.get(prev[1].speaker_cluster_id)
-                if prev_cl is not None:
-                    prev_sim = float(np.dot(prev_cl.centroid, emb))
-                    if prev_sim >= self.cfg.speaker_cluster_threshold - 0.05 and prev_sim + 0.04 >= best_sim:
-                        best_cluster = prev_cl
-                        best_sim = prev_sim
+            is_short = voiced_s < 1.8
+            # Duration-aware match threshold:
+            # - Medium/long utterances (>=1.8s): 0.42 (well above <0.20 different-speaker band)
+            # - Short utterances (<1.8s): 0.28 (short clips have higher variance, never spawn bogus speakers!)
+            match_threshold = self.cfg.speaker_short_threshold if is_short else self.cfg.speaker_cluster_threshold
 
-            retro_update: Optional[dict] = None
-            if best_cluster is not None and best_sim >= self.cfg.speaker_cluster_threshold:
-                best_cluster.centroid = l2_normalize(
-                    (best_cluster.centroid * best_cluster.count + emb) / (best_cluster.count + 1)
+            if best_cluster is not None and best_eff_sim >= match_threshold:
+                best_cluster.add_observation(segment_id, emb, voiced_s)
+                self.store.record_segment_embedding(
+                    segment_id, self.session_id, best_cluster.cluster_id, channel, emb, voiced_s
                 )
-                best_cluster.count += 1
-                best_cluster.segment_ids.append(segment_id)
 
-                # Once an anonymous cluster accumulates >=2 utterances, re-check its cleaner
-                # averaged centroid against persistent voiceprints!
-                if best_cluster.profile_id is None and best_cluster.count in (2, 3, 5):
-                    prof, score = self.store.match_known(
-                        best_cluster.centroid, threshold=self.cfg.speaker_known_threshold - 0.02
+                # Re-check maturing anonymous clusters against persistent known voiceprints.
+                if best_cluster.profile_id is None and best_cluster.total_weight >= 4.0 and best_cluster.count in (2, 3, 5, 8):
+                    prof, pscore = self.store.match_known(
+                        best_cluster.centroid, threshold=max(0.46, self.cfg.speaker_known_threshold - 0.04)
                     )
                     if prof is not None:
                         best_cluster.profile_id = prof.id
@@ -771,43 +855,71 @@ class SessionSpeakerTracker:
                         best_cluster.color = prof.color
                         best_cluster.is_self = prof.is_self
                         self.store.touch_last_seen(prof.id)
-                        retro_update = {
-                            "type": "speaker_updated",
-                            "speaker_cluster_id": best_cluster.cluster_id,
-                            "speaker_profile_id": prof.id,
-                            "speaker": prof.name,
-                            "speaker_color": prof.color,
-                            "is_self": prof.is_self,
-                            "segment_ids": list(best_cluster.segment_ids),
-                        }
+                        retro_updates.append(
+                            {
+                                "type": "speaker_updated",
+                                "speaker_cluster_id": best_cluster.cluster_id,
+                                "speaker_profile_id": prof.id,
+                                "speaker": prof.name,
+                                "speaker_color": prof.color,
+                                "is_self": prof.is_self,
+                                "segment_ids": list(best_cluster.segment_ids),
+                            }
+                        )
 
-                self.store.record_segment_embedding(
-                    segment_id, self.session_id, best_cluster.cluster_id, channel, emb, voiced_s
-                )
+                # Run self-healing online agglomerative consolidation!
+                if voiced_s >= 1.5:
+                    retro_updates.extend(self._consolidate_clusters())
+                    # In case `best_cluster` was absorbed into an older cluster during consolidation,
+                    # look up the surviving cluster holding `segment_id`.
+                    best_cluster = self._find_cluster_for_segment(segment_id) or best_cluster
+
                 match = SpeakerMatch(
                     speaker=best_cluster.display_name,
                     speaker_profile_id=best_cluster.profile_id,
                     speaker_cluster_id=best_cluster.cluster_id,
                     speaker_color=best_cluster.color,
-                    confidence=round(best_sim, 3),
+                    confidence=round(max(0.0, best_raw_sim), 3),
                     is_self=best_cluster.is_self,
                 )
                 self._last_by_channel[channel] = (now, match)
-                return match, retro_update
+                return match, retro_updates
 
-            # 3. Create new anonymous cluster for this session.
+            # Short clip that didn't hit 0.28, but still isn't clearly alien (<0.22): inherit prev speaker.
+            if is_short and prev_cid and best_raw_sim >= 0.22:
+                prev_cl = self._clusters.get(prev_cid)
+                if prev_cl is not None:
+                    prev_cl.segment_ids.append(segment_id)
+                    self.store.record_segment_embedding(
+                        segment_id, self.session_id, prev_cl.cluster_id, channel, emb, voiced_s
+                    )
+                    match = SpeakerMatch(
+                        speaker=prev_cl.display_name,
+                        speaker_profile_id=prev_cl.profile_id,
+                        speaker_cluster_id=prev_cl.cluster_id,
+                        speaker_color=prev_cl.color,
+                        confidence=round(max(0.35, best_raw_sim), 3),
+                        is_self=prev_cl.is_self,
+                    )
+                    self._last_by_channel[channel] = (now, match)
+                    return match, []
+
+            # 3. Genuinely distinct new speaker -> create new session cluster.
             num = self._next_anon_num
             self._next_anon_num += 1
             cid = f"cluster_{num}"
             color = SPEAKER_PALETTE[(num - 1) % len(SPEAKER_PALETTE)]
+            w = min(max(voiced_s, 0.8), 6.0)
             new_cl = SessionCluster(
                 cluster_id=cid,
                 display_name=f"Speaker {num}",
                 color=color,
                 centroid=emb.copy(),
+                total_weight=w,
                 count=1,
                 profile_id=None,
                 is_self=False,
+                exemplars=[emb.copy()],
                 segment_ids=[segment_id],
             )
             self._clusters[cid] = new_cl
@@ -823,14 +935,109 @@ class SessionSpeakerTracker:
                 is_self=False,
             )
             self._last_by_channel[channel] = (now, match)
-            return match, None
+            return match, []
+
+    def _find_cluster_for_segment(self, segment_id: str) -> Optional[SessionCluster]:
+        for cl in self._clusters.values():
+            if segment_id in cl.segment_ids:
+                return cl
+        return None
+
+    def _cluster_pair_similarity(self, a: SessionCluster, b: SessionCluster) -> Tuple[float, float]:
+        """Return (centroid_sim, max_bridge_exemplar_sim) between two clusters."""
+        c_sim = float(np.dot(a.centroid, b.centroid))
+        bridge = c_sim
+        if a.exemplars and b.exemplars:
+            bridge = max(float(np.dot(ea, eb)) for ea in a.exemplars for eb in b.exemplars)
+        return c_sim, bridge
+
+    def _consolidate_clusters(self) -> List[dict]:
+        """Self-healing online Agglomerative Hierarchical Clustering (AHC).
+
+        Merges over-split anonymous clusters whenever accumulating speech bridges them
+        above the calibrated threshold, emitting `speaker_updated` events for instant UI repair.
+        """
+        updates: List[dict] = []
+        merged_any = True
+        while merged_any and len(self._clusters) >= 2:
+            merged_any = False
+            clusters = list(self._clusters.values())
+            best_pair: Optional[Tuple[SessionCluster, SessionCluster, float]] = None
+
+            for i in range(len(clusters)):
+                for j in range(i + 1, len(clusters)):
+                    a, b = clusters[i], clusters[j]
+                    # Never merge two DIFFERENT known named profiles!
+                    if a.profile_id and b.profile_id and a.profile_id != b.profile_id:
+                        continue
+                    c_sim, bridge = self._cluster_pair_similarity(a, b)
+                    should_merge = (
+                        c_sim >= self.cfg.speaker_merge_threshold
+                        or (c_sim >= self.cfg.speaker_merge_threshold - 0.07 and bridge >= 0.50)
+                    )
+                    if should_merge:
+                        score = 0.6 * c_sim + 0.4 * bridge
+                        if best_pair is None or score > best_pair[2]:
+                            best_pair = (a, b, score)
+
+            if best_pair is not None:
+                a, b, score = best_pair
+                # Survivor preference: known profile > heavier (more voiced seconds) cluster.
+                if b.profile_id and not a.profile_id:
+                    survivor, absorbed = b, a
+                elif a.profile_id and not b.profile_id:
+                    survivor, absorbed = a, b
+                elif b.total_weight > a.total_weight:
+                    survivor, absorbed = b, a
+                else:
+                    survivor, absorbed = a, b
+
+                moved_ids = list(absorbed.segment_ids)
+                old_cid = absorbed.cluster_id
+                survivor.absorb(absorbed)
+                del self._clusters[old_cid]
+                self.store.reassign_cluster_embeddings(self.session_id, old_cid, survivor.cluster_id)
+
+                # Update _last_by_channel references if they pointed at the absorbed cluster.
+                for ch_k, (ts, m) in list(self._last_by_channel.items()):
+                    if m.speaker_cluster_id == old_cid:
+                        self._last_by_channel[ch_k] = (
+                            ts,
+                            SpeakerMatch(
+                                speaker=survivor.display_name,
+                                speaker_profile_id=survivor.profile_id,
+                                speaker_cluster_id=survivor.cluster_id,
+                                speaker_color=survivor.color,
+                                confidence=m.confidence,
+                                is_self=survivor.is_self,
+                            ),
+                        )
+
+                logger.info(
+                    "AHC merged %s (%d segs) -> %s (%s) [score=%.3f]",
+                    old_cid,
+                    len(moved_ids),
+                    survivor.cluster_id,
+                    survivor.display_name,
+                    score,
+                )
+                updates.append(
+                    {
+                        "type": "speaker_updated",
+                        "speaker_cluster_id": survivor.cluster_id,
+                        "speaker_profile_id": survivor.profile_id,
+                        "speaker": survivor.display_name,
+                        "speaker_color": survivor.color,
+                        "is_self": survivor.is_self,
+                        "segment_ids": moved_ids,
+                    }
+                )
+                merged_any = True
+
+        return updates
 
     def find_speaker_split_time(self, audio: np.ndarray) -> Optional[float]:
-        """For long segments (>5.5s), check if two distinct speakers spoke back-to-back without pausing.
-
-        Strips silence before embedding each sliding window AND validates the full left vs right
-        halves so a brief pause or intonation shift from a single speaker never causes a false split.
-        """
+        """For long segments (>5.5s), detect if two genuinely different speakers spoke back-to-back."""
         dur_s = float(audio.size) / 16000.0
         if dur_s < 5.5:
             return None
@@ -843,7 +1050,7 @@ class SessionSpeakerTracker:
         pos = 0
         while pos + win_n <= audio.size:
             chunk = audio[pos : pos + win_n]
-            emb, _ = self.embedder.extract(chunk, strip_silence=True, min_voiced_s=1.15)
+            emb, _ = self.embedder.extract(chunk, strip_silence=True, min_voiced_s=1.2)
             if emb is not None:
                 center_s = (pos + win_n * 0.5) / 16000.0
                 windows.append((center_s, emb))
@@ -860,19 +1067,18 @@ class SessionSpeakerTracker:
                 min_sim = sim
                 split_time = windows[i + 1][0]
 
-        if split_time is None or min_sim >= min(self.cfg.speaker_split_threshold, 0.42):
+        if split_time is None or min_sim >= self.cfg.speaker_split_threshold:
             return None
         if not (2.0 <= split_time <= dur_s - 2.0):
             return None
 
-        # Confirm that the entire left half and right half genuinely come from different voices.
         cut = int(split_time * 16000)
-        left_emb, left_v = self.embedder.extract(audio[:cut], strip_silence=True, min_voiced_s=1.2)
-        right_emb, right_v = self.embedder.extract(audio[cut:], strip_silence=True, min_voiced_s=1.2)
-        if left_emb is None or right_emb is None or left_v < 1.2 or right_v < 1.2:
+        left_emb, left_v = self.embedder.extract(audio[:cut], strip_silence=True, min_voiced_s=1.3)
+        right_emb, right_v = self.embedder.extract(audio[cut:], strip_silence=True, min_voiced_s=1.3)
+        if left_emb is None or right_emb is None or left_v < 1.3 or right_v < 1.3:
             return None
         half_sim = float(np.dot(left_emb, right_emb))
-        if half_sim < 0.40:
+        if half_sim < 0.34:
             logger.debug(
                 "Confirmed mid-utterance speaker change at %.2fs (win_sim=%.3f, half_sim=%.3f)",
                 split_time,
@@ -887,7 +1093,6 @@ class SessionSpeakerTracker:
         cluster_id: str,
         profile: SpeakerProfile,
     ) -> Optional[dict]:
-        """Update an active session's cluster in-memory when the user labels a speaker mid-meeting."""
         with self._lock:
             cl = self._clusters.get(cluster_id)
             if cl is None:

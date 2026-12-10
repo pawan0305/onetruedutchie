@@ -77,8 +77,13 @@ export interface GpuInfo {
 export interface ServerHealth {
   ok: boolean;
   version: string;
+  gpu_state?: "active" | "sleeping" | string;
+  stt_loaded?: boolean;
+  llm_loaded?: boolean;
+  idle_unload_s?: number;
   stt_model: string;
   stt_device: string;
+  speaker_model?: string;
   llm_ok: boolean;
   llm_model: string;
   gpu?: GpuInfo | null;

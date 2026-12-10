@@ -69,6 +69,7 @@ export function SettingsModal({
   const [audioMode, setAudioMode] = useState(settings?.audio_mode || "call");
   const [savingServer, setSavingServer] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [unloadingGpu, setUnloadingGpu] = useState(false);
   const [testErr, setTestErr] = useState<string | null>(null);
 
   // Language & vocab state
@@ -143,6 +144,19 @@ export function SettingsModal({
       setTestErr(String(err));
     } finally {
       setTesting(false);
+    }
+  };
+
+  const freeGpuNow = async () => {
+    setUnloadingGpu(true);
+    try {
+      const h = await api.unloadServerGpu();
+      onServerHealthChanged(h);
+      flash("✓ GPU unloaded — 0 MiB VRAM in use");
+    } catch (err) {
+      onError(`unload GPU: ${err}`);
+    } finally {
+      setUnloadingGpu(false);
     }
   };
 
@@ -358,10 +372,19 @@ export function SettingsModal({
               {serverHealth && (
                 <div className="gpu-health-card">
                   <div className="gpu-health-top">
-                    <span className="gpu-badge-ok">● Connected · {serverHealth.latency_ms} ms</span>
-                    <span className="muted small">
-                      {serverHealth.speakers_count} saved voiceprints
+                    <span className="gpu-badge-ok">
+                      ● {serverHealth.gpu_state === "sleeping" ? "Sleeping (0 MiB idle)" : "GPU Active"} · {serverHealth.latency_ms} ms
                     </span>
+                    <div className="btn-row">
+                      {serverHealth.gpu_state === "active" && serverHealth.active_sessions === 0 && (
+                        <button className="ghost" onClick={freeGpuNow} disabled={unloadingGpu}>
+                          {unloadingGpu ? "Unloading…" : "💤 Free GPU Now"}
+                        </button>
+                      )}
+                      <span className="muted small">
+                        {serverHealth.speakers_count} voiceprints
+                      </span>
+                    </div>
                   </div>
                   <div className="gpu-grid">
                     <div>
@@ -376,12 +399,24 @@ export function SettingsModal({
                     </div>
                     <div>
                       <div className="muted small">Speech-to-Text</div>
-                      <div className="gpu-val">{serverHealth.stt_model}</div>
+                      <div className="gpu-val">
+                        {serverHealth.stt_model} {serverHealth.stt_loaded ? "●" : "(on demand)"}
+                      </div>
                     </div>
                     <div>
                       <div className="muted small">Local LLM</div>
                       <div className="gpu-val">
-                        {serverHealth.llm_ok ? serverHealth.llm_model : `⚠ ${serverHealth.llm_model}`}
+                        {serverHealth.llm_model} {serverHealth.llm_loaded ? "●" : "(on demand)"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="muted small">Speaker Fingerprinting</div>
+                      <div className="gpu-val">{serverHealth.speaker_model || "WeSpeaker ResNet293-LM"}</div>
+                    </div>
+                    <div>
+                      <div className="muted small">Auto-Unload Idle</div>
+                      <div className="gpu-val">
+                        {serverHealth.idle_unload_s ? `${Math.round(serverHealth.idle_unload_s / 60)} min after stop` : "Manual"}
                       </div>
                     </div>
                   </div>

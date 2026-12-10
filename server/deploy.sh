@@ -54,7 +54,7 @@ if [[ ! -f "$MODEL_PATH" ]]; then
 fi
 
 cd "$REMOTE_DIR"
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
 
 echo "▶ Exposing privately on Tailscale Serve HTTPS port ${TS_PORT} (tailnet-only)..."
 tailscale serve --bg --https="${TS_PORT}" "http://127.0.0.1:${DUTCHIE_PORT:-18765}"

@@ -83,6 +83,7 @@ pub fn run() {
             commands::set_api_keys,
             commands::set_server_config,
             commands::check_server_health,
+            commands::unload_server_gpu,
             commands::set_translate_enabled,
             commands::set_overlay_mode,
             commands::set_overlay_font_size,

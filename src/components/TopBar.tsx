@@ -110,8 +110,9 @@ export const TopBar = memo(function TopBar({
     .slice(0, 2)
     .toUpperCase();
 
+  const isSleeping = serverHealth?.ok && serverHealth.gpu_state === "sleeping";
   const serverTitle = serverHealth
-    ? `${serverHealth.gpu?.name || "Private GPU"} · VRAM ${serverHealth.gpu?.vram_used_mib ?? 0}/${serverHealth.gpu?.vram_total_mib ?? 0} MiB · STT ${serverHealth.stt_model} · LLM ${serverHealth.llm_model} · ${serverHealth.latency_ms}ms`
+    ? `${serverHealth.gpu?.name || "Private GPU"} (${isSleeping ? "Sleeping · 0 MiB VRAM — wakes on Start" : `Active · ${serverHealth.gpu?.vram_used_mib ?? 0}/${serverHealth.gpu?.vram_total_mib ?? 0} MiB`}) · STT ${serverHealth.stt_model} · Voices ${serverHealth.speaker_model || "WeSpeaker"} · ${serverHealth.latency_ms}ms`
     : isPrivate
       ? `Private GPU Server (${settings?.server_url || "configured"})`
       : "Cloud API mode (click Settings to switch to Private GPU Server)";
@@ -184,7 +185,9 @@ export const TopBar = memo(function TopBar({
           <span>
             {isPrivate
               ? serverHealth?.ok
-                ? `Private GPU · ${serverHealth.latency_ms}ms`
+                ? isSleeping
+                  ? "Private GPU · Idle"
+                  : `Private GPU · ${serverHealth.latency_ms}ms`
                 : "Private GPU"
               : "Cloud API"}
           </span>

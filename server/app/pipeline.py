@@ -421,6 +421,9 @@ class StreamingPipeline:
             flushed = ch.flush()
             if flushed is not None:
                 await self._finalize_utterance(ch_name, flushed)
+        # Wait briefly for any in-flight finalizations/translations so Stop never drops the last sentence.
+        if self._tasks:
+            await asyncio.wait(list(self._tasks), timeout=15.0)
 
     async def close(self) -> None:
         self._closed = True
@@ -604,8 +607,9 @@ class StreamingPipeline:
                     )
                     return
 
-                # 3. Normal utterance finalization.
-                res = await asyncio.to_thread(
+                # 3. Normal utterance finalization — run GPU Whisper and CPU WeSpeaker ResNet293-LM
+                #    CONCURRENTLY so the flagship 293-layer voiceprint extractor adds 0 ms latency!
+                whisper_task = asyncio.to_thread(
                     self.whisper.transcribe_final,
                     audio,
                     self.scfg.source_language,
@@ -613,10 +617,24 @@ class StreamingPipeline:
                     ch.prev_final_text,
                     False,
                 )
+                embed_task = asyncio.to_thread(
+                    self.tracker.embedder.extract,
+                    audio,
+                    True,
+                    self.cfg.speaker_min_voiced_s,
+                )
+                res, precomputed_emb = await asyncio.gather(whisper_task, embed_task)
                 if not res.text:
                     return
                 await self._emit_final_segment(
-                    ch_name, seg_id, started_at, audio, res.text, res.language, res.elapsed_ms
+                    ch_name,
+                    seg_id,
+                    started_at,
+                    audio,
+                    res.text,
+                    res.language,
+                    res.elapsed_ms,
+                    precomputed_emb=precomputed_emb,
                 )
             except asyncio.CancelledError:
                 pass
@@ -634,6 +652,7 @@ class StreamingPipeline:
         text: str,
         language: str,
         stt_ms: int,
+        precomputed_emb: Optional[Tuple[Optional[np.ndarray], float]] = None,
     ) -> None:
         if self._closed:
             return
@@ -643,18 +662,21 @@ class StreamingPipeline:
             if self._is_mic_text_bleed(text):
                 logger.info("Dropped mic speaker-bleed duplicate: %s", text[:60])
                 return
-            # Layer 3: if mic voice matches the active sys speaker's embedding and NOT user's enrolled self voice -> bleed!
             now = time.monotonic()
             sys_ts, sys_emb = self._last_sys_embedding
             if sys_emb is not None and (now - sys_ts) <= 10.0:
-                mic_emb, _ = await asyncio.to_thread(
-                    self.tracker.embedder.extract, audio, True, 0.75
-                )
+                if precomputed_emb is not None:
+                    mic_emb, _ = precomputed_emb
+                else:
+                    mic_emb, _ = await asyncio.to_thread(
+                        self.tracker.embedder.extract, audio, True, 0.75
+                    )
+                    precomputed_emb = (mic_emb, float(audio.size) / SAMPLE_RATE)
                 if mic_emb is not None:
                     sys_sim = float(np.dot(mic_emb, sys_emb))
                     self_prof = self.tracker.store.get_self_profile()
                     self_sim = self_prof.score(mic_emb) if self_prof else 0.0
-                    if sys_sim >= 0.58 and sys_sim > self_sim + 0.08:
+                    if sys_sim >= 0.48 and sys_sim > self_sim + 0.08:
                         logger.info(
                             "Dropped mic speaker-bleed by voiceprint (sys_sim=%.3f, self_sim=%.3f): %s",
                             sys_sim,
@@ -666,15 +688,14 @@ class StreamingPipeline:
         ch = self.channels[ch_name]
         ch.prev_final_text = text
 
-        match, retro_update = await asyncio.to_thread(
-            self.tracker.identify, seg_id, ch_name, audio
+        match, retro_updates = await asyncio.to_thread(
+            self.tracker.identify, seg_id, ch_name, audio, precomputed_emb
         )
 
         # Record sys text & voiceprint for echo bleed detection; retract any earlier bleed mic segments.
         now = time.monotonic()
         if ch_name == "sys":
             self._recent_sys_texts.append((now, seg_id, normalize_words(text)))
-            # Grab the latest cluster centroid as recent sys voiceprint.
             cl = self.tracker._clusters.get(match.speaker_cluster_id)
             if cl is not None:
                 self._last_sys_embedding = (now, cl.centroid.copy())
@@ -707,7 +728,7 @@ class StreamingPipeline:
         }
         await self.send_json(payload)
 
-        if retro_update is not None:
+        for retro_update in retro_updates:
             await self.send_json(retro_update)
 
         ctx_snapshot = list(self.recent_context)

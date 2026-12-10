@@ -110,6 +110,17 @@ pub async fn check_server_health(
 }
 
 #[tauri::command]
+pub async fn unload_server_gpu() -> Result<ServerHealth, String> {
+    let (url, tok) = settings::require_server().map_err(|e| e.to_string())?;
+    private_server::unload_gpu(&url, &tok)
+        .await
+        .map_err(|e| e.to_string())?;
+    private_server::check_health(&url, &tok)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn set_translate_enabled(
     enabled: bool,
     state: State<'_, Arc<AppState>>,
@@ -1564,6 +1575,7 @@ async fn handle_server_event(
                     {
                         seg.speaker = Some(speaker.clone());
                         seg.speaker_profile_id = speaker_profile_id.clone();
+                        seg.speaker_cluster_id = Some(speaker_cluster_id.clone());
                         seg.speaker_color = Some(speaker_color.clone());
                         seg.is_self = is_self;
                         changed = true;
@@ -1577,13 +1589,12 @@ async fn handle_server_event(
         }
         ServerEvent::Retract { segment_id } => {
             if let Ok(id) = Uuid::parse_str(&segment_id) {
-                let mut removed = false;
-                {
+                let removed = {
                     let mut m = meeting.write();
                     let before = m.segments.len();
                     m.segments.retain(|s| s.id != id);
-                    removed = m.segments.len() != before;
-                }
+                    m.segments.len() != before
+                };
                 if removed {
                     state.emit("segment:retract", json!({ "id": id }));
                 }

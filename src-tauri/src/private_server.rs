@@ -50,9 +50,19 @@ pub struct ServerHealth {
     #[serde(default)]
     pub version: String,
     #[serde(default)]
+    pub gpu_state: String,
+    #[serde(default)]
+    pub stt_loaded: bool,
+    #[serde(default)]
+    pub llm_loaded: bool,
+    #[serde(default)]
+    pub idle_unload_s: u32,
+    #[serde(default)]
     pub stt_model: String,
     #[serde(default)]
     pub stt_device: String,
+    #[serde(default)]
+    pub speaker_model: String,
     #[serde(default)]
     pub llm_ok: bool,
     #[serde(default)]
@@ -446,6 +456,19 @@ pub async fn check_health(base_url: &str, token: &str) -> Result<ServerHealth> {
     let mut h: ServerHealth = resp.json().await.context("decode health")?;
     h.latency_ms = t0.elapsed().as_millis() as u64;
     Ok(h)
+}
+
+pub async fn unload_gpu(base_url: &str, token: &str) -> Result<()> {
+    let url = format!("{}/v1/gpu/unload", base_url.trim().trim_end_matches('/'));
+    let resp = with_auth(http_client().post(&url), token)
+        .send()
+        .await
+        .context("unload_gpu send")?;
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("unload GPU failed: {body}"));
+    }
+    Ok(())
 }
 
 pub async fn list_speakers(base_url: &str, token: &str) -> Result<Vec<SpeakerProfile>> {

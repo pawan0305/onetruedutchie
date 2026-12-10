@@ -34,6 +34,7 @@ export const api = {
     }),
   checkServerHealth: (serverUrl?: string, serverToken?: string) =>
     invoke<ServerHealth>("check_server_health", { serverUrl, serverToken }),
+  unloadServerGpu: () => invoke<ServerHealth>("unload_server_gpu"),
   setTranslateEnabled: (enabled: boolean) =>
     invoke<SettingsView>("set_translate_enabled", { enabled }),
   setOverlayMode: (mode: "off" | "dual" | "en") =>

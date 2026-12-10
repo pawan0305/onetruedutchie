@@ -1,4 +1,4 @@
-"""Local GPU LLM client (llama-server OpenAI-compatible) for context-aware live translation."""
+"""Local GPU LLM client (on-demand managed llama-server) for context-aware live translation."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import List, Optional, Tuple
 import httpx
 
 from .config import ServerConfig
+from .gpu_manager import ManagedLlamaServer
 
 logger = logging.getLogger("dutchie.translator")
 
@@ -52,10 +53,11 @@ def languages_match(detected_code: Optional[str], target_language: str) -> bool:
 
 
 class LocalTranslator:
-    """Fast, context-aware local GPU translator talking to llama-server on localhost."""
+    """Fast, context-aware local GPU translator that wakes llama-server strictly on demand."""
 
-    def __init__(self, cfg: ServerConfig):
+    def __init__(self, cfg: ServerConfig, llama: ManagedLlamaServer):
         self.cfg = cfg
+        self.llama = llama
         self.base_url = cfg.llm_base_url.rstrip("/")
         self._sem = asyncio.Semaphore(max(1, cfg.llm_concurrency))
         self._client = httpx.AsyncClient(
@@ -68,16 +70,8 @@ class LocalTranslator:
         await self._client.aclose()
 
     async def health(self) -> Tuple[bool, str]:
-        try:
-            r = await self._client.get("/models", timeout=3.0)
-            if r.status_code == 200:
-                data = r.json()
-                models = data.get("data") or []
-                name = models[0].get("id", self.cfg.llm_model_name) if models else self.cfg.llm_model_name
-                return True, name
-            return False, f"http {r.status_code}"
-        except Exception as exc:
-            return False, str(exc)
+        """Non-waking status check."""
+        return await self.llama.status()
 
     async def translate_segment(
         self,
@@ -87,12 +81,13 @@ class LocalTranslator:
         context_lines: List[str],
         speaker: Optional[str] = None,
     ) -> Tuple[str, int]:
-        """Translate a single utterance using recent context for natural pronouns & idioms."""
         cleaned = text.strip()
         if not cleaned:
             return "", 0
         if languages_match(detected_language, target_language):
             return cleaned, 0
+
+        await self.llama.ensure_running()
 
         system_prompt = (
             f"You are a live meeting interpreter translating spoken utterances into natural, idiomatic {target_language}.\n"
@@ -120,22 +115,22 @@ class LocalTranslator:
             "temperature": 0.15,
             "max_tokens": 384,
             "stream": False,
-            # Disable thinking if running a reasoning-capable Qwen3 model.
             "chat_template_kwargs": {"enable_thinking": False},
         }
 
         t0 = time.perf_counter()
         async with self._sem:
+            self.llama.touch()
             resp = await self._client.post("/chat/completions", json=payload)
             resp.raise_for_status()
             data = resp.json()
+            self.llama.touch()
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         choices = data.get("choices") or []
         out = ""
         if choices:
             out = (choices[0].get("message", {}).get("content") or "").strip()
-        # Strip any stray <think> tags or echoed speaker prefixes/labels.
         out = THINK_TAG_RE.sub("", out).strip()
         for prefix in ("[TRANSLATE]", "Translation:"):
             if out.startswith(prefix):
