@@ -1,28 +1,32 @@
-"""Real-time dual-channel streaming pipeline: Echo suppression -> Silero VAD -> Whisper GPU -> WeSpeaker -> Local LLM."""
+"""Real-time dual-channel streaming pipeline:
+Echo suppression -> Silero VAD -> Sentence-boundary Whisper GPU -> WeSpeaker -> Local LLM -> Echo dedup.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Awaitable, Callable, Deque, Dict, List, Optional
+from typing import Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from .config import ServerConfig
 from .echo import EchoBleedSuppressor
 from .speakers import SpeakerEmbedder, SpeakerProfile, SpeakerStore, SessionSpeakerTracker
-from .stt import WhisperEngine
+from .stt import WhisperEngine, WordTiming
 from .translator import LocalTranslator, languages_match
 from .vad import SAMPLE_RATE, WINDOW_SAMPLES, SileroVadModel, VadStream
 
 logger = logging.getLogger("dutchie.pipeline")
 
 PRE_ROLL_FRAMES = 9  # 9 * 32ms = 288ms pre-roll so word onsets are never clipped
+WORD_RE = re.compile(r"\w+", re.UNICODE)
 
 
 @dataclass
@@ -37,8 +41,37 @@ class SessionConfig:
     keywords: List[str] = field(default_factory=list)
 
 
+@dataclass
+class FinalizedChunk:
+    segment_id: str
+    started_at: datetime
+    audio: np.ndarray
+    forced_cut: bool = False  # True when split by max_utterance_s while speaker kept talking
+
+
+def normalize_words(text: str) -> List[str]:
+    return [w.lower() for w in WORD_RE.findall(text)]
+
+
+def text_overlap_ratio(a_words: List[str], b_words: List[str]) -> float:
+    """Fraction of the shorter utterance's words (plus bigrams) found inside the other."""
+    if not a_words or not b_words:
+        return 0.0
+    short, long_ = (a_words, b_words) if len(a_words) <= len(b_words) else (b_words, a_words)
+    long_set = set(long_)
+    unigram_hits = sum(1 for w in short if w in long_set)
+    uni_ratio = unigram_hits / len(short)
+
+    if len(short) >= 4 and len(long_) >= 4:
+        short_bi = set(zip(short, short[1:]))
+        long_bi = set(zip(long_, long_[1:]))
+        bi_ratio = len(short_bi & long_bi) / max(1, len(short_bi))
+        return max(uni_ratio, bi_ratio * 1.15)
+    return uni_ratio
+
+
 def longest_common_word_prefix(prev_text: str, curr_text: str) -> str:
-    """LocalAgreement-2 helper: return stable prefix of words confirmed across consecutive interims."""
+    """LocalAgreement-2 helper: confirm words stable across consecutive interims."""
     a = prev_text.split()
     b = curr_text.split()
     out: List[str] = []
@@ -50,8 +83,35 @@ def longest_common_word_prefix(prev_text: str, curr_text: str) -> str:
     return " ".join(out)
 
 
+def find_sentence_split(words: List[WordTiming], total_dur_s: float) -> Optional[int]:
+    """Find the best word index (exclusive) to end a forced-split utterance cleanly on a sentence/clause boundary.
+
+    Returns split index `k` such that `words[:k]` is emitted now and `words[k:]` is carried
+    forward as the start of the next utterance. Returns None if no clean boundary exists.
+    """
+    if len(words) < 6 or total_dur_s < 3.5:
+        return None
+
+    # Prefer strong sentence punctuation (. ? ! ;) leaving at least 1.6s emitted and 0.45s tail.
+    for i in range(len(words) - 2, 1, -1):
+        w = words[i].word.strip()
+        if not w:
+            continue
+        if w[-1] in ".?!;" and words[i].end >= 1.6 and (total_dur_s - words[i].end) >= 0.35:
+            return i + 1
+
+    # Next prefer a comma or natural inter-word pause (>= 140 ms) in the second half.
+    for i in range(len(words) - 2, max(2, len(words) // 2 - 1), -1):
+        w = words[i].word.strip()
+        gap = words[i + 1].start - words[i].end
+        if ((w and w[-1] in ",:") or gap >= 0.14) and words[i].end >= 2.2 and (total_dur_s - words[i].end) >= 0.4:
+            return i + 1
+
+    return None
+
+
 class ChannelTracker:
-    """Streaming VAD + utterance segmentation state for one audio channel (mic or sys)."""
+    """Streaming VAD + snappy sentence-boundary utterance state for one audio channel."""
 
     def __init__(self, name: str, vad_model: SileroVadModel, cfg: ServerConfig):
         self.name = name
@@ -71,6 +131,8 @@ class ChannelTracker:
         self.last_interim_text: str = ""
         self.interim_in_flight: bool = False
         self.prev_final_text: str = ""
+        # Leftover audio carried over when a continuous monologue is split at a sentence boundary.
+        self.carry_prefix: Optional[Tuple[datetime, np.ndarray]] = None
 
     def reset_utterance(self) -> None:
         self.in_speech = False
@@ -84,24 +146,37 @@ class ChannelTracker:
         self.last_interim_frames = 0
         self.last_interim_text = ""
 
+    def set_carry_prefix(self, started_at: datetime, tail_audio: np.ndarray) -> None:
+        if tail_audio.size >= 1600:  # >= 100ms
+            self.carry_prefix = (started_at, tail_audio.copy())
+
+    def consume_carry_prefix(self) -> Optional[Tuple[datetime, np.ndarray]]:
+        c = self.carry_prefix
+        self.carry_prefix = None
+        return c
+
     def ingest(
         self,
         samples: np.ndarray,
-    ) -> tuple[List[tuple[str, datetime, np.ndarray]], Optional[tuple[str, np.ndarray]]]:
-        """Feed float32 samples; returns (list_of_finalized_utterances, optional_interim_snapshot)."""
+    ) -> tuple[List[FinalizedChunk], Optional[tuple[str, np.ndarray]]]:
+        """Feed float32 samples; returns (finalized_chunks, optional_interim_snapshot)."""
         if samples.size == 0:
             return [], None
 
         buf = np.concatenate([self.frame_carry, samples]) if self.frame_carry.size else samples
         n_frames = buf.size // WINDOW_SAMPLES
         rem = buf.size % WINDOW_SAMPLES
-        self.frame_carry = buf[n_frames * WINDOW_SAMPLES :].copy() if rem else np.zeros(0, dtype=np.float32)
+        self.frame_carry = (
+            buf[n_frames * WINDOW_SAMPLES :].copy()
+            if rem
+            else np.zeros(0, dtype=np.float32)
+        )
 
-        finalized: List[tuple[str, datetime, np.ndarray]] = []
+        finalized: List[FinalizedChunk] = []
         frame_ms = (WINDOW_SAMPLES / SAMPLE_RATE) * 1000.0  # 32ms
         min_silence_frames = max(4, int(self.cfg.vad_min_silence_ms / frame_ms))
         min_speech_frames = max(3, int(self.cfg.vad_min_speech_ms / frame_ms))
-        soft_max_frames = int((self.cfg.vad_max_utterance_s * 0.72) * 1000.0 / frame_ms)
+        soft_max_frames = int(self.cfg.vad_soft_utterance_s * 1000.0 / frame_ms)
         hard_max_frames = int(self.cfg.vad_max_utterance_s * 1000.0 / frame_ms)
 
         thresh_on = self.cfg.vad_threshold
@@ -137,44 +212,58 @@ class ChannelTracker:
                     self.silence_frames += 1
 
                 total_frames = len(self.utterance_frames)
-                # Finalize on natural pause, soft clause pause after ~8.5s, or hard ceiling at 12s.
-                should_finalize = (
-                    self.silence_frames >= min_silence_frames
-                    or (total_frames >= soft_max_frames and self.silence_frames >= 6)
-                    or total_frames >= hard_max_frames
-                )
-                if should_finalize:
+                natural_pause = self.silence_frames >= min_silence_frames
+                # After ~3.8s, even a tiny 160ms (5 frames) breath pause triggers clean finalization.
+                soft_pause = total_frames >= soft_max_frames and self.silence_frames >= 5
+                hard_cap = total_frames >= hard_max_frames
+
+                if natural_pause or soft_pause or hard_cap:
                     if self.speech_frames >= min_speech_frames and self.segment_id and self.started_at:
-                        # Trim excess trailing silence while keeping ~120ms (4 frames) for clean word release.
-                        trim_tail = max(0, self.silence_frames - 4)
-                        keep = self.utterance_frames[: len(self.utterance_frames) - trim_tail] if trim_tail else self.utterance_frames
+                        trim_tail = max(0, self.silence_frames - 4) if (natural_pause or soft_pause) else 0
+                        keep = (
+                            self.utterance_frames[: len(self.utterance_frames) - trim_tail]
+                            if trim_tail
+                            else self.utterance_frames
+                        )
                         if keep:
-                            finalized.append((self.segment_id, self.started_at, np.concatenate(keep)))
+                            finalized.append(
+                                FinalizedChunk(
+                                    segment_id=self.segment_id,
+                                    started_at=self.started_at,
+                                    audio=np.concatenate(keep),
+                                    forced_cut=hard_cap and not natural_pause and not soft_pause,
+                                )
+                            )
                     self.pre_roll.clear()
                     self.reset_utterance()
 
-        # Check whether to emit a live interim preview snapshot.
         interim_snap: Optional[tuple[str, np.ndarray]] = None
         if self.in_speech and not self.interim_in_flight and self.segment_id:
             now = time.monotonic()
             total_frames = len(self.utterance_frames)
             elapsed_ms = (now - self.last_interim_at) * 1000.0
             new_frames = total_frames - self.last_interim_frames
-            # Trigger interim once we have >= 550ms audio and >= 350ms since last interim.
-            if total_frames >= 18 and new_frames >= 8 and elapsed_ms >= self.cfg.interim_interval_ms:
+            if total_frames >= 16 and new_frames >= 8 and elapsed_ms >= self.cfg.interim_interval_ms:
                 self.last_interim_at = now
                 self.last_interim_frames = total_frames
                 interim_snap = (self.segment_id, np.concatenate(self.utterance_frames))
 
         return finalized, interim_snap
 
-    def flush(self) -> Optional[tuple[str, datetime, np.ndarray]]:
-        """Force-finalize any active speech buffer (on pause/stop)."""
+    def flush(self) -> Optional[FinalizedChunk]:
+        carry = self.consume_carry_prefix()
         if self.in_speech and self.speech_frames >= 4 and self.segment_id and self.started_at and self.utterance_frames:
-            out = (self.segment_id, self.started_at, np.concatenate(self.utterance_frames))
+            audio = np.concatenate(self.utterance_frames)
+            started = self.started_at
+            if carry is not None:
+                started = carry[0]
+                audio = np.concatenate([carry[1], audio])
+            out = FinalizedChunk(segment_id=self.segment_id, started_at=started, audio=audio, forced_cut=False)
             self.reset_utterance()
             return out
         self.reset_utterance()
+        if carry is not None and carry[1].size >= 6400:
+            return FinalizedChunk(segment_id=str(uuid.uuid4()), started_at=carry[0], audio=carry[1], forced_cut=False)
         return None
 
 
@@ -214,6 +303,13 @@ class StreamingPipeline:
             self.channels["sys"] = ChannelTracker("sys", vad_model, server_cfg)
 
         self.recent_context: Deque[str] = deque(maxlen=6)
+        # Cross-channel echo-bleed dedup history (Call mode):
+        # stores (monotonic_ts, segment_id, normalized_words, optional_embedding).
+        self._recent_sys_texts: Deque[Tuple[float, str, List[str]]] = deque(maxlen=16)
+        self._recent_mic_emitted: Deque[Tuple[float, str, List[str]]] = deque(maxlen=12)
+        self._last_sys_interim_words: Tuple[float, List[str]] = (0.0, [])
+        self._last_sys_embedding: Tuple[float, Optional[np.ndarray]] = (0.0, None)
+
         self._tasks: set[asyncio.Task] = set()
         self._channel_final_locks: Dict[str, asyncio.Lock] = {
             k: asyncio.Lock() for k in self.channels
@@ -238,10 +334,54 @@ class StreamingPipeline:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    def _is_mic_text_bleed(self, text: str) -> bool:
+        """Check if a mic transcription duplicates recent system audio (speaker bleed)."""
+        if self.scfg.audio_mode != "call":
+            return False
+        words = normalize_words(text)
+        if len(words) < 3:
+            return False
+        now = time.monotonic()
+        # Check against recent finalized sys utterances (within 12s).
+        combined_sys: List[str] = []
+        for ts, _sid, sw in self._recent_sys_texts:
+            if now - ts <= 12.0:
+                if text_overlap_ratio(words, sw) >= 0.45:
+                    return True
+                combined_sys.extend(sw)
+        # Also check against live sys interim (within 6s) and concatenated recent sys window.
+        if now - self._last_sys_interim_words[0] <= 6.0:
+            if text_overlap_ratio(words, self._last_sys_interim_words[1]) >= 0.45:
+                return True
+            combined_sys.extend(self._last_sys_interim_words[1])
+        if combined_sys and text_overlap_ratio(words, combined_sys) >= 0.52:
+            return True
+        return False
+
+    async def _retract_duplicate_mic_segments(self, sys_text: str) -> None:
+        """If mic emitted speaker bleed slightly BEFORE sys finalized, retract that ghost mic segment."""
+        if self.scfg.audio_mode != "call":
+            return
+        sys_words = normalize_words(sys_text)
+        if len(sys_words) < 3:
+            return
+        now = time.monotonic()
+        to_remove: List[str] = []
+        kept: List[Tuple[float, str, List[str]]] = []
+        for ts, mid, mw in self._recent_mic_emitted:
+            if now - ts <= 12.0 and text_overlap_ratio(mw, sys_words) >= 0.45:
+                to_remove.append(mid)
+            else:
+                kept.append((ts, mid, mw))
+        self._recent_mic_emitted.clear()
+        self._recent_mic_emitted.extend(kept)
+        for mid in to_remove:
+            logger.info("Retracting speaker-bleed mic segment %s (matched sys transcript)", mid)
+            await self.send_json({"type": "retract", "segment_id": mid})
+
     async def ingest_pcm(self, pcm_bytes: bytes) -> None:
         if self._closed or not pcm_bytes:
             return
-        # Ensure aligned Int16 bytes.
         n_int16 = len(pcm_bytes) // 2
         if n_int16 == 0:
             return
@@ -254,7 +394,6 @@ class StreamingPipeline:
             stereo = raw[: n_frames * 2].reshape(-1, 2)
             mic_raw = stereo[:, 0]
             sys_raw = stereo[:, 1]
-            # Suppress speaker bleed from sys -> mic in Call mode.
             mic_clean = (
                 self.echo.process(mic_raw, sys_raw)
                 if self.scfg.audio_mode == "call"
@@ -269,8 +408,8 @@ class StreamingPipeline:
         ch = self.channels[ch_name]
         finalized, interim_snap = ch.ingest(samples)
 
-        for seg_id, started_at, audio in finalized:
-            self._spawn(self._finalize_utterance(ch_name, seg_id, started_at, audio))
+        for chunk in finalized:
+            self._spawn(self._finalize_utterance(ch_name, chunk))
 
         if interim_snap is not None:
             seg_id, audio = interim_snap
@@ -281,8 +420,7 @@ class StreamingPipeline:
         for ch_name, ch in self.channels.items():
             flushed = ch.flush()
             if flushed is not None:
-                seg_id, started_at, audio = flushed
-                await self._finalize_utterance(ch_name, seg_id, started_at, audio)
+                await self._finalize_utterance(ch_name, flushed)
 
     async def close(self) -> None:
         self._closed = True
@@ -299,23 +437,33 @@ class StreamingPipeline:
     async def _run_interim(self, ch_name: str, seg_id: str, audio: np.ndarray) -> None:
         ch = self.channels[ch_name]
         try:
+            # Prepend carried sentence tail if any so live preview reads continuously!
+            full_audio = (
+                np.concatenate([ch.carry_prefix[1], audio])
+                if ch.carry_prefix is not None
+                else audio
+            )
             res = await asyncio.to_thread(
                 self.whisper.transcribe_interim,
-                audio,
+                full_audio,
                 self.scfg.source_language,
                 self.scfg.keywords,
                 ch.prev_final_text,
             )
-            # Only emit if this utterance is still active!
             if self._closed or ch.segment_id != seg_id or not res.text:
                 return
+
+            if ch_name == "sys":
+                self._last_sys_interim_words = (time.monotonic(), normalize_words(res.text))
+            elif ch_name == "mic" and self._is_mic_text_bleed(res.text):
+                return
+
             stable = longest_common_word_prefix(ch.last_interim_text, res.text)
             ch.last_interim_text = res.text
 
-            # Best-effort speaker hint for live preview.
-            speaker = "You" if (self.scfg.audio_mode == "call" and ch_name == "mic") else None
-            color = None
             is_self = self.scfg.audio_mode == "call" and ch_name == "mic"
+            speaker = "You" if is_self else None
+            color = None
             if is_self:
                 self_prof = self.tracker.store.get_self_profile()
                 if self_prof:
@@ -323,7 +471,7 @@ class StreamingPipeline:
                     color = self_prof.color
             else:
                 prev = self.tracker._last_by_channel.get(ch_name)
-                if prev and (time.monotonic() - prev[0]) < 5.0:
+                if prev and (time.monotonic() - prev[0]) < 8.0:
                     speaker = prev[1].speaker
                     color = prev[1].speaker_color
 
@@ -347,29 +495,72 @@ class StreamingPipeline:
         finally:
             ch.interim_in_flight = False
 
-    async def _finalize_utterance(
-        self,
-        ch_name: str,
-        seg_id: str,
-        started_at: datetime,
-        audio: np.ndarray,
-    ) -> None:
-        # Serialize finalizations per channel so segments stay strictly ordered.
+    async def _finalize_utterance(self, ch_name: str, chunk: FinalizedChunk) -> None:
         async with self._channel_final_locks[ch_name]:
             try:
                 ch = self.channels[ch_name]
+                audio = chunk.audio
+                started_at = chunk.started_at
+                seg_id = chunk.segment_id
+
+                # Prepend any leftover sentence tail carried from the previous forced cut.
+                carry = ch.consume_carry_prefix()
+                if carry is not None:
+                    started_at = carry[0]
+                    audio = np.concatenate([carry[1], audio])
+
                 dur_s = float(audio.size) / SAMPLE_RATE
+
+                # 1. Forced continuous-speech split: use word timestamps to cut cleanly on a
+                #    sentence/clause boundary and carry the remaining tail to the next utterance!
+                if chunk.forced_cut and dur_s >= 4.0:
+                    res = await asyncio.to_thread(
+                        self.whisper.transcribe_final,
+                        audio,
+                        self.scfg.source_language,
+                        self.scfg.keywords,
+                        ch.prev_final_text,
+                        True,
+                    )
+                    if not res.text:
+                        return
+                    split_idx = find_sentence_split(res.words, dur_s)
+                    if split_idx is not None:
+                        emit_words = res.words[:split_idx]
+                        tail_words = res.words[split_idx:]
+                        emit_text = "".join(w.word for w in emit_words).strip()
+                        cut_t = max(1.2, min(dur_s - 0.3, tail_words[0].start - 0.04))
+                        cut_sample = int(cut_t * SAMPLE_RATE)
+                        ch.set_carry_prefix(
+                            started_at + timedelta(seconds=cut_sample / SAMPLE_RATE),
+                            audio[cut_sample:],
+                        )
+                        if emit_text:
+                            await self._emit_final_segment(
+                                ch_name,
+                                seg_id,
+                                started_at,
+                                audio[:cut_sample],
+                                emit_text,
+                                res.language,
+                                res.elapsed_ms,
+                            )
+                        return
+                    await self._emit_final_segment(
+                        ch_name, seg_id, started_at, audio, res.text, res.language, res.elapsed_ms
+                    )
+                    return
+
+                # 2. Check for mid-utterance speaker change on long multi-speaker utterances.
                 check_split = (
-                    dur_s >= 4.8
+                    dur_s >= 5.5
                     and not (self.scfg.audio_mode == "call" and ch_name == "mic")
                 )
-
                 split_t: Optional[float] = None
                 if check_split:
                     split_t = await asyncio.to_thread(self.tracker.find_speaker_split_time, audio)
 
                 if split_t is not None:
-                    # Run beam decode with word timestamps so we split cleanly at word boundaries.
                     res = await asyncio.to_thread(
                         self.whisper.transcribe_final,
                         audio,
@@ -384,7 +575,10 @@ class StreamingPipeline:
                     second_words = [w for w in res.words if (w.start + w.end) * 0.5 >= split_t]
                     if first_words and second_words:
                         cut_sample = int(second_words[0].start * SAMPLE_RATE)
-                        cut_sample = max(int(1.2 * SAMPLE_RATE), min(audio.size - int(1.2 * SAMPLE_RATE), cut_sample))
+                        cut_sample = max(
+                            int(1.2 * SAMPLE_RATE),
+                            min(audio.size - int(1.2 * SAMPLE_RATE), cut_sample),
+                        )
                         parts = [
                             (
                                 seg_id,
@@ -405,12 +599,12 @@ class StreamingPipeline:
                                     ch_name, p_id, p_start, p_audio, p_text, res.language, res.elapsed_ms
                                 )
                         return
-                    else:
-                        await self._emit_final_segment(
-                            ch_name, seg_id, started_at, audio, res.text, res.language, res.elapsed_ms
-                        )
-                        return
+                    await self._emit_final_segment(
+                        ch_name, seg_id, started_at, audio, res.text, res.language, res.elapsed_ms
+                    )
+                    return
 
+                # 3. Normal utterance finalization.
                 res = await asyncio.to_thread(
                     self.whisper.transcribe_final,
                     audio,
@@ -443,12 +637,50 @@ class StreamingPipeline:
     ) -> None:
         if self._closed:
             return
+
+        # Cross-channel echo bleed safety net (Layer 2: semantic/text dedup + Layer 3: voiceprint match).
+        if ch_name == "mic" and self.scfg.audio_mode == "call":
+            if self._is_mic_text_bleed(text):
+                logger.info("Dropped mic speaker-bleed duplicate: %s", text[:60])
+                return
+            # Layer 3: if mic voice matches the active sys speaker's embedding and NOT user's enrolled self voice -> bleed!
+            now = time.monotonic()
+            sys_ts, sys_emb = self._last_sys_embedding
+            if sys_emb is not None and (now - sys_ts) <= 10.0:
+                mic_emb, _ = await asyncio.to_thread(
+                    self.tracker.embedder.extract, audio, True, 0.75
+                )
+                if mic_emb is not None:
+                    sys_sim = float(np.dot(mic_emb, sys_emb))
+                    self_prof = self.tracker.store.get_self_profile()
+                    self_sim = self_prof.score(mic_emb) if self_prof else 0.0
+                    if sys_sim >= 0.58 and sys_sim > self_sim + 0.08:
+                        logger.info(
+                            "Dropped mic speaker-bleed by voiceprint (sys_sim=%.3f, self_sim=%.3f): %s",
+                            sys_sim,
+                            self_sim,
+                            text[:60],
+                        )
+                        return
+
         ch = self.channels[ch_name]
         ch.prev_final_text = text
 
         match, retro_update = await asyncio.to_thread(
             self.tracker.identify, seg_id, ch_name, audio
         )
+
+        # Record sys text & voiceprint for echo bleed detection; retract any earlier bleed mic segments.
+        now = time.monotonic()
+        if ch_name == "sys":
+            self._recent_sys_texts.append((now, seg_id, normalize_words(text)))
+            # Grab the latest cluster centroid as recent sys voiceprint.
+            cl = self.tracker._clusters.get(match.speaker_cluster_id)
+            if cl is not None:
+                self._last_sys_embedding = (now, cl.centroid.copy())
+            await self._retract_duplicate_mic_segments(text)
+        elif ch_name == "mic":
+            self._recent_mic_emitted.append((now, seg_id, normalize_words(text)))
 
         needs_translation = (
             self.scfg.translate

@@ -92,6 +92,10 @@ export function Overlay() {
           ),
         );
       }),
+      listen<{ id: string }>("segment:retract", (e) => {
+        setPending((cur) => (cur?.id === e.payload.id ? null : cur));
+        setSegments((prev) => prev.filter((s) => s.id !== e.payload.id));
+      }),
       listen<Segment>("segment:pending", (e) => setPending(e.payload)),
       listen<{ mode: string }>("overlay:mode", (e) => setMode(e.payload.mode)),
       listen<{ font_size: number; locked: boolean }>("overlay:settings", (e) => {
@@ -234,9 +238,12 @@ export function Overlay() {
         )}
         {segments.map((s) => {
           const spkColor = s.speaker_color || (s.is_self ? "#34d399" : "#58b8ff");
+          const sameText =
+            !!s.english &&
+            s.english.trim().toLowerCase() === s.dutch.trim().toLowerCase();
           return (
             <div key={s.id} className="overlay-line enter" data-tauri-drag-region>
-              {showNL && (
+              {showNL && !sameText && (
                 <div className="line">
                   <span className="hl nl">
                     {s.speaker && (
@@ -251,7 +258,7 @@ export function Overlay() {
               {showEN && (
                 <div className="line">
                   <span className="hl en">
-                    {!showNL && s.speaker && (
+                    {(!showNL || sameText) && s.speaker && (
                       <span className="ov-speaker" style={{ color: spkColor }}>
                         {s.speaker}:{" "}
                       </span>
@@ -263,10 +270,10 @@ export function Overlay() {
             </div>
           );
         })}
-        {pending && showNL && (
+        {pending && (showNL || showEN) && (
           <div className="overlay-line pending" data-tauri-drag-region>
             <div className="line">
-              <span className="hl nl">
+              <span className={`hl ${showNL ? "nl" : "en"}`}>
                 {pending.speaker && (
                   <span
                     className="ov-speaker"

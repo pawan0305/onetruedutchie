@@ -157,6 +157,9 @@ pub enum ServerEvent {
         is_self: bool,
         segment_ids: Vec<String>,
     },
+    Retract {
+        segment_id: String,
+    },
     Status(DgStatus),
     Error(String),
     Closed,
@@ -399,6 +402,9 @@ fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
             speaker_color: m.speaker_color.unwrap_or_else(|| "#58b8ff".into()),
             is_self: m.is_self,
             segment_ids: m.segment_ids,
+        }),
+        "retract" => Some(ServerEvent::Retract {
+            segment_id: m.segment_id.unwrap_or_default(),
         }),
         "error" => Some(ServerEvent::Error(
             m.message.or(m.error).unwrap_or_else(|| "server error".into()),

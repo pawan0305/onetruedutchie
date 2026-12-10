@@ -91,6 +91,13 @@ const SegmentRow = memo(function SegmentRow({
   const speakerName = seg.speaker || (seg.is_self ? "You" : "Speaker");
   const isRecognized = !!seg.speaker_profile_id;
   const srcTag = seg.language ? seg.language.toUpperCase() : sourceLabel;
+  // Only split into 2 columns when translation is enabled AND differs from the source text
+  // (or is still translating). Avoids duplicating identical EN | EN text side-by-side!
+  const isTranslatedPair =
+    showEnglish &&
+    (seg.english === null ||
+      seg.english === undefined ||
+      seg.english.trim().toLowerCase() !== seg.dutch.trim().toLowerCase());
 
   return (
     <div
@@ -119,13 +126,14 @@ const SegmentRow = memo(function SegmentRow({
                 ✓
               </span>
             )}
-            {!isRecognized && (
-              <span className="voiceprint-hint">name</span>
-            )}
           </button>
           <span className="segment-meta">
             {seg.channel === "mic" ? "mic" : seg.channel === "sys" ? "call" : ""}
-            {seg.language ? ` · ${seg.language.toUpperCase()}` : ""}
+            {isTranslatedPair
+              ? ` · ${srcTag} → ${targetLabel}`
+              : seg.language
+                ? ` · ${srcTag}`
+                : ""}
           </span>
           <span className="segment-time">{fmtTime(seg.started_at)}</span>
         </div>
@@ -134,16 +142,16 @@ const SegmentRow = memo(function SegmentRow({
         {groupedWithPrev && (
           <div className="segment-time-gutter">{fmtTime(seg.started_at)}</div>
         )}
-        <div className={`segment-cols${showEnglish ? "" : " single"}`}>
+        <div className={`segment-cols${isTranslatedPair ? "" : " single"}`}>
           <div className="col nl">
-            {showEnglish && !groupedWithPrev && (
+            {isTranslatedPair && !groupedWithPrev && (
               <div className="lang-label">{srcTag}</div>
             )}
             <div className="text">
               {highlightMatch(seg.dutch, searchQuery)}
             </div>
           </div>
-          {showEnglish && (
+          {isTranslatedPair && (
             <div className="col en">
               {!groupedWithPrev && (
                 <div className="lang-label">{targetLabel}</div>
@@ -166,10 +174,8 @@ const SegmentRow = memo(function SegmentRow({
 /** Isolated live pending utterance block — renders confirmed prefix solid & tentative tail gently faded. */
 const LivePendingRow = memo(function LivePendingRow({
   pending,
-  showEnglish,
 }: {
   pending: Segment;
-  showEnglish: boolean;
 }) {
   const color = pending.speaker_color || (pending.is_self ? "#34d399" : "#58b8ff");
   const stable = pending.stable_text || "";
@@ -194,19 +200,14 @@ const LivePendingRow = memo(function LivePendingRow({
         <span className="segment-meta">live</span>
       </div>
       <div className="segment-body-row">
-        <div className={`segment-cols${showEnglish ? "" : " single"}`}>
-          <div className="col nl">
+        <div className="segment-cols single">
+          <div className="col en">
             <div className="text">
               {stablePart && <span className="live-stable">{stablePart}</span>}
               <span className="live-tentative">{tailPart || "…"}</span>
               <span className="live-cursor" />
             </div>
           </div>
-          {showEnglish && (
-            <div className="col en">
-              <div className="text muted">…</div>
-            </div>
-          )}
         </div>
       </div>
     </div>
@@ -610,7 +611,7 @@ export function TranscriptPane({
           })}
 
           {running && pending && !speakerFilter && !searchQuery && (
-            <LivePendingRow pending={pending} showEnglish={showEnglish} />
+            <LivePendingRow pending={pending} />
           )}
         </div>
 

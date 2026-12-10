@@ -1001,7 +1001,7 @@ pub async fn regenerate_summary(
         }
         let meeting = handle.meeting.clone();
         tokio::spawn(async move {
-            match llm.summarize(&transcript).await {
+            match summarize_chunked(&llm, &transcript).await {
                 Ok((s, usage)) => {
                     let now = Utc::now();
                     {
@@ -1041,7 +1041,7 @@ pub async fn regenerate_summary(
         if transcript.trim().is_empty() {
             return;
         }
-        match llm.summarize(&transcript).await {
+        match summarize_chunked(&llm, &transcript).await {
             Ok((s, usage)) => {
                 let now = Utc::now();
                 let mut updated = m.clone();
@@ -1099,15 +1099,34 @@ pub async fn ask_question(
     let app_state = state.inner().clone();
     let llm = LlmClient::from_settings(an_key, settings::read_target_language());
 
-    let (transcript, history): (String, Vec<(String, String)>) = {
+    let (raw_transcript, summary_opt, history): (String, Option<String>, Vec<(String, String)>) = {
         let m = meeting_arc.read();
         (
             m.source_text(),
+            m.summary.clone(),
             m.chat
                 .iter()
                 .map(|c| (c.role.clone(), c.content.clone()))
                 .collect(),
         )
+    };
+    // Keep local GPU chat within comfortable context (~22k chars ≈ 6k tokens) while preserving
+    // any generated meeting summary + the most recent portion of the transcript.
+    let transcript = if settings::read_llm_provider() == "server" && raw_transcript.len() > 22_000 {
+        let tail_start = raw_transcript
+            .char_indices()
+            .rev()
+            .nth(20_000)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let tail = &raw_transcript[tail_start..];
+        if let Some(sum) = summary_opt {
+            format!("Earlier meeting summary:\n{sum}\n\nRecent transcript:\n{tail}")
+        } else {
+            format!("(Earlier portion truncated for local GPU context)\n{tail}")
+        }
+    } else {
+        raw_transcript
     };
 
     {
@@ -1556,6 +1575,20 @@ async fn handle_server_event(
                 state.emit("meeting:update", snap);
             }
         }
+        ServerEvent::Retract { segment_id } => {
+            if let Ok(id) = Uuid::parse_str(&segment_id) {
+                let mut removed = false;
+                {
+                    let mut m = meeting.write();
+                    let before = m.segments.len();
+                    m.segments.retain(|s| s.id != id);
+                    removed = m.segments.len() != before;
+                }
+                if removed {
+                    state.emit("segment:retract", json!({ "id": id }));
+                }
+            }
+        }
         ServerEvent::Error(msg) => {
             state.emit("error", json!({ "message": msg }));
         }
@@ -1913,6 +1946,46 @@ fn spawn_translate(
             }
         }
     });
+}
+
+/// Summarize transcripts of any length cleanly: single pass when under the
+/// context budget, or map-reduce hierarchical summary for long 1+ hour meetings.
+async fn summarize_chunked(
+    llm: &LlmClient,
+    transcript: &str,
+) -> Result<(String, crate::anthropic::Usage)> {
+    const MAX_SINGLE_CHARS: usize = 18_000;
+    if transcript.len() <= MAX_SINGLE_CHARS {
+        return llm.summarize(transcript).await;
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in transcript.lines() {
+        if !cur.is_empty() && cur.len() + line.len() + 1 > 14_000 {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur);
+    }
+
+    let mut total_usage = crate::anthropic::Usage::default();
+    let mut partials: Vec<String> = Vec::new();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let (part, u) = llm.summarize(chunk).await?;
+        total_usage.input_tokens += u.input_tokens + u.cache_creation_input_tokens;
+        total_usage.output_tokens += u.output_tokens;
+        total_usage.cache_read_input_tokens += u.cache_read_input_tokens;
+        partials.push(format!("Part {}:\n{}", idx + 1, part.trim()));
+    }
+    let combined = partials.join("\n\n");
+    let (final_sum, u) = llm.summarize(&combined).await?;
+    total_usage.input_tokens += u.input_tokens + u.cache_creation_input_tokens;
+    total_usage.output_tokens += u.output_tokens;
+    total_usage.cache_read_input_tokens += u.cache_read_input_tokens;
+    Ok((final_sum, total_usage))
 }
 
 fn emit_cost(state: &Arc<AppState>, meeting: &Arc<RwLock<Meeting>>) {

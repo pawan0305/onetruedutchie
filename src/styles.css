@@ -589,43 +589,63 @@ mark.search-hl {
 }
 
 .segment {
+  position: relative;
   content-visibility: auto;
-  contain-intrinsic-size: 0 74px;
-  padding: 10px 12px 10px 14px;
-  margin-bottom: 6px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
-  border-left: 3px solid var(--spk-color, var(--border));
+  contain-intrinsic-size: 0 64px;
+  padding: 9px 12px 9px 15px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  background: transparent;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
   transition: background 0.12s;
 }
+.segment::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 8px;
+  bottom: 8px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--spk-color, var(--border));
+  opacity: 0.85;
+}
 .segment:hover {
-  background: rgba(255, 255, 255, 0.038);
+  background: rgba(255, 255, 255, 0.028);
 }
 .segment.is-self {
-  background: rgba(52, 211, 153, 0.04);
+  background: rgba(52, 211, 153, 0.028);
 }
 .segment.grouped {
-  margin-top: -5px;
-  padding-top: 4px;
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
+  margin-top: -3px;
+  padding-top: 3px;
+  border-bottom-color: transparent;
+}
+.segment.grouped::before {
+  top: 0;
+  bottom: 0;
+  border-radius: 0;
+  opacity: 0.45;
 }
 .segment.pending {
-  background: rgba(88, 184, 255, 0.05);
-  border-left-style: dashed;
+  background: rgba(88, 184, 255, 0.045);
+  border-bottom: 0;
+}
+.segment.pending::before {
+  opacity: 0.55;
 }
 
 .segment-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 .speaker-badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.055);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 999px;
   padding: 2px 9px 2px 7px;

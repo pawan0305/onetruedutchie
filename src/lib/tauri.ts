@@ -154,6 +154,7 @@ export type EventHandlers = {
   "segment:pending": Segment;
   "segment:upsert": Segment;
   "segment:translated": { id: string; english: string | null; error?: string };
+  "segment:retract": { id: string };
   "summary:update": { summary: string; updated_at: string };
   "chat:user": { stream_id: string; question: string };
   "chat:delta": { stream_id: string; delta: string };

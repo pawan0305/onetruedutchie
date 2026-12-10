@@ -270,6 +270,14 @@ export function App() {
             : prev,
         );
       }),
+      on("segment:retract", ({ id }) => {
+        setPending((cur) => (cur?.id === id ? null : cur));
+        setMeeting((prev) =>
+          prev
+            ? { ...prev, segments: prev.segments.filter((s) => s.id !== id) }
+            : prev,
+        );
+      }),
       on("summary:update", ({ summary, updated_at }) =>
         setMeeting((prev) =>
           prev ? { ...prev, summary, summary_updated_at: updated_at } : prev,
