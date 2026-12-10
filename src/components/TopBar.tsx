@@ -1,28 +1,36 @@
-import { useEffect, useState } from "react";
-import type { AudioLevel, DgStatus, Meeting, MeetingCost, SettingsView } from "../lib/types";
+import { memo, useEffect, useState } from "react";
+import type {
+  DgStatus,
+  Meeting,
+  MeetingCost,
+  ServerHealth,
+  SettingsView,
+} from "../lib/types";
+import { AudioMeter } from "./AudioMeter";
 
 interface Props {
   meeting: Meeting | null;
   running: boolean;
   paused: boolean;
   settings: SettingsView | null;
-  audioLevel: AudioLevel;
   dgStatus: DgStatus;
+  serverHealth: ServerHealth | null;
+  speakersCount: number;
   cost: MeetingCost | null;
   onStart: () => void;
   onStop: () => void;
   onTogglePause: () => void;
   onOpenSettings: () => void;
+  onOpenSpeakers: () => void;
   onOpenHistory: () => void;
   onRenameMeeting: (title: string) => void;
   onToggleTranslate: (enabled: boolean) => void;
+  onToggleAudioMode: () => void;
   onCycleOverlay: () => void;
   onChangeOverlayFontSize: (delta: number) => void;
   onToggleOverlayLocked: () => void;
 }
 
-/// Deepgram nova-3 streaming ≈ $0.0043 / minute. Haiku 4.5 ≈ $1/Mtok in,
-/// $5/Mtok out, $0.1/Mtok cache-read. Rough $ ballpark for the top bar.
 function estimateCost(c: MeetingCost): number {
   const dg = (c.deepgram_audio_secs / 60) * 0.0043;
   const an =
@@ -32,32 +40,58 @@ function estimateCost(c: MeetingCost): number {
   return dg + an;
 }
 
-function VuBar({ value, color }: { value: number; color: string }) {
-  // Compress to log-ish scale so quiet speech is visible.
-  const v = Math.max(0, Math.min(1, value));
-  const pct = Math.min(100, Math.round(Math.sqrt(v) * 140));
-  return (
-    <div className="vu-track">
-      <div className="vu-fill" style={{ width: `${pct}%`, background: color }} />
-    </div>
-  );
-}
+/** Isolated 1Hz elapsed clock so TopBar/App never re-render every second. */
+const ElapsedClock = memo(function ElapsedClock({
+  startedAt,
+  running,
+  paused,
+}: {
+  startedAt: string;
+  running: boolean;
+  paused: boolean;
+}) {
+  const [elapsedSec, setElapsedSec] = useState(0);
 
-export function TopBar({
+  useEffect(() => {
+    const startMs = new Date(startedAt).getTime();
+    const update = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    };
+    update();
+    if (!running || paused) return;
+    const id = window.setInterval(update, 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt, running, paused]);
+
+  const hh = Math.floor(elapsedSec / 3600);
+  const mm = Math.floor((elapsedSec % 3600) / 60);
+  const ss = elapsedSec % 60;
+  const label =
+    hh > 0
+      ? `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`
+      : `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+
+  return <span className="elapsed-clock">{label}</span>;
+});
+
+export const TopBar = memo(function TopBar({
   meeting,
   running,
   paused,
   settings,
-  audioLevel,
   dgStatus,
+  serverHealth,
+  speakersCount,
   cost,
   onStart,
   onStop,
   onTogglePause,
   onOpenSettings,
+  onOpenSpeakers,
   onOpenHistory,
   onRenameMeeting,
   onToggleTranslate,
+  onToggleAudioMode,
   onCycleOverlay,
   onChangeOverlayFontSize,
   onToggleOverlayLocked,
@@ -68,12 +102,27 @@ export function TopBar({
     if (!running) setEditingTitle(null);
   }, [running, meeting?.id]);
 
-  const keysOk = !!settings?.deepgram_set && !!settings?.anthropic_set;
+  const ready = settings?.ready_to_start ?? false;
+  const isPrivate = settings?.is_fully_private ?? false;
+  const usingServer = settings?.stt_provider === "server";
+  const audioMode = settings?.audio_mode === "room" ? "room" : "call";
+  const targetShort = (settings?.target_language || "EN")
+    .slice(0, 2)
+    .toUpperCase();
+
+  const serverTitle = serverHealth
+    ? `${serverHealth.gpu?.name || "Private GPU"} · VRAM ${serverHealth.gpu?.vram_used_mib ?? 0}/${serverHealth.gpu?.vram_total_mib ?? 0} MiB · STT ${serverHealth.stt_model} · LLM ${serverHealth.llm_model} · ${serverHealth.latency_ms}ms`
+    : isPrivate
+      ? `Private GPU Server (${settings?.server_url || "configured"})`
+      : "Cloud API mode (click Settings to switch to Private GPU Server)";
 
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <span className="brand">OneTrueDutchie</span>
+        <span className="brand" title="OneTrueDutchie v1.0">
+          <span className="brand-dot" />
+          OneTrueDutchie
+        </span>
         {meeting ? (
           editingTitle !== null ? (
             <input
@@ -94,139 +143,183 @@ export function TopBar({
             <span
               className="title"
               onClick={() => running && setEditingTitle(meeting.title)}
-              title={running ? "click to rename" : ""}
+              title={running ? "Click to rename meeting" : ""}
             >
-              {meeting.title}
-              {running && !paused && <span className="rec-dot" />}
-              {running && paused && (
-                <span className="paused-badge" title="Meeting is paused">
-                  ⏸ paused
-                </span>
+              <span className="title-text">{meeting.title}</span>
+              {running && !paused && <span className="rec-dot" title="Recording live" />}
+              {running && (
+                <ElapsedClock
+                  startedAt={meeting.started_at}
+                  running={running}
+                  paused={paused}
+                />
               )}
+              {running && paused && <span className="paused-badge">PAUSED</span>}
             </span>
           )
         ) : (
-          <span className="title muted">No meeting</span>
+          <span className="title muted">Ready</span>
         )}
       </div>
+
       <div className="topbar-right">
-        {running && (
-          <div className="vu-meters" title={`Mic ${(audioLevel.mic * 100).toFixed(0)}% / Sys ${(audioLevel.sys * 100).toFixed(0)}%`}>
-            <div className="vu-row">
-              <span className="vu-label">M</span>
-              <VuBar value={audioLevel.mic} color="#ffb380" />
-            </div>
-            <div className="vu-row">
-              <span className="vu-label">S</span>
-              <VuBar value={audioLevel.sys} color="#7fb3ff" />
-            </div>
-          </div>
-        )}
-        {running && (
+        {running && <AudioMeter active={running && !paused} />}
+
+        <button
+          className={`privacy-pill ${isPrivate ? "private" : "cloud"}`}
+          onClick={onOpenSettings}
+          title={serverTitle}
+        >
           <span
-            className={`dg-status dg-status-${dgStatus}`}
-            title={
-              dgStatus === "connected" ? "Deepgram connected"
-              : dgStatus === "reconnecting" ? "Deepgram reconnecting…"
-              : "Deepgram disconnected"
-            }
+            className={`status-dot ${
+              running
+                ? `dg-status-${dgStatus}`
+                : serverHealth?.ok
+                  ? "dg-status-connected"
+                  : isPrivate
+                    ? "dg-status-idle"
+                    : "dg-status-cloud"
+            }`}
           />
-        )}
-        {cost && (cost.deepgram_audio_secs > 0 || cost.anthropic_output_tokens > 0) && (
-          <span
-            className="pane-sub"
-            title={`Deepgram ${(cost.deepgram_audio_secs / 60).toFixed(1)} min · Claude in ${cost.anthropic_input_tokens} / out ${cost.anthropic_output_tokens}`}
-          >
-            ${estimateCost(cost).toFixed(3)}
+          <span>
+            {isPrivate
+              ? serverHealth?.ok
+                ? `Private GPU · ${serverHealth.latency_ms}ms`
+                : "Private GPU"
+              : "Cloud API"}
           </span>
-        )}
-        {!keysOk && (
-          <span className="warn" onClick={onOpenSettings}>
-            ⚠ keys not set
-          </span>
-        )}
-        <button
-          className={`ghost ${settings?.translate ? "" : "muted"}`}
-          onClick={() => onToggleTranslate(!(settings?.translate ?? true))}
-          title={settings?.translate
-            ? "Translation on — click to turn off"
-            : "Translation off — click to turn on"}
-        >
-          Translate: {settings?.translate ? "on" : "off"}
         </button>
-        <button
-          className={`ghost ${settings?.overlay_mode === "off" ? "muted" : ""}`}
-          onClick={onCycleOverlay}
-          title="Subtitles overlay: click to cycle off → dual → EN-only"
-        >
-          Subtitles: {
-            settings?.overlay_mode === "dual" ? "NL+EN"
-              : settings?.overlay_mode === "en" ? "EN"
-              : "off"
-          }
-        </button>
-        {settings?.overlay_mode !== "off" && (
-          <>
-            <button
-              className="ghost"
-              onClick={() => onChangeOverlayFontSize(-2)}
-              title="Smaller subtitle text"
+
+        {!isPrivate &&
+          cost &&
+          (cost.deepgram_audio_secs > 0 || cost.anthropic_output_tokens > 0) && (
+            <span
+              className="pane-sub"
+              title={`Deepgram ${(cost.deepgram_audio_secs / 60).toFixed(1)} min · LLM ${cost.anthropic_input_tokens} in / ${cost.anthropic_output_tokens} out`}
             >
-              A−
-            </button>
-            <span className="pane-sub" style={{ minWidth: 22, textAlign: "center" }}>
-              {settings?.overlay_font_size ?? 24}
+              ${estimateCost(cost).toFixed(3)}
             </span>
-            <button
-              className="ghost"
-              onClick={() => onChangeOverlayFontSize(2)}
-              title="Bigger subtitle text"
-            >
-              A+
-            </button>
-            <button
-              className="ghost"
-              onClick={onToggleOverlayLocked}
-              title={settings?.overlay_locked
-                ? "Locked (click-through). Click to unlock and drag/resize."
-                : "Unlocked. Click to lock and make click-through."}
-            >
-              {settings?.overlay_locked ? "🔒" : "🔓"}
-            </button>
-          </>
+          )}
+
+        {!ready && (
+          <button className="warn" onClick={onOpenSettings}>
+            ⚠ Configure server
+          </button>
         )}
-        <button onClick={onOpenHistory}>History</button>
-        {running ? (
-          <>
+
+        <div className="pill-group">
+          {usingServer && (
             <button
-              className={paused ? "primary" : "ghost"}
-              onClick={onTogglePause}
+              className="pill-btn"
+              onClick={onToggleAudioMode}
               title={
-                paused
-                  ? "Resume — bytes start flowing to Deepgram again"
-                  : "Pause — stop billing for Deepgram + Claude during a break"
+                audioMode === "call"
+                  ? "Call Mode: Mic = You, System Audio = Remote speakers (echo-suppressed). Click for In-Person Room Mode."
+                  : "Room Mode: Multi-speaker voice fingerprinting on Microphone. Click for Online Call Mode."
               }
+            >
+              {audioMode === "call" ? "🎧 Call" : "🎙 Room"}
+            </button>
+          )}
+          <button
+            className={`pill-btn${settings?.translate ? " active" : ""}`}
+            onClick={() => onToggleTranslate(!(settings?.translate ?? true))}
+            title={
+              settings?.translate
+                ? `Live translation to ${settings?.target_language || "English"} is ON`
+                : "Live translation is OFF"
+            }
+          >
+            🌐 {settings?.translate ? targetShort : "Off"}
+          </button>
+          <button
+            className={`pill-btn${settings?.overlay_mode !== "off" ? " active" : ""}`}
+            onClick={onCycleOverlay}
+            title="Floating subtitle overlay: Off → Dual → Translated only (⌘⇧S)"
+          >
+            CC:{" "}
+            {settings?.overlay_mode === "dual"
+              ? "Dual"
+              : settings?.overlay_mode === "en"
+                ? targetShort
+                : "Off"}
+          </button>
+          {settings?.overlay_mode !== "off" && (
+            <>
+              <button
+                className="pill-btn compact"
+                onClick={() => onChangeOverlayFontSize(-2)}
+                title="Smaller subtitles"
+              >
+                A−
+              </button>
+              <button
+                className="pill-btn compact"
+                onClick={() => onChangeOverlayFontSize(2)}
+                title="Larger subtitles"
+              >
+                A+
+              </button>
+              <button
+                className={`pill-btn compact${settings?.overlay_locked ? "" : " active"}`}
+                onClick={onToggleOverlayLocked}
+                title={
+                  settings?.overlay_locked
+                    ? "Overlay locked (click-through). Click to unlock & reposition."
+                    : "Overlay unlocked. Click to lock click-through."
+                }
+              >
+                {settings?.overlay_locked ? "🔒" : "🔓"}
+              </button>
+            </>
+          )}
+        </div>
+
+        {usingServer && (
+          <button
+            className="ghost-btn"
+            onClick={onOpenSpeakers}
+            title="Manage learned speaker voiceprints & enroll your voice"
+          >
+            Voices{speakersCount > 0 ? ` (${speakersCount})` : ""}
+          </button>
+        )}
+        <button className="ghost-btn" onClick={onOpenHistory} title="Past meetings">
+          History
+        </button>
+
+        {running ? (
+          <div className="live-controls">
+            <button
+              className={paused ? "primary" : "ghost-btn"}
+              onClick={onTogglePause}
+              title={paused ? "Resume recording (⌘⇧P)" : "Pause recording (⌘⇧P)"}
             >
               {paused ? "▶ Resume" : "⏸ Pause"}
             </button>
-            <button className="primary danger" onClick={onStop}>
+            <button
+              className="primary danger"
+              onClick={onStop}
+              title="Stop & save meeting (⌘⇧R)"
+            >
               ◼ Stop
             </button>
-          </>
+          </div>
         ) : (
           <button
             className="primary"
             onClick={onStart}
-            disabled={!keysOk}
-            title={keysOk ? "" : "set API keys first"}
+            disabled={!ready}
+            title={ready ? "Start live meeting (⌘⇧R)" : "Configure Private GPU Server or API keys first"}
           >
-            ● Start meeting
+            ● Start
           </button>
         )}
-        <button onClick={onOpenSettings} title="Settings">
+
+        <button className="icon-btn" onClick={onOpenSettings} title="Settings (⌘,)">
           ⚙
         </button>
       </div>
     </header>
   );
-}
+});

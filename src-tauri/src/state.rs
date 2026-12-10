@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -13,16 +14,41 @@ use uuid::Uuid;
 pub struct Segment {
     pub id: Uuid,
     pub started_at: DateTime<Utc>,
+    /// Source-language transcription (kept named `dutch` for backward compat with saved meetings).
     pub dutch: String,
+    /// Target-language translation.
     #[serde(default)]
     pub english: Option<String>,
-    /// Free-form display name (kept for backward compat with old JSON files).
+    /// Human-readable speaker label (e.g. "You", "Klaas", "Speaker 1").
     #[serde(default)]
     pub speaker: Option<String>,
-    /// Deepgram diarization speaker id (0, 1, 2, …). Maps to a human name
-    /// via `Meeting::speaker_names` if the user labelled it.
+    /// Legacy Deepgram speaker id (kept for backward compat).
     #[serde(default)]
     pub speaker_id: Option<u32>,
+    /// Persistent server voiceprint profile UUID (if recognized/enrolled).
+    #[serde(default)]
+    pub speaker_profile_id: Option<String>,
+    /// Session-local cluster ID (used to retroactively relabel all turns of a voice).
+    #[serde(default)]
+    pub speaker_cluster_id: Option<String>,
+    /// Display accent color for this speaker badge.
+    #[serde(default)]
+    pub speaker_color: Option<String>,
+    /// Voiceprint match confidence (0..1).
+    #[serde(default)]
+    pub speaker_confidence: Option<f32>,
+    /// Capture source channel ("mic" | "sys").
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Detected ISO-639-1 language code ("nl", "en", ...).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// True if this segment is the local user ("You").
+    #[serde(default)]
+    pub is_self: bool,
+    /// Optional stabilized word prefix for live interims (never persisted for finals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_text: Option<String>,
     pub is_final: bool,
 }
 
@@ -35,16 +61,12 @@ pub struct ChatMessage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MeetingCost {
-    /// Seconds of audio streamed to Deepgram.
     #[serde(default)]
     pub deepgram_audio_secs: f64,
-    /// Anthropic input tokens consumed.
     #[serde(default)]
     pub anthropic_input_tokens: u64,
-    /// Anthropic output tokens consumed.
     #[serde(default)]
     pub anthropic_output_tokens: u64,
-    /// Cache-read tokens (cheaper); separate so totals stay honest.
     #[serde(default)]
     pub anthropic_cache_read_tokens: u64,
 }
@@ -64,17 +86,12 @@ pub struct Meeting {
     pub summary_updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub chat: Vec<ChatMessage>,
-    /// User-typed freeform notes for this meeting.
     #[serde(default)]
     pub notes: String,
-    /// Filter tags. Plain strings ("standup", "customer", "project-X").
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Mapping from Deepgram speaker_id → user-given human name.
-    /// Keys are stringified u32 to keep JSON simple.
     #[serde(default)]
     pub speaker_names: HashMap<String, String>,
-    /// Running cost tally.
     #[serde(default)]
     pub cost: MeetingCost,
 }
@@ -97,42 +114,27 @@ impl Meeting {
         }
     }
 
-    pub fn finalized_text(&self, include_english: bool) -> String {
+    /// Source-language transcript with speaker names (when present) for Summary & Chat prompts.
+    pub fn source_text(&self) -> String {
         let mut out = String::new();
         for seg in self.segments.iter().filter(|s| s.is_final) {
-            let ts = seg.started_at.format("%H:%M:%S");
-            out.push_str(&format!("[{ts}] NL: {}\n", seg.dutch.trim()));
-            if include_english {
-                if let Some(en) = seg.english.as_deref() {
-                    out.push_str(&format!("[{ts}] EN: {}\n", en.trim()));
-                }
+            let line = seg.dutch.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(spk) = seg.speaker.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("{spk}: {line}\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
             }
         }
         out
     }
 
-    /// Concatenated source-language transcript, plain text — no timestamps.
-    /// Fed to Claude for translate / summarize / chat. Timestamps were
-    /// noise; they showed up in the copied transcript and made Claude's
-    /// output less readable.
-    pub fn source_text(&self) -> String {
-        let mut out = String::new();
-        for seg in self.segments.iter().filter(|s| s.is_final) {
-            let line = seg.dutch.trim();
-            if line.is_empty() { continue; }
-            out.push_str(line);
-            out.push('\n');
-        }
-        out
-    }
-
-    /// Human-readable transcript with [HH:MM:SS] timestamps — the format
-    /// the user wants for download. Use this for downloaded files (raw +
-    /// cleaned/translated), NOT for prompts to the LLM (which want
-    /// `source_text`).
+    /// Human-readable transcript with [HH:MM:SS] timestamps and speaker names for export.
     pub fn formatted_transcript(&self) -> String {
         let mut out = String::new();
-        // Header so the file is self-describing.
         out.push_str(&format!("# {}\n", self.title));
         out.push_str(&format!(
             "# Started: {}\n",
@@ -148,23 +150,38 @@ impl Meeting {
 
         for seg in self.segments.iter().filter(|s| s.is_final) {
             let line = seg.dutch.trim();
-            if line.is_empty() { continue; }
+            if line.is_empty() {
+                continue;
+            }
             let ts = seg.started_at.format("%H:%M:%S");
-            out.push_str(&format!("[{ts}] {line}\n"));
+            if let Some(spk) = seg.speaker.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("[{ts}] {spk}: {line}\n"));
+            } else {
+                out.push_str(&format!("[{ts}] {line}\n"));
+            }
         }
         out
     }
 }
 
+/// Live control commands sent to an active private-server WebSocket session.
+#[derive(Debug, Clone)]
+pub enum LiveSessionControl {
+    UpdateConfig {
+        translate: Option<bool>,
+        target_language: Option<String>,
+        source_language: Option<String>,
+        audio_mode: Option<String>,
+        keywords: Option<Vec<String>>,
+    },
+    Flush,
+}
+
 pub struct MeetingHandle {
     pub meeting: Arc<RwLock<Meeting>>,
     pub cancel: CancellationToken,
-    /// When set, audio bytes are dropped before reaching Deepgram. The audio
-    /// sidecar keeps running (cheap) so resuming is instant, but Deepgram
-    /// usage and Claude translation calls stop. The reconnect loop will
-    /// drop the WebSocket after its idle timeout while paused; that's fine
-    /// — the loop reconnects automatically when bytes start flowing again.
     pub paused: Arc<std::sync::atomic::AtomicBool>,
+    pub control_tx: Option<mpsc::UnboundedSender<LiveSessionControl>>,
 }
 
 pub struct AppState {

@@ -31,6 +31,12 @@ swift-audio/.swiftpm/
 # Env
 .env
 .env.local
+server/.env
+
+# Python
+**/__pycache__/
+*.pyc
+*.pyo
 
 # Secrets — defense in depth. The app stores keys in
 # ~/Library/Application Support/com.onetruedutchie.app/keys.json,

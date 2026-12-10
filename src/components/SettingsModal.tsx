@@ -1,10 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../lib/tauri";
-import type { SettingsView } from "../lib/types";
+import type { ServerHealth, SettingsView } from "../lib/types";
 
-// Curated short list of common Claude output languages. Users can type
-// anything they want via the "Other…" option, but these cover ~95% of
-// cases without scrolling through a hundred locales.
 const LANG_OPTIONS = [
   "English",
   "Dutch",
@@ -28,9 +25,6 @@ const LANG_OPTIONS = [
   "Thai",
 ];
 
-// Source language = the Deepgram `language` param. "multi" auto-detects
-// across Nova-3's multilingual set; a specific code locks to one language
-// (more accurate when you know what's being spoken). Label → code.
 const SOURCE_LANG_OPTIONS: { label: string; code: string }[] = [
   { label: "Auto-detect (multilingual)", code: "multi" },
   { label: "Dutch", code: "nl" },
@@ -48,102 +42,147 @@ const SOURCE_LANG_OPTIONS: { label: string; code: string }[] = [
 
 interface Props {
   settings: SettingsView | null;
-  onSave: (deepgram: string, anthropic: string) => Promise<void> | void;
+  serverHealth: ServerHealth | null;
   onSettingsChanged: (s: SettingsView) => void;
+  onServerHealthChanged: (h: ServerHealth | null) => void;
   onClose: () => void;
   onError: (msg: string) => void;
 }
 
-export function SettingsModal({ settings, onSave, onSettingsChanged, onClose, onError }: Props) {
+type Tab = "privacy" | "languages" | "cloud";
+
+export function SettingsModal({
+  settings,
+  serverHealth,
+  onSettingsChanged,
+  onServerHealthChanged,
+  onClose,
+  onError,
+}: Props) {
+  const [tab, setTab] = useState<Tab>("privacy");
+
+  // Private GPU Server state
+  const [sttProvider, setSttProvider] = useState(settings?.stt_provider || "server");
+  const [llmProvider, setLlmProvider] = useState(settings?.llm_provider || "server");
+  const [serverUrl, setServerUrl] = useState(settings?.server_url || "");
+  const [serverToken, setServerToken] = useState("");
+  const [audioMode, setAudioMode] = useState(settings?.audio_mode || "call");
+  const [savingServer, setSavingServer] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testErr, setTestErr] = useState<string | null>(null);
+
+  // Language & vocab state
+  const [sourceLang, setSourceLang] = useState(settings?.source_language || "multi");
+  const [targetLang, setTargetLang] = useState(settings?.target_language || "English");
+  const [vocabText, setVocabText] = useState((settings?.keywords ?? []).join("\n"));
+  const [savingVocab, setSavingVocab] = useState(false);
+
+  // Cloud / external fallback state
   const [dg, setDg] = useState("");
   const [an, setAn] = useState("");
-  const [saving, setSaving] = useState(false);
-  // Vocab state — one term per line in the textarea.
-  const [vocabText, setVocabText] = useState<string>(
-    (settings?.keywords ?? []).join("\n"),
-  );
-  const [savingVocab, setSavingVocab] = useState(false);
-  // Target language for Claude (translation/summary/chat). Source is
-  // auto-detected by Deepgram.
-  const [targetLang, setTargetLang] = useState<string>(
-    settings?.target_language || "English",
-  );
-  const [savingLang, setSavingLang] = useState(false);
-  // Source language (Deepgram code). "multi" = auto-detect.
-  const [sourceLang, setSourceLang] = useState<string>(
-    settings?.source_language || "multi",
-  );
+  const [openaiKey, setOpenaiKey] = useState("");
+  const [openaiBase, setOpenaiBase] = useState(settings?.openai_base_url || "");
+  const [openaiModel, setOpenaiModel] = useState(settings?.openai_model || "");
+  const [savingCloud, setSavingCloud] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const flash = (msg: string) => {
+    setSavedNotice(msg);
+    window.setTimeout(() => setSavedNotice((m) => (m === msg ? null : m)), 3000);
+  };
+
+  useEffect(() => {
+    if (settings?.server_url && !serverHealth) {
+      api.checkServerHealth().then(onServerHealthChanged).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const savePrivateServer = async () => {
+    setSavingServer(true);
+    setTestErr(null);
+    try {
+      const s = await api.setServerConfig({
+        sttProvider,
+        llmProvider,
+        serverUrl,
+        serverToken: serverToken || undefined,
+        audioMode,
+      });
+      onSettingsChanged(s);
+      setServerToken("");
+      flash("✓ Server & privacy settings saved");
+      if (s.server_url) {
+        try {
+          const h = await api.checkServerHealth();
+          onServerHealthChanged(h);
+        } catch (err) {
+          setTestErr(String(err));
+          onServerHealthChanged(null);
+        }
+      }
+    } catch (err) {
+      onError(`save server config: ${err}`);
+    } finally {
+      setSavingServer(false);
+    }
+  };
+
+  const testConnection = async () => {
+    setTesting(true);
+    setTestErr(null);
+    try {
+      const h = await api.checkServerHealth(
+        serverUrl.trim() || undefined,
+        serverToken.trim() || undefined,
+      );
+      onServerHealthChanged(h);
+      flash(`✓ Connected (${h.latency_ms} ms)`);
+    } catch (err) {
+      onServerHealthChanged(null);
+      setTestErr(String(err));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const enableFullPrivateMode = async () => {
+    setSttProvider("server");
+    setLlmProvider("server");
+    setSavingServer(true);
+    try {
+      const s = await api.setServerConfig({
+        sttProvider: "server",
+        llmProvider: "server",
+        serverUrl: serverUrl || undefined,
+        serverToken: serverToken || undefined,
+        audioMode,
+      });
+      onSettingsChanged(s);
+      setServerToken("");
+      flash("✓ Full Private GPU Mode active (0 cloud requests)");
+    } catch (err) {
+      onError(`private mode: ${err}`);
+    } finally {
+      setSavingServer(false);
+    }
+  };
 
   const saveSourceLang = async (code: string) => {
     setSourceLang(code);
     try {
-      const s = await api.setSourceLanguage(code);
-      onSettingsChanged(s);
+      onSettingsChanged(await api.setSourceLanguage(code));
     } catch (err) {
       onError(`source language: ${err}`);
     }
   };
 
-  // LLM backend. "anthropic" or "openai" (= any OpenAI-compatible endpoint
-  // — OpenAI itself, Ollama, LM Studio, vLLM, OpenRouter, etc.).
-  const [llmProvider, setLlmProvider] = useState<string>(
-    settings?.llm_provider || "anthropic",
-  );
-  const [openaiKey, setOpenaiKey] = useState("");
-  const [openaiBase, setOpenaiBase] = useState<string>(
-    settings?.openai_base_url || "",
-  );
-  const [openaiModel, setOpenaiModel] = useState<string>(
-    settings?.openai_model || "",
-  );
-  const [savingOpenai, setSavingOpenai] = useState(false);
-
-  const saveLlmProvider = async (next: "anthropic" | "openai") => {
-    setLlmProvider(next);
+  const saveTargetLang = async (lang: string) => {
+    setTargetLang(lang);
     try {
-      const s = await api.setLlmProvider(next);
-      onSettingsChanged(s);
+      onSettingsChanged(await api.setTargetLanguage(lang));
     } catch (err) {
-      onError(`llm provider: ${err}`);
-    }
-  };
-
-  const saveOpenai = async () => {
-    setSavingOpenai(true);
-    try {
-      const s = await api.setOpenAIConfig({
-        apiKey: openaiKey || undefined, // undefined = leave existing untouched
-        baseUrl: openaiBase,
-        model: openaiModel,
-      });
-      onSettingsChanged(s);
-      setOpenaiKey(""); // clear the password field after save
-    } catch (err) {
-      onError(`openai config: ${err}`);
-    } finally {
-      setSavingOpenai(false);
-    }
-  };
-
-  const submit = async () => {
-    setSaving(true);
-    try {
-      await onSave(dg, an);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const saveLang = async (next: string) => {
-    setTargetLang(next);
-    setSavingLang(true);
-    try {
-      const s = await api.setTargetLanguage(next);
-      onSettingsChanged(s);
-    } catch (err) {
-      onError(`language: ${err}`);
-    } finally {
-      setSavingLang(false);
+      onError(`target language: ${err}`);
     }
   };
 
@@ -154,8 +193,8 @@ export function SettingsModal({ settings, onSave, onSettingsChanged, onClose, on
         .split("\n")
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
-      const s = await api.setVocab(words);
-      onSettingsChanged(s);
+      onSettingsChanged(await api.setVocab(words));
+      flash(`✓ Saved ${words.length} vocabulary terms`);
     } catch (err) {
       onError(`vocab: ${err}`);
     } finally {
@@ -163,226 +202,359 @@ export function SettingsModal({ settings, onSave, onSettingsChanged, onClose, on
     }
   };
 
+  const saveCloudKeys = async () => {
+    setSavingCloud(true);
+    try {
+      let s = await api.setApiKeys(dg.trim() || undefined, an.trim() || undefined);
+      s = await api.setServerConfig({ sttProvider, llmProvider });
+      if (llmProvider === "openai") {
+        s = await api.setOpenAIConfig({
+          apiKey: openaiKey || undefined,
+          baseUrl: openaiBase,
+          model: openaiModel,
+        });
+      }
+      onSettingsChanged(s);
+      setDg("");
+      setAn("");
+      setOpenaiKey("");
+      flash("✓ Provider settings saved");
+    } catch (err) {
+      onError(`save cloud settings: ${err}`);
+    } finally {
+      setSavingCloud(false);
+    }
+  };
+
+  const vramPct =
+    serverHealth?.gpu && serverHealth.gpu.vram_total_mib > 0
+      ? Math.round(
+          (serverHealth.gpu.vram_used_mib / serverHealth.gpu.vram_total_mib) * 100,
+        )
+      : 0;
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h2>Settings</h2>
-        <p className="muted">
-          API keys live in <code>~/Library/Application Support</code>; nothing
-          leaves your machine except provider API requests.
-        </p>
-
-        <label>
-          <span>
-            Deepgram API key
-            {settings?.deepgram_set && (
-              <em className="muted"> (currently set, leave blank to keep)</em>
-            )}
-          </span>
-          <input
-            type="password"
-            value={dg}
-            onChange={(e) => setDg(e.target.value)}
-            placeholder="dg_..."
-            autoComplete="off"
-          />
-          <small>
-            <a
-              href="https://console.deepgram.com/"
-              target="_blank"
-              rel="noreferrer"
-            >
-              console.deepgram.com
-            </a>{" "}
-            · ~$0.0043/min for Nova-3 streaming
-          </small>
-        </label>
-
-        <label>
-          <span>
-            Anthropic API key
-            {settings?.anthropic_set && (
-              <em className="muted"> (currently set, leave blank to keep)</em>
-            )}
-          </span>
-          <input
-            type="password"
-            value={an}
-            onChange={(e) => setAn(e.target.value)}
-            placeholder="sk-ant-..."
-            autoComplete="off"
-          />
-          <small>
-            <a
-              href="https://console.anthropic.com/"
-              target="_blank"
-              rel="noreferrer"
-            >
-              console.anthropic.com
-            </a>{" "}
-            · Claude Haiku 4.5 ($1/MTok in, $5/MTok out)
-          </small>
-        </label>
-
-        <label>
-          <span>
-            LLM backend
-            <em className="muted"> (for translation, summary, chat)</em>
-          </span>
-          <select
-            value={llmProvider}
-            onChange={(e) =>
-              saveLlmProvider(e.target.value as "anthropic" | "openai")
-            }
-          >
-            <option value="anthropic">Anthropic (Claude Haiku 4.5)</option>
-            <option value="openai">OpenAI-compatible (OpenAI, Ollama, LM Studio…)</option>
-          </select>
-          <small>
-            Anthropic = cloud, prompt caching, ~$0.07/hr of meeting.
-            OpenAI-compatible = bring your own — point at OpenAI, or a
-            local model on localhost for $0 LLM cost.
-          </small>
-        </label>
-
-        {llmProvider === "openai" && (
-          <label>
-            <span>
-              OpenAI-compatible endpoint
-              {settings?.openai_set && (
-                <em className="muted"> (key currently set, leave blank to keep)</em>
-              )}
-            </span>
-            <input
-              type="text"
-              value={openaiBase}
-              onChange={(e) => setOpenaiBase(e.target.value)}
-              placeholder="https://api.openai.com/v1  ·  http://localhost:11434/v1 (Ollama)"
-              autoComplete="off"
-            />
-            <input
-              type="text"
-              value={openaiModel}
-              onChange={(e) => setOpenaiModel(e.target.value)}
-              placeholder="gpt-4o-mini  ·  llama3.1:8b  ·  qwen2.5:14b"
-              autoComplete="off"
-              style={{ marginTop: 6 }}
-            />
-            <input
-              type="password"
-              value={openaiKey}
-              onChange={(e) => setOpenaiKey(e.target.value)}
-              placeholder="API key (leave blank for a local model without auth)"
-              autoComplete="off"
-              style={{ marginTop: 6 }}
-            />
-            <small>
-              For Ollama: base = <code>http://localhost:11434/v1</code>,
-              model = whatever you have pulled, key blank.
-              For OpenAI: base = <code>https://api.openai.com/v1</code>,
-              model = <code>gpt-4o-mini</code>, key from{" "}
-              <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer">
-                platform.openai.com
-              </a>
-              .
-            </small>
-            <div style={{ marginTop: 6 }}>
-              <button className="ghost" onClick={saveOpenai} disabled={savingOpenai}>
-                {savingOpenai ? "Saving…" : "Save endpoint"}
-              </button>
-            </div>
-          </label>
-        )}
-
-        <label>
-          <span>
-            Source language
-            <em className="muted"> (what's being spoken)</em>
-          </span>
-          <select
-            value={sourceLang}
-            onChange={(e) => saveSourceLang(e.target.value)}
-          >
-            {SOURCE_LANG_OPTIONS.map((o) => (
-              <option key={o.code} value={o.code}>{o.label}</option>
-            ))}
-          </select>
-          <small>
-            Locking to one language (e.g. Dutch) is noticeably more
-            accurate than auto-detect when you know what's being spoken.
-            Use auto-detect for mixed-language calls. Takes effect on the
-            next meeting.
-          </small>
-        </label>
-
-        <label>
-          <span>
-            Target language
-            <em className="muted"> (translation, summary, chat output)</em>
-          </span>
-          <select
-            value={LANG_OPTIONS.includes(targetLang) ? targetLang : "__custom"}
-            onChange={(e) => {
-              if (e.target.value === "__custom") return;
-              saveLang(e.target.value);
-            }}
-            disabled={savingLang}
-          >
-            {LANG_OPTIONS.map((l) => (
-              <option key={l} value={l}>{l}</option>
-            ))}
-            <option value="__custom">Other…</option>
-          </select>
-          {(!LANG_OPTIONS.includes(targetLang) || targetLang === "") && (
-            <input
-              type="text"
-              value={targetLang}
-              onChange={(e) => setTargetLang(e.target.value)}
-              onBlur={() => saveLang(targetLang)}
-              placeholder="e.g. Vietnamese, Brazilian Portuguese"
-              style={{ marginTop: 6 }}
-              autoComplete="off"
-            />
-          )}
-          <small>
-            Source language is auto-detected. This sets the language Claude
-            translates / summarises into. Takes effect on the next call.
-          </small>
-        </label>
-
-        <label>
-          <span>
-            Custom vocabulary
-            <em className="muted"> (one word/phrase per line)</em>
-          </span>
-          <textarea
-            value={vocabText}
-            onChange={(e) => setVocabText(e.target.value)}
-            placeholder={"names, jargon, or words Deepgram keeps mishearing\ne.g.\nKlaas\nDigiD\nABN Amro"}
-            rows={5}
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <small>
-            Boosts these terms in Deepgram (Nova-3 <code>keyterm</code>). Takes
-            effect on the next meeting.
-          </small>
-          <div style={{ marginTop: 6 }}>
-            <button
-              className="ghost"
-              onClick={saveVocab}
-              disabled={savingVocab}
-            >
-              {savingVocab ? "Saving…" : "Save vocabulary"}
-            </button>
+      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <h2>Settings</h2>
+            <p className="muted modal-subtitle">
+              All keys &amp; transcripts stay locally in <code>~/Library/Application Support</code>.
+            </p>
           </div>
-        </label>
+          <button className="ghost" onClick={onClose}>✕</button>
+        </div>
+
+        <div className="modal-tabs">
+          <button
+            className={`tab-btn${tab === "privacy" ? " active" : ""}`}
+            onClick={() => setTab("privacy")}
+          >
+            🔒 Private GPU Server
+          </button>
+          <button
+            className={`tab-btn${tab === "languages" ? " active" : ""}`}
+            onClick={() => setTab("languages")}
+          >
+            🌐 Languages &amp; Vocab
+          </button>
+          <button
+            className={`tab-btn${tab === "cloud" ? " active" : ""}`}
+            onClick={() => setTab("cloud")}
+          >
+            ☁ Cloud / External Fallback
+          </button>
+        </div>
+
+        <div className="modal-scroll">
+          {savedNotice && <div className="info-card ok-card">{savedNotice}</div>}
+
+          {tab === "privacy" && (
+            <>
+              <div className="info-card privacy-card">
+                <div className="card-title">100% Private Self-Hosted GPU Processing</div>
+                <p className="muted small" style={{ margin: "4px 0 8px" }}>
+                  Audio, speaker voiceprints, transcription (Whisper large-v3-turbo), translation, summaries, and chat all run privately on your own Tailscale GPU server — zero cloud APIs, zero per-minute cost.
+                </p>
+                {!(sttProvider === "server" && llmProvider === "server") && (
+                  <button className="primary" onClick={enableFullPrivateMode} disabled={savingServer}>
+                    Switch both STT + LLM to Private GPU Server
+                  </button>
+                )}
+              </div>
+
+              <label>
+                <span>Private Server URL (Tailscale HTTPS or LAN)</span>
+                <input
+                  type="text"
+                  value={serverUrl}
+                  onChange={(e) => setServerUrl(e.target.value)}
+                  placeholder="https://your-server.your-tailnet.ts.net:8448"
+                  autoComplete="off"
+                />
+                <small>
+                  Exposed privately over Tailscale Serve HTTPS (WireGuard + TLS, unreachable from the public internet).
+                </small>
+              </label>
+
+              <label>
+                <span>
+                  Server Bearer Token
+                  {settings?.server_token_set && (
+                    <em className="muted"> (currently set — leave blank to keep)</em>
+                  )}
+                </span>
+                <input
+                  type="password"
+                  value={serverToken}
+                  onChange={(e) => setServerToken(e.target.value)}
+                  placeholder="Paste token from /etc/onetruedutchie/api_token"
+                  autoComplete="off"
+                />
+              </label>
+
+              <label>
+                <span>Audio Capture Mode</span>
+                <select
+                  value={audioMode}
+                  onChange={(e) => setAudioMode(e.target.value)}
+                >
+                  <option value="call">
+                    Online Call (Teams / Zoom / Meet) — Mic = You, System Audio = Remote Speakers
+                  </option>
+                  <option value="room">
+                    In-Person Room — Multi-speaker voice fingerprinting on Microphone
+                  </option>
+                </select>
+                <small>
+                  You can also switch modes live mid-meeting from the top bar.
+                </small>
+              </label>
+
+              <div className="btn-row" style={{ marginTop: 14 }}>
+                <button
+                  className="primary"
+                  onClick={savePrivateServer}
+                  disabled={savingServer}
+                >
+                  {savingServer ? "Saving…" : "Save Server Settings"}
+                </button>
+                <button
+                  className="ghost-btn"
+                  onClick={testConnection}
+                  disabled={testing || (!serverUrl.trim() && !settings?.server_url)}
+                >
+                  {testing ? "Testing…" : "⚡ Test Connection"}
+                </button>
+              </div>
+
+              {testErr && (
+                <div className="info-card err-card" style={{ marginTop: 12 }}>
+                  Connection failed: {testErr}
+                </div>
+              )}
+
+              {serverHealth && (
+                <div className="gpu-health-card">
+                  <div className="gpu-health-top">
+                    <span className="gpu-badge-ok">● Connected · {serverHealth.latency_ms} ms</span>
+                    <span className="muted small">
+                      {serverHealth.speakers_count} saved voiceprints
+                    </span>
+                  </div>
+                  <div className="gpu-grid">
+                    <div>
+                      <div className="muted small">GPU</div>
+                      <div className="gpu-val">{serverHealth.gpu?.name || "CUDA GPU"}</div>
+                    </div>
+                    <div>
+                      <div className="muted small">VRAM Usage</div>
+                      <div className="gpu-val">
+                        {serverHealth.gpu?.vram_used_mib ?? 0} / {serverHealth.gpu?.vram_total_mib ?? 0} MiB ({vramPct}%)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="muted small">Speech-to-Text</div>
+                      <div className="gpu-val">{serverHealth.stt_model}</div>
+                    </div>
+                    <div>
+                      <div className="muted small">Local LLM</div>
+                      <div className="gpu-val">
+                        {serverHealth.llm_ok ? serverHealth.llm_model : `⚠ ${serverHealth.llm_model}`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === "languages" && (
+            <>
+              <label>
+                <span>Source language (what’s being spoken)</span>
+                <select
+                  value={sourceLang}
+                  onChange={(e) => saveSourceLang(e.target.value)}
+                >
+                  {SOURCE_LANG_OPTIONS.map((o) => (
+                    <option key={o.code} value={o.code}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+                <small>
+                  Locking to a single language (e.g. Dutch) gives sharper accuracy when you know the meeting language. Use Auto-detect for mixed Dutch + English calls.
+                </small>
+              </label>
+
+              <label>
+                <span>Target language (translation, summary, chat)</span>
+                <select
+                  value={LANG_OPTIONS.includes(targetLang) ? targetLang : "__custom"}
+                  onChange={(e) => {
+                    if (e.target.value !== "__custom") saveTargetLang(e.target.value);
+                  }}
+                >
+                  {LANG_OPTIONS.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                  <option value="__custom">Other…</option>
+                </select>
+                {(!LANG_OPTIONS.includes(targetLang) || targetLang === "") && (
+                  <input
+                    type="text"
+                    value={targetLang}
+                    onChange={(e) => setTargetLang(e.target.value)}
+                    onBlur={() => saveTargetLang(targetLang)}
+                    placeholder="e.g. Brazilian Portuguese"
+                    style={{ marginTop: 6 }}
+                  />
+                )}
+              </label>
+
+              <label>
+                <span>
+                  Custom vocabulary <em className="muted">(one term per line)</em>
+                </span>
+                <textarea
+                  value={vocabText}
+                  onChange={(e) => setVocabText(e.target.value)}
+                  placeholder={"Colleague names, company jargon, acronyms\ne.g.\nKlaas\nDigiD\nOneTrueDutchie"}
+                  rows={6}
+                  spellCheck={false}
+                />
+                <small>
+                  Injected directly into Whisper <code>hotwords</code> &amp; prompt context (or Deepgram keyterms). Updates live!
+                </small>
+                <div style={{ marginTop: 8 }}>
+                  <button className="primary" onClick={saveVocab} disabled={savingVocab}>
+                    {savingVocab ? "Saving…" : "Save Vocabulary"}
+                  </button>
+                </div>
+              </label>
+            </>
+          )}
+
+          {tab === "cloud" && (
+            <>
+              <div className="info-card">
+                Optional fallback when you are away from your private GPU server.
+              </div>
+
+              <label>
+                <span>Speech-to-Text Engine</span>
+                <select
+                  value={sttProvider}
+                  onChange={(e) => setSttProvider(e.target.value)}
+                >
+                  <option value="server">Private GPU Server (Whisper large-v3-turbo + Voiceprints)</option>
+                  <option value="deepgram">Deepgram Cloud (Nova-3)</option>
+                </select>
+              </label>
+
+              <label>
+                <span>LLM Backend (Translation / Summary / Chat)</span>
+                <select
+                  value={llmProvider}
+                  onChange={(e) => setLlmProvider(e.target.value)}
+                >
+                  <option value="server">Private GPU Server (Local GPU LLM — $0)</option>
+                  <option value="anthropic">Anthropic Cloud (Claude Haiku 4.5)</option>
+                  <option value="openai">Custom OpenAI-compatible (Ollama, OpenAI, vLLM…)</option>
+                </select>
+              </label>
+
+              {sttProvider === "deepgram" && (
+                <label>
+                  <span>
+                    Deepgram API key
+                    {settings?.deepgram_set && <em className="muted"> (currently set)</em>}
+                  </span>
+                  <input
+                    type="password"
+                    value={dg}
+                    onChange={(e) => setDg(e.target.value)}
+                    placeholder="dg_..."
+                  />
+                </label>
+              )}
+
+              {llmProvider === "anthropic" && (
+                <label>
+                  <span>
+                    Anthropic API key
+                    {settings?.anthropic_set && <em className="muted"> (currently set)</em>}
+                  </span>
+                  <input
+                    type="password"
+                    value={an}
+                    onChange={(e) => setAn(e.target.value)}
+                    placeholder="sk-ant-..."
+                  />
+                </label>
+              )}
+
+              {llmProvider === "openai" && (
+                <label>
+                  <span>OpenAI-compatible endpoint</span>
+                  <input
+                    type="text"
+                    value={openaiBase}
+                    onChange={(e) => setOpenaiBase(e.target.value)}
+                    placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"
+                  />
+                  <input
+                    type="text"
+                    value={openaiModel}
+                    onChange={(e) => setOpenaiModel(e.target.value)}
+                    placeholder="gpt-4o-mini · qwen3:4b"
+                    style={{ marginTop: 6 }}
+                  />
+                  <input
+                    type="password"
+                    value={openaiKey}
+                    onChange={(e) => setOpenaiKey(e.target.value)}
+                    placeholder="API key (optional for local)"
+                    style={{ marginTop: 6 }}
+                  />
+                </label>
+              )}
+
+              <div style={{ marginTop: 14 }}>
+                <button className="primary" onClick={saveCloudKeys} disabled={savingCloud}>
+                  {savingCloud ? "Saving…" : "Save Fallback Providers"}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
 
         <div className="modal-actions">
           <button onClick={onClose}>Close</button>
-          <button className="primary" onClick={submit} disabled={saving}>
-            {saving ? "Saving…" : "Save keys"}
-          </button>
         </div>
       </div>
     </div>

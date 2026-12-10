@@ -4,6 +4,7 @@ mod commands;
 mod deepgram;
 mod llm;
 mod openai;
+mod private_server;
 mod settings;
 mod state;
 mod storage;
@@ -15,9 +16,6 @@ use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
 
-/// Log to ~/Library/Logs/com.onetruedutchie.app/onetrue.log so the installed
-/// .app has somewhere to write tracing output (Tauri swallows stderr when
-/// launched via Finder/`open`).
 fn open_log_file() -> Option<std::fs::File> {
     let home = std::env::var("HOME").ok()?;
     let dir = std::path::PathBuf::from(home).join("Library/Logs/com.onetruedutchie.app");
@@ -44,7 +42,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie starting");
+    tracing::info!("OneTrueDutchie v1.0.0 starting");
 
     tauri::Builder::default()
         .setup(|app| {
@@ -58,14 +56,10 @@ pub fn run() {
             let state = AppState::new(app_handle, data_dir);
             app.manage(Arc::new(state));
 
-            // Apply persisted overlay mode + lock. If the user had subtitles
-            // on when they last quit, show the overlay window now and apply
-            // the click-through state.
             let mode = settings::read_overlay_mode();
             let locked = settings::read_overlay_locked();
             let (gx, gy, gw, gh) = settings::read_overlay_geometry();
             if let Some(win) = app.get_webview_window("overlay") {
-                // Restore saved position/size before showing.
                 if let (Some(w), Some(h)) = (gw, gh) {
                     let _ = win.set_size(tauri::PhysicalSize::new(w, h));
                 }
@@ -87,6 +81,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::set_api_keys,
+            commands::set_server_config,
+            commands::check_server_health,
             commands::set_translate_enabled,
             commands::set_overlay_mode,
             commands::set_overlay_font_size,
@@ -97,6 +93,12 @@ pub fn run() {
             commands::set_llm_provider,
             commands::set_openai_config,
             commands::save_overlay_geometry,
+            commands::list_speakers,
+            commands::enroll_voice_sample,
+            commands::assign_segment_speaker,
+            commands::update_speaker_profile,
+            commands::merge_speaker_profiles,
+            commands::delete_speaker_profile,
             commands::set_meeting_notes,
             commands::set_meeting_tags,
             commands::start_meeting,
@@ -112,6 +114,7 @@ pub fn run() {
             commands::export_english_transcript,
             commands::export_raw_transcript_file,
             commands::export_cleaned_translated_transcript_file,
+            commands::export_meeting_json,
             commands::ask_question,
             commands::regenerate_summary,
             commands::set_meeting_title,

@@ -1,33 +1,30 @@
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeys {
     pub deepgram: Option<String>,
     pub anthropic: Option<String>,
-    /// Per-chunk Claude translation. When false, segments stay in the source
-    /// language (no Claude calls per chunk). User can flip this from the
-    /// top bar — for English meetings where translation is unnecessary.
+    /// Per-chunk live translation toggle.
     #[serde(default = "default_translate")]
     pub translate: bool,
-    /// Subtitle overlay mode: "off" | "dual" (NL+EN) | "en" (EN only).
+    /// Subtitle overlay mode: "off" | "dual" | "en".
     #[serde(default = "default_overlay")]
     pub overlay_mode: String,
     /// Subtitle font size in px.
     #[serde(default = "default_overlay_size")]
     pub overlay_font_size: u32,
-    /// When true the overlay is click-through (locked). When false the user
-    /// can grab and drag/resize it.
+    /// Click-through lock for subtitle overlay.
     #[serde(default = "default_overlay_locked")]
     pub overlay_locked: bool,
-    /// Custom vocabulary fed to Deepgram (`keyterm` parameter on Nova-3).
-    /// One word/phrase per entry — colleague names, jargon, etc. Boosts
-    /// transcription accuracy for those terms specifically.
+    /// Custom vocabulary boosted in STT (Whisper hotwords/prompt or Deepgram keyterms).
     #[serde(default)]
     pub keywords: Vec<String>,
-    /// Saved overlay window geometry (None = let Tauri center).
     #[serde(default)]
     pub overlay_x: Option<i32>,
     #[serde(default)]
@@ -36,36 +33,34 @@ pub struct ApiKeys {
     pub overlay_w: Option<u32>,
     #[serde(default)]
     pub overlay_h: Option<u32>,
-    /// Target language for Claude (translation, summary, chat). The source
-    /// language is auto-detected by Deepgram. Stored as a human-readable
-    /// language name ("English", "Spanish", "Japanese"…) so it drops
-    /// straight into the prompts. Default "English".
+    /// Target language for translation, summary, and chat.
     #[serde(default = "default_target_language")]
     pub target_language: String,
-    /// Deepgram source-language code. "multi" (default) = auto-detect across
-    /// Nova-3's multilingual set. A specific code like "nl" (Dutch), "nl-BE"
-    /// (Flemish), "en", "de" locks Nova-3 to that single language, which is
-    /// markedly more accurate than multi when you know what's being spoken.
-    /// Applied when the Deepgram connection opens, i.e. on the next meeting.
+    /// Source language code ("multi" / "auto" = auto-detect, or "nl", "en", "de", ...).
     #[serde(default = "default_source_language")]
     pub source_language: String,
-    /// Which LLM backend to use for translation / summary / chat.
-    /// "anthropic" (default) uses api.anthropic.com with the configured
-    /// anthropic key. "openai" uses any OpenAI-compatible endpoint —
-    /// covers OpenAI itself, Ollama (localhost:11434/v1), LM Studio
-    /// (localhost:1234/v1), llama.cpp's server, vLLM, OpenRouter, etc.
+    /// STT backend: "server" (private GPU server) or "deepgram" (cloud).
+    #[serde(default = "default_stt_provider")]
+    pub stt_provider: String,
+    /// LLM backend: "server" (private GPU server), "anthropic", or "openai".
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
-    /// API key for the OpenAI-compatible endpoint. May be empty for a
-    /// local model that doesn't enforce auth.
+    /// Private GPU server base URL (e.g. "https://my-server.ts.net:8448").
+    #[serde(default)]
+    pub server_url: String,
+    /// Private GPU server Bearer auth token.
+    #[serde(default)]
+    pub server_token: Option<String>,
+    /// Audio mode for speaker identification:
+    ///   "call" = online call (ch0 mic = You, ch1 sys = remote speakers)
+    ///   "room" = in-person room mic (multi-speaker fingerprinting on mic)
+    #[serde(default = "default_audio_mode")]
+    pub audio_mode: String,
+    /// OpenAI-compatible external endpoint settings.
     #[serde(default)]
     pub openai_api_key: Option<String>,
-    /// Base URL for the OpenAI-compatible endpoint. Empty = default
-    /// "https://api.openai.com/v1". For Ollama set "http://localhost:11434/v1".
     #[serde(default)]
     pub openai_base_url: String,
-    /// Model identifier for the OpenAI-compatible endpoint. Empty = a
-    /// sensible default ("gpt-4o-mini"). For Ollama use e.g. "llama3.1:8b".
     #[serde(default)]
     pub openai_model: String,
 }
@@ -86,7 +81,11 @@ impl Default for ApiKeys {
             overlay_h: None,
             target_language: default_target_language(),
             source_language: default_source_language(),
+            stt_provider: default_stt_provider(),
             llm_provider: default_llm_provider(),
+            server_url: String::new(),
+            server_token: None,
+            audio_mode: default_audio_mode(),
             openai_api_key: None,
             openai_base_url: String::new(),
             openai_model: String::new(),
@@ -100,7 +99,9 @@ fn default_overlay_size() -> u32 { 24 }
 fn default_overlay_locked() -> bool { true }
 fn default_target_language() -> String { "English".to_string() }
 fn default_source_language() -> String { "multi".to_string() }
-fn default_llm_provider() -> String { "anthropic".to_string() }
+fn default_stt_provider() -> String { "server".to_string() }
+fn default_llm_provider() -> String { "server".to_string() }
+fn default_audio_mode() -> String { "call".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsView {
@@ -113,13 +114,20 @@ pub struct SettingsView {
     pub keywords: Vec<String>,
     pub target_language: String,
     pub source_language: String,
+    pub stt_provider: String,
     pub llm_provider: String,
+    pub server_url: String,
+    pub server_token_set: bool,
+    pub audio_mode: String,
     pub openai_set: bool,
     pub openai_base_url: String,
     pub openai_model: String,
+    /// True when BOTH STT and LLM are routed strictly to private / local endpoints.
+    pub is_fully_private: bool,
+    /// True when the active STT + LLM providers have enough config to start a meeting.
+    pub ready_to_start: bool,
 }
 
-/// ~/Library/Application Support/com.onetruedutchie.app/keys.json
 fn keys_path() -> PathBuf {
     let base = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(base)
@@ -127,68 +135,206 @@ fn keys_path() -> PathBuf {
         .join("keys.json")
 }
 
-pub fn read_keys() -> Result<ApiKeys> {
+/// In-memory settings cache so hot paths (every segment/event) never hit disk.
+fn cache() -> &'static RwLock<ApiKeys> {
+    static CACHE: OnceLock<RwLock<ApiKeys>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(load_from_disk().unwrap_or_default()))
+}
+
+fn load_from_disk() -> Result<ApiKeys> {
     let path = keys_path();
     if !path.exists() {
         return Ok(ApiKeys::default());
     }
     let data = fs::read_to_string(&path).context("read keys file")?;
-    serde_json::from_str(&data).context("parse keys file")
+    let mut parsed: ApiKeys = serde_json::from_str(&data).context("parse keys file")?;
+    // Backward compatibility: if upgrading from v0.5 where user had Deepgram set
+    // and has not configured a private server URL yet, preserve their working mode.
+    if parsed.server_url.trim().is_empty()
+        && parsed.deepgram.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        && !data.contains("\"stt_provider\"")
+    {
+        parsed.stt_provider = "deepgram".to_string();
+        if !data.contains("\"llm_provider\"") {
+            parsed.llm_provider = "anthropic".to_string();
+        }
+    }
+    Ok(parsed)
+}
+
+fn write_keys_back(keys: &ApiKeys) -> Result<()> {
+    let path = keys_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("create config dir")?;
+    }
+    let data = serde_json::to_string_pretty(keys).context("serialize keys")?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &data).context("write tmp keys file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).context("rename keys file")?;
+    *cache().write() = keys.clone();
+    Ok(())
+}
+
+pub fn read_keys() -> Result<ApiKeys> {
+    Ok(cache().read().clone())
+}
+
+fn is_local_or_private_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    if u.is_empty() {
+        return false;
+    }
+    u.contains("localhost")
+        || u.contains("127.0.0.1")
+        || u.contains(".ts.net")
+        || u.contains("100.")
+        || u.contains("192.168.")
+        || u.contains("10.")
+        || u.contains(".local")
 }
 
 pub fn settings_view() -> Result<SettingsView> {
     let keys = read_keys()?;
+    let deepgram_set = keys.deepgram.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let anthropic_set = keys.anthropic.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let openai_set = keys.openai_api_key.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let server_url_set = !keys.server_url.trim().is_empty();
+    let server_token_set = keys.server_token.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+
+    let stt_ready = match keys.stt_provider.as_str() {
+        "server" => server_url_set,
+        _ => deepgram_set,
+    };
+    let llm_ready = match keys.llm_provider.as_str() {
+        "server" => server_url_set,
+        "openai" => {
+            let base = if keys.openai_base_url.is_empty() {
+                "https://api.openai.com/v1"
+            } else {
+                &keys.openai_base_url
+            };
+            !base.starts_with("https://api.openai.com") || openai_set
+        }
+        _ => anthropic_set,
+    };
+
+    let stt_private = keys.stt_provider == "server" && server_url_set;
+    let llm_private = (keys.llm_provider == "server" && server_url_set)
+        || (keys.llm_provider == "openai" && is_local_or_private_url(&keys.openai_base_url));
+
     Ok(SettingsView {
-        deepgram_set: keys.deepgram.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
-        anthropic_set: keys.anthropic.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        deepgram_set,
+        anthropic_set,
         translate: keys.translate,
-        overlay_mode: keys.overlay_mode.clone(),
+        overlay_mode: keys.overlay_mode,
         overlay_font_size: keys.overlay_font_size,
         overlay_locked: keys.overlay_locked,
-        keywords: keys.keywords.clone(),
-        target_language: keys.target_language.clone(),
-        source_language: keys.source_language.clone(),
-        llm_provider: keys.llm_provider.clone(),
-        openai_set: keys
-            .openai_api_key
-            .as_deref()
-            .map(|s| !s.is_empty())
-            .unwrap_or(false),
-        openai_base_url: keys.openai_base_url.clone(),
-        openai_model: keys.openai_model.clone(),
+        keywords: keys.keywords,
+        target_language: keys.target_language,
+        source_language: keys.source_language,
+        stt_provider: keys.stt_provider,
+        llm_provider: keys.llm_provider,
+        server_url: keys.server_url,
+        server_token_set,
+        audio_mode: keys.audio_mode,
+        openai_set,
+        openai_base_url: keys.openai_base_url,
+        openai_model: keys.openai_model,
+        is_fully_private: stt_private && llm_private,
+        ready_to_start: stt_ready && llm_ready,
     })
 }
 
+pub fn read_stt_provider() -> String {
+    cache().read().stt_provider.clone()
+}
+
 pub fn read_llm_provider() -> String {
-    read_keys()
-        .map(|k| k.llm_provider)
-        .unwrap_or_else(|_| "anthropic".into())
+    cache().read().llm_provider.clone()
+}
+
+pub fn read_server_config() -> (String, String) {
+    let k = cache().read();
+    (
+        k.server_url.trim_end_matches('/').to_string(),
+        k.server_token.clone().unwrap_or_default(),
+    )
+}
+
+pub fn read_audio_mode() -> String {
+    cache().read().audio_mode.clone()
 }
 
 pub fn read_openai_config() -> (String, String, String) {
-    let k = read_keys().unwrap_or_default();
+    let k = cache().read();
     (
-        k.openai_api_key.unwrap_or_default(),
+        k.openai_api_key.clone().unwrap_or_default(),
         if k.openai_base_url.is_empty() {
             "https://api.openai.com/v1".to_string()
         } else {
-            k.openai_base_url
+            k.openai_base_url.clone()
         },
         if k.openai_model.is_empty() {
             "gpt-4o-mini".to_string()
         } else {
-            k.openai_model
+            k.openai_model.clone()
         },
     )
 }
 
+pub fn set_server_config(
+    stt_provider: Option<&str>,
+    llm_provider: Option<&str>,
+    server_url: Option<&str>,
+    server_token: Option<&str>,
+    audio_mode: Option<&str>,
+) -> Result<()> {
+    let mut keys = read_keys()?;
+    if let Some(p) = stt_provider {
+        keys.stt_provider = match p {
+            "deepgram" => "deepgram".to_string(),
+            _ => "server".to_string(),
+        };
+    }
+    if let Some(p) = llm_provider {
+        keys.llm_provider = match p {
+            "anthropic" => "anthropic".to_string(),
+            "openai" => "openai".to_string(),
+            _ => "server".to_string(),
+        };
+    }
+    if let Some(u) = server_url {
+        keys.server_url = u.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(t) = server_token {
+        let trimmed = t.trim();
+        keys.server_token = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(m) = audio_mode {
+        keys.audio_mode = match m {
+            "room" => "room".to_string(),
+            _ => "call".to_string(),
+        };
+    }
+    write_keys_back(&keys)
+}
+
 pub fn set_llm_provider(provider: &str) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
-    let normalized = match provider {
+    let mut keys = read_keys()?;
+    keys.llm_provider = match provider {
+        "server" => "server".to_string(),
         "openai" | "OpenAI" | "openai-compatible" => "openai".to_string(),
         _ => "anthropic".to_string(),
     };
-    keys.llm_provider = normalized;
     write_keys_back(&keys)
 }
 
@@ -197,7 +343,7 @@ pub fn set_openai_config(
     base_url: Option<&str>,
     model: Option<&str>,
 ) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     if let Some(k) = api_key {
         keys.openai_api_key = if k.is_empty() { None } else { Some(k.to_string()) };
     }
@@ -211,13 +357,11 @@ pub fn set_openai_config(
 }
 
 pub fn read_target_language() -> String {
-    read_keys()
-        .map(|k| k.target_language)
-        .unwrap_or_else(|_| "English".into())
+    cache().read().target_language.clone()
 }
 
 pub fn set_target_language(lang: &str) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     let trimmed = lang.trim();
     keys.target_language = if trimmed.is_empty() {
         "English".into()
@@ -228,13 +372,11 @@ pub fn set_target_language(lang: &str) -> Result<()> {
 }
 
 pub fn read_source_language() -> String {
-    read_keys()
-        .map(|k| k.source_language)
-        .unwrap_or_else(|_| "multi".into())
+    cache().read().source_language.clone()
 }
 
 pub fn set_source_language(code: &str) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     let trimmed = code.trim();
     keys.source_language = if trimmed.is_empty() {
         "multi".into()
@@ -245,11 +387,11 @@ pub fn set_source_language(code: &str) -> Result<()> {
 }
 
 pub fn read_keywords() -> Vec<String> {
-    read_keys().map(|k| k.keywords).unwrap_or_default()
+    cache().read().keywords.clone()
 }
 
 pub fn set_keywords(words: Vec<String>) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     keys.keywords = words
         .into_iter()
         .map(|s| s.trim().to_string())
@@ -259,12 +401,12 @@ pub fn set_keywords(words: Vec<String>) -> Result<()> {
 }
 
 pub fn read_overlay_geometry() -> (Option<i32>, Option<i32>, Option<u32>, Option<u32>) {
-    let k = read_keys().unwrap_or_default();
+    let k = cache().read();
     (k.overlay_x, k.overlay_y, k.overlay_w, k.overlay_h)
 }
 
 pub fn set_overlay_geometry(x: i32, y: i32, w: u32, h: u32) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     keys.overlay_x = Some(x);
     keys.overlay_y = Some(y);
     keys.overlay_w = Some(w);
@@ -273,96 +415,65 @@ pub fn set_overlay_geometry(x: i32, y: i32, w: u32, h: u32) -> Result<()> {
 }
 
 pub fn read_overlay_mode() -> String {
-    read_keys().map(|k| k.overlay_mode).unwrap_or_else(|_| "off".into())
+    cache().read().overlay_mode.clone()
 }
 
 pub fn read_overlay_locked() -> bool {
-    read_keys().map(|k| k.overlay_locked).unwrap_or(true)
-}
-
-fn write_keys_back(keys: &ApiKeys) -> Result<()> {
-    let path = keys_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).context("create config dir")?;
-    }
-    let data = serde_json::to_string_pretty(keys).context("serialize keys")?;
-    fs::write(&path, &data).context("write keys file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    cache().read().overlay_locked
 }
 
 pub fn set_overlay_mode(mode: &str) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     keys.overlay_mode = mode.to_string();
     write_keys_back(&keys)
 }
 
 pub fn set_overlay_font_size(size: u32) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
-    // Clamp to a sensible range so a typo can't make the overlay unusable.
+    let mut keys = read_keys()?;
     keys.overlay_font_size = size.clamp(12, 64);
     write_keys_back(&keys)
 }
 
 pub fn set_overlay_locked(locked: bool) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     keys.overlay_locked = locked;
     write_keys_back(&keys)
 }
 
 pub fn read_translate_enabled() -> bool {
-    read_keys().map(|k| k.translate).unwrap_or(true)
+    cache().read().translate
 }
 
 pub fn set_translate_enabled(enabled: bool) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     keys.translate = enabled;
-    let path = keys_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).context("create config dir")?;
-    }
-    let data = serde_json::to_string_pretty(&keys).context("serialize keys")?;
-    fs::write(&path, &data).context("write keys file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    write_keys_back(&keys)
 }
 
 pub fn write_keys(deepgram: Option<&str>, anthropic: Option<&str>) -> Result<()> {
-    let mut keys = read_keys().unwrap_or_default();
+    let mut keys = read_keys()?;
     if let Some(v) = deepgram {
         keys.deepgram = if v.is_empty() { None } else { Some(v.to_string()) };
     }
     if let Some(v) = anthropic {
         keys.anthropic = if v.is_empty() { None } else { Some(v.to_string()) };
     }
-    let path = keys_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).context("create config dir")?;
-    }
-    let data = serde_json::to_string_pretty(&keys).context("serialize keys")?;
-    fs::write(&path, &data).context("write keys file")?;
-    // owner read/write only — equivalent to chmod 600
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    write_keys_back(&keys)
 }
 
 pub fn require_deepgram() -> Result<String> {
     read_keys()?
         .deepgram
         .filter(|s| !s.is_empty())
-        .context("Deepgram API key not set. Open Settings and add it.")
+        .context("Deepgram API key not set. Open Settings and add it, or switch to Private GPU Server.")
+}
+
+pub fn require_server() -> Result<(String, String)> {
+    let (url, token) = read_server_config();
+    if url.trim().is_empty() {
+        anyhow::bail!("Private GPU Server URL not set. Open Settings → Server & Privacy.");
+    }
+    Ok((url, token))
 }
 
 pub fn require_anthropic() -> Result<String> {
@@ -372,22 +483,17 @@ pub fn require_anthropic() -> Result<String> {
         .context("Anthropic API key not set. Open Settings and add it.")
 }
 
-/// Returns whatever credential the orchestrator needs to hand the LLM
-/// client. For Anthropic mode that's the Anthropic key. For OpenAI mode
-/// the key is read separately inside `LlmClient::from_settings`, so we
-/// just return an empty string here — but we still validate that the
-/// OpenAI side is at least minimally configured (model + base URL have
-/// defaults, but a fully blank key on api.openai.com would 401, so we
-/// error early when the base URL is api.openai.com and the key is
-/// missing). Local endpoints may legitimately have no API key.
 pub fn require_llm_credentials() -> Result<String> {
     match read_llm_provider().as_str() {
+        "server" => {
+            let (_url, _tok) = require_server()?;
+            Ok(String::new())
+        }
         "openai" => {
             let (key, base, _model) = read_openai_config();
-            let is_openai_dot_com = base.starts_with("https://api.openai.com");
-            if is_openai_dot_com && key.is_empty() {
+            if base.starts_with("https://api.openai.com") && key.is_empty() {
                 anyhow::bail!(
-                    "OpenAI API key not set. Open Settings and add it, or point the base URL at a local model that doesn't need one.",
+                    "OpenAI API key not set. Open Settings and add it, or switch to Private GPU Server."
                 );
             }
             Ok(String::new())

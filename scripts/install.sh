@@ -33,7 +33,7 @@ step "Building Swift audio sidecar..."
 npm run build:swift
 
 step "Building release app bundle (first run takes ~5-10 minutes)..."
-npm run tauri build
+npm run tauri build -- --bundles app
 
 step "Patching Info.plist with usage descriptions..."
 bash scripts/inject-infoplist.sh

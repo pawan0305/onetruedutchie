@@ -1,8 +1,8 @@
 [package]
 name = "onetruedutchie"
-version = "0.1.0"
-description = "Dutch to English live transcription, translation, and meeting assistant."
-authors = ["you"]
+version = "1.0.0"
+description = "Private GPU real-time transcription, speaker fingerprinting, translation, and meeting assistant."
+authors = ["pawan0305"]
 edition = "2021"
 
 [lib]
@@ -32,6 +32,7 @@ bytes = "1"
 parking_lot = "0.12"
 async-trait = "0.1"
 eventsource-stream = "0.2"
+base64 = "0.22"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

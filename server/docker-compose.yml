@@ -1,0 +1,85 @@
+services:
+  dutchie-llm:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: dutchie-llm
+    restart: unless-stopped
+    volumes:
+      - ${DUTCHIE_MODELS_DIR:-/var/lib/onetruedutchie/models}:/models
+    command:
+      - --model
+      - /models/llm/${LLM_MODEL_FILE:-Qwen2.5-3B-Instruct-Q4_K_M.gguf}
+      - --alias
+      - ${LLM_MODEL_NAME:-local-gpu}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18766"
+      - --n-gpu-layers
+      - "${LLM_GPU_LAYERS:-99}"
+      - --ctx-size
+      - "${LLM_CTX_SIZE:-8192}"
+      - --parallel
+      - "${LLM_PARALLEL:-2}"
+      - --flash-attn
+      - "on"
+      - --cache-type-k
+      - q4_0
+      - --cache-type-v
+      - q4_0
+      - --cache-reuse
+      - "256"
+      - --threads
+      - "6"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18766/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  dutchie-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dutchie-api
+    restart: unless-stopped
+    depends_on:
+      dutchie-llm:
+        condition: service_started
+    ports:
+      # Bind strictly to localhost — exposed only via Tailscale Serve HTTPS (tailnet-only).
+      - "127.0.0.1:${DUTCHIE_PORT:-18765}:18765"
+    environment:
+      DUTCHIE_HOST: "0.0.0.0"
+      DUTCHIE_PORT: "18765"
+      DUTCHIE_API_TOKEN: "${DUTCHIE_API_TOKEN:-}"
+      DUTCHIE_DATA_DIR: "/data"
+      DUTCHIE_MODELS_DIR: "/models"
+      WHISPER_MODEL: "${WHISPER_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}"
+      WHISPER_DEVICE: "${WHISPER_DEVICE:-cuda}"
+      WHISPER_COMPUTE_TYPE: "${WHISPER_COMPUTE_TYPE:-int8_float16}"
+      WHISPER_BEAM_SIZE: "${WHISPER_BEAM_SIZE:-5}"
+      LLM_BASE_URL: "http://dutchie-llm:18766/v1"
+      LLM_MODEL_NAME: "${LLM_MODEL_NAME:-local-gpu}"
+      LLM_CONCURRENCY: "${LLM_PARALLEL:-2}"
+      VAD_THRESHOLD: "${VAD_THRESHOLD:-0.45}"
+      VAD_MIN_SILENCE_MS: "${VAD_MIN_SILENCE_MS:-650}"
+      SPEAKER_KNOWN_THRESHOLD: "${SPEAKER_KNOWN_THRESHOLD:-0.62}"
+      SPEAKER_CLUSTER_THRESHOLD: "${SPEAKER_CLUSTER_THRESHOLD:-0.55}"
+    volumes:
+      - ${DUTCHIE_DATA_DIR:-/var/lib/onetruedutchie/data}:/data
+      - ${DUTCHIE_MODELS_DIR:-/var/lib/onetruedutchie/models}:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

@@ -48,6 +48,7 @@ impl Default for DeepgramConfig {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum DeepgramEvent {
     Interim {
         text: String,

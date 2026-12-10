@@ -81,6 +81,18 @@ struct OpenAIUsage {
     completion_tokens: u64,
 }
 
+fn strip_think_tags(s: &str) -> String {
+    if let Some(start) = s.find("<think>") {
+        if let Some(end) = s[start..].find("</think>") {
+            let mut out = String::with_capacity(s.len());
+            out.push_str(&s[..start]);
+            out.push_str(&s[start + end + "</think>".len()..]);
+            return out;
+        }
+    }
+    s.to_string()
+}
+
 fn to_usage(u: OpenAIUsage) -> Usage {
     Usage {
         input_tokens: u.prompt_tokens,
@@ -168,14 +180,13 @@ impl OpenAIClient {
             return Err(anyhow!("openai http {status}: {body}"));
         }
         let body: ChatResp = resp.json().await.context("openai: decode")?;
-        let text = body
+        let raw = body
             .choices
             .into_iter()
             .next()
             .map(|c| c.message.content)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+            .unwrap_or_default();
+        let text = strip_think_tags(&raw).trim().to_string();
         Ok((text, to_usage(body.usage)))
     }
 

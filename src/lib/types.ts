@@ -5,6 +5,14 @@ export interface Segment {
   english?: string | null;
   speaker?: string | null;
   speaker_id?: number | null;
+  speaker_profile_id?: string | null;
+  speaker_cluster_id?: string | null;
+  speaker_color?: string | null;
+  speaker_confidence?: number | null;
+  channel?: string | null;
+  language?: string | null;
+  is_self?: boolean;
+  stable_text?: string | null;
   is_final: boolean;
 }
 
@@ -45,11 +53,64 @@ export interface SettingsView {
   overlay_locked: boolean;
   keywords: string[];
   target_language: string;
-  source_language: string; // Deepgram code: "multi" | "nl" | "nl-BE" | "en" | …
-  llm_provider: string; // "anthropic" | "openai"
+  source_language: string;
+  stt_provider: "server" | "deepgram" | string;
+  llm_provider: "server" | "anthropic" | "openai" | string;
+  server_url: string;
+  server_token_set: boolean;
+  audio_mode: "call" | "room" | string;
   openai_set: boolean;
   openai_base_url: string;
   openai_model: string;
+  is_fully_private: boolean;
+  ready_to_start: boolean;
+}
+
+export interface GpuInfo {
+  name: string;
+  vram_used_mib: number;
+  vram_total_mib: number;
+  utilization_pct: number;
+  temp_c: number;
+}
+
+export interface ServerHealth {
+  ok: boolean;
+  version: string;
+  stt_model: string;
+  stt_device: string;
+  llm_ok: boolean;
+  llm_model: string;
+  gpu?: GpuInfo | null;
+  speakers_count: number;
+  active_sessions: number;
+  latency_ms: number;
+}
+
+export interface ServerReadyPayload {
+  stt_model: string;
+  llm_model: string;
+  gpu: string;
+  known_speakers: number;
+}
+
+export interface SpeakerProfile {
+  id: string;
+  name: string;
+  color: string;
+  is_self: boolean;
+  sample_count: number;
+  created_at: string;
+  last_seen_at: string;
+}
+
+export interface AssignSpeakerResult {
+  profile_id?: string | null;
+  name: string;
+  color: string;
+  is_self: boolean;
+  learned_samples: number;
+  updated_count: number;
 }
 
 export interface MeetingSummaryRow {

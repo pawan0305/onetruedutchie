@@ -7,6 +7,10 @@ interface Segment {
   id: string;
   dutch: string;
   english: string | null;
+  speaker?: string | null;
+  speaker_color?: string | null;
+  is_self?: boolean;
+  stable_text?: string | null;
   is_final: boolean;
 }
 
@@ -19,9 +23,6 @@ interface Settings {
 
 const MAX_LINES = 3;
 
-// Human-language-name → short uppercase code for the overlay button.
-// Falls back to first two letters of the name uppercased for anything
-// not in this table.
 const LANG_CODE: Record<string, string> = {
   English: "EN",
   Dutch: "NL",
@@ -45,7 +46,12 @@ const LANG_CODE: Record<string, string> = {
   Thai: "TH",
 };
 const langCode = (name: string): string =>
-  LANG_CODE[name] || (name || "EN").replace(/[^A-Za-z]/g, "").slice(0, 2).toUpperCase() || "EN";
+  LANG_CODE[name] ||
+  (name || "EN")
+    .replace(/[^A-Za-z]/g, "")
+    .slice(0, 2)
+    .toUpperCase() ||
+  "EN";
 
 export function Overlay() {
   const [segments, setSegments] = useState<Segment[]>([]);
@@ -68,13 +74,13 @@ export function Overlay() {
     const promises: Promise<UnlistenFn>[] = [
       listen<Segment>("segment:upsert", (e) => {
         const seg = e.payload;
-        setPending(null);
+        setPending((cur) => (cur?.id === seg.id ? null : cur));
         setSegments((prev) => {
-          // Replace if same id (translation update), else append.
           const idx = prev.findIndex((s) => s.id === seg.id);
-          let next = idx >= 0
-            ? prev.map((s, i) => (i === idx ? seg : s))
-            : [...prev, seg];
+          let next =
+            idx >= 0
+              ? prev.map((s, i) => (i === idx ? seg : s))
+              : [...prev, seg];
           if (next.length > MAX_LINES) next = next.slice(next.length - MAX_LINES);
           return next;
         });
@@ -96,7 +102,6 @@ export function Overlay() {
         if (e.payload.target_language) setTargetLang(e.payload.target_language);
       }),
       listen<unknown>("meeting:started", () => {
-        // Fresh meeting → clear stale subtitles.
         setSegments([]);
         setPending(null);
       }),
@@ -110,8 +115,6 @@ export function Overlay() {
     };
   }, []);
 
-  // Persist overlay window position + size whenever the user drags or
-  // resizes it. Debounced so we don't write keys.json 60×/sec.
   const saveTimer = useRef<number | null>(null);
   useEffect(() => {
     const win = getCurrentWebviewWindow();
@@ -179,23 +182,22 @@ export function Overlay() {
       /* ignore */
     }
   };
-  // Show "OFF / AUTO+XX / XX" where XX is the target-language code. AUTO = the
-  // auto-detected source language Deepgram is picking up live.
+
   const tCode = langCode(targetLang);
   const modeLabel =
-    mode === "off" ? "OFF" : mode === "dual" ? `AUTO+${tCode}` : tCode;
+    mode === "off" ? "OFF" : mode === "dual" ? `DUAL·${tCode}` : tCode;
 
   return (
     <div
       className={`overlay-shell${locked ? "" : " unlocked"}`}
       data-tauri-drag-region
-      style={{ ["--overlay-font-size" as any]: `${fontSize}px` }}
+      style={{ ["--overlay-font-size" as string]: `${fontSize}px` }}
     >
       {!locked && (
         <div className="overlay-controls" onMouseDown={(e) => e.stopPropagation()}>
           <button
             className="ovc-btn"
-            title="Cycle subtitles: off / source+target / target only"
+            title="Cycle subtitles: off / dual / translated only"
             onClick={cycleMode}
           >
             🌐 {modeLabel}
@@ -208,14 +210,14 @@ export function Overlay() {
           </button>
           <button
             className="ovc-btn"
-            title="Lock (click-through). Unlock from the main window."
+            title="Lock (click-through)"
             onClick={lockOverlay}
           >
             🔒
           </button>
           <button
             className="ovc-btn"
-            title="Hide subtitles (sets mode to off)"
+            title="Hide subtitles"
             onClick={hideOverlay}
           >
             ✕
@@ -225,39 +227,71 @@ export function Overlay() {
       <div className="overlay-lines" data-tauri-drag-region>
         {segments.length === 0 && !pending && (
           <div className="overlay-line muted" data-tauri-drag-region>
-            <div className="line"><span className="hl muted">…waiting for speech…</span></div>
+            <div className="line">
+              <span className="hl muted">Listening privately…</span>
+            </div>
           </div>
         )}
-        {segments.map((s) => (
-          <div key={s.id} className="overlay-line" data-tauri-drag-region>
-            {showNL && (
-              <div className="line"><span className="hl nl">{s.dutch}</span></div>
-            )}
-            {showEN && (
-              <div className="line">
-                <span className="hl en">
-                  {s.english ?? <span className="muted">translating…</span>}
-                </span>
-              </div>
-            )}
-          </div>
-        ))}
-        {pending && (
+        {segments.map((s) => {
+          const spkColor = s.speaker_color || (s.is_self ? "#34d399" : "#58b8ff");
+          return (
+            <div key={s.id} className="overlay-line enter" data-tauri-drag-region>
+              {showNL && (
+                <div className="line">
+                  <span className="hl nl">
+                    {s.speaker && (
+                      <span className="ov-speaker" style={{ color: spkColor }}>
+                        {s.speaker}:{" "}
+                      </span>
+                    )}
+                    {s.dutch}
+                  </span>
+                </div>
+              )}
+              {showEN && (
+                <div className="line">
+                  <span className="hl en">
+                    {!showNL && s.speaker && (
+                      <span className="ov-speaker" style={{ color: spkColor }}>
+                        {s.speaker}:{" "}
+                      </span>
+                    )}
+                    {s.english ?? <span className="ov-translating">···</span>}
+                  </span>
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {pending && showNL && (
           <div className="overlay-line pending" data-tauri-drag-region>
-            {showNL && (
-              <div className="line"><span className="hl nl">{pending.dutch}</span></div>
-            )}
+            <div className="line">
+              <span className="hl nl">
+                {pending.speaker && (
+                  <span
+                    className="ov-speaker"
+                    style={{
+                      color:
+                        pending.speaker_color ||
+                        (pending.is_self ? "#34d399" : "#58b8ff"),
+                    }}
+                  >
+                    {pending.speaker}:{" "}
+                  </span>
+                )}
+                {pending.dutch}
+              </span>
+            </div>
           </div>
         )}
       </div>
       <div
         className="resize-handle"
-        title="drag to resize"
+        title="Drag to resize"
         onMouseDown={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          // Tauri 2: ResizeDirection is a string; "SouthEast" expands from BR.
-          getCurrentWebviewWindow().startResizeDragging("SouthEast" as any);
+          getCurrentWebviewWindow().startResizeDragging("SouthEast" as never);
         }}
       />
     </div>
