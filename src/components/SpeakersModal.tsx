@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import type { SpeakerProfile } from "../lib/types";
 import { AudioMeter } from "./AudioMeter";
@@ -41,18 +41,49 @@ export function SpeakersModal({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [mergeSourceId, setMergeSourceId] = useState<string | null>(null);
+  const [armedDeleteId, setArmedDeleteId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const countdownIntervalRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (countdownIntervalRef.current) {
+        window.clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+    };
+  }, []);
+
+  // Close modal on Escape (unless currently renaming inline).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && editingId === null) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, editingId]);
+
+  // Auto-disarm delete confirmation after 3s.
+  useEffect(() => {
+    if (!armedDeleteId) return;
+    const t = window.setTimeout(() => setArmedDeleteId(null), 3000);
+    return () => window.clearTimeout(t);
+  }, [armedDeleteId]);
 
   const refresh = async () => {
     if (!serverConfigured) return;
     setLoading(true);
     try {
       const list = await api.listSpeakers();
-      onSpeakersChanged(list);
+      if (mountedRef.current) onSpeakersChanged(list);
     } catch (err) {
-      onError(`speakers: ${err}`);
+      if (mountedRef.current) onError(`speakers: ${err}`);
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 
@@ -70,25 +101,38 @@ export function SpeakersModal({
     setEnrolling(true);
     setStatusMsg(null);
     setCountdown(5);
-    const interval = window.setInterval(() => {
+    if (countdownIntervalRef.current) {
+      window.clearInterval(countdownIntervalRef.current);
+    }
+    countdownIntervalRef.current = window.setInterval(() => {
       setCountdown((c) => (c > 1 ? c - 1 : 0));
     }, 1000);
     try {
-      const existingSelf = enrollIsSelf ? speakers.find((s) => s.is_self) : undefined;
+      const existingSelf = enrollIsSelf
+        ? speakers.find((s) => s.is_self)
+        : undefined;
       const prof = await api.enrollVoiceSample({
         name: clean,
         isSelf: enrollIsSelf,
         seconds: 5,
         targetProfileId: existingSelf?.id,
       });
-      setStatusMsg(`Saved voiceprint for "${prof.name}" (${prof.sample_count} samples).`);
+      if (!mountedRef.current) return;
+      setStatusMsg(
+        `Saved voiceprint for "${prof.name}" (${prof.sample_count} samples).`,
+      );
       await refresh();
     } catch (err) {
-      onError(`voice enrollment: ${err}`);
+      if (mountedRef.current) onError(`voice enrollment: ${err}`);
     } finally {
-      window.clearInterval(interval);
-      setCountdown(0);
-      setEnrolling(false);
+      if (countdownIntervalRef.current) {
+        window.clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+      if (mountedRef.current) {
+        setCountdown(0);
+        setEnrolling(false);
+      }
     }
   };
 
@@ -126,7 +170,9 @@ export function SpeakersModal({
     setMergeSourceId(null);
     try {
       const merged = await api.mergeSpeakerProfiles(sourceId, targetId);
-      setStatusMsg(`Merged voiceprints into "${merged.name}" (${merged.sample_count} samples).`);
+      setStatusMsg(
+        `Merged voiceprints into "${merged.name}" (${merged.sample_count} samples).`,
+      );
       await refresh();
     } catch (err) {
       onError(`merge speakers: ${err}`);
@@ -149,25 +195,33 @@ export function SpeakersModal({
           <div>
             <h2>Speaker Voiceprints</h2>
             <p className="muted modal-subtitle">
-              Voice fingerprints stay 100% private on your GPU server. Once named, speakers are recognized automatically in future meetings.
+              Voice fingerprints stay 100% private on your GPU server. Once
+              named, speakers are recognized automatically in future meetings.
             </p>
           </div>
-          <button className="ghost" onClick={onClose}>✕</button>
+          <button className="ghost" onClick={onClose} title="Close (Esc)">
+            ✕
+          </button>
         </div>
 
         <div className="modal-scroll">
           {!serverConfigured ? (
             <div className="info-card warn-card">
-              Configure your Private GPU Server in <strong>Settings → Server &amp; Privacy</strong> to enable persistent speaker fingerprinting.
+              Configure your Private GPU Server in{" "}
+              <strong>Settings → Private GPU Server</strong> to enable persistent
+              speaker fingerprinting.
             </div>
           ) : (
             <>
               <div className="enroll-card">
                 <div className="enroll-top">
                   <div>
-                    <div className="card-title">Quick Voice Enrollment (5 seconds)</div>
+                    <div className="card-title">
+                      Quick Voice Enrollment (5 seconds)
+                    </div>
                     <div className="muted small">
-                      Read a natural sentence aloud so OneTrueDutchie learns your voiceprint immediately.
+                      Read a natural sentence aloud so OneTrueDutchie learns your
+                      voiceprint immediately.
                     </div>
                   </div>
                   {enrolling && <AudioMeter active micOnly />}
@@ -193,19 +247,31 @@ export function SpeakersModal({
                     className="primary"
                     onClick={startEnroll}
                     disabled={enrolling || meetingRunning}
-                    title={meetingRunning ? "Stop the active meeting before mic enrollment" : "Record 5s mic clip"}
+                    title={
+                      meetingRunning
+                        ? "Stop the active meeting before mic enrollment"
+                        : "Record 5s mic clip"
+                    }
                   >
-                    {enrolling ? `🎙 Listening… ${countdown}s` : "🎙 Record 5s"}
+                    {enrolling
+                      ? `🎙 Listening… ${countdown}s`
+                      : "🎙 Record 5s"}
                   </button>
                 </div>
                 {enrolling && (
                   <div className="enroll-prompt">
-                    Speak naturally now: <em>“Hi, my name is {enrollName || "Pawan"}, and I’m testing live meeting transcription and speaker recognition.”</em>
+                    Speak naturally now:{" "}
+                    <em>
+                      “Hi, my name is {enrollName || "Pawan"}, and I’m testing
+                      live meeting transcription and speaker recognition.”
+                    </em>
                   </div>
                 )}
               </div>
 
-              {statusMsg && <div className="info-card ok-card">{statusMsg}</div>}
+              {statusMsg && (
+                <div className="info-card ok-card">{statusMsg}</div>
+              )}
 
               <div className="section-row">
                 <span className="section-label">
@@ -218,114 +284,138 @@ export function SpeakersModal({
 
               {speakers.length === 0 ? (
                 <div className="empty">
-                  No voiceprints yet. Record your own voice above, or click any speaker badge in a transcript to teach OneTrueDutchie who’s talking.
+                  No voiceprints yet. Record your own voice above, or click any
+                  speaker badge in a transcript to teach OneTrueDutchie who’s
+                  talking.
                 </div>
               ) : (
                 <div className="speaker-list">
-                  {speakers.map((s) => (
-                    <div key={s.id} className="speaker-row">
-                      <div className="speaker-row-left">
-                        <span
-                          className="speaker-swatch"
-                          style={{ background: s.color }}
-                          title="Click a color on the right to change"
-                        />
-                        {editingId === s.id ? (
-                          <input
-                            className="speaker-inline-input"
-                            autoFocus
-                            value={editName}
-                            onChange={(e) => setEditName(e.target.value)}
-                            onBlur={() => commitRename(s.id)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-                              if (e.key === "Escape") setEditingId(null);
-                            }}
+                  {speakers.map((s) => {
+                    const armed = armedDeleteId === s.id;
+                    return (
+                      <div key={s.id} className="speaker-row">
+                        <div className="speaker-row-left">
+                          <span
+                            className="speaker-swatch"
+                            style={{ background: s.color }}
+                            title="Click a color on the right to change"
                           />
-                        ) : (
-                          <div className="speaker-meta">
-                            <div className="speaker-name-line">
-                              <strong>{s.name}</strong>
-                              {s.is_self && <span className="pill pill-self">You</span>}
-                            </div>
-                            <div className="muted small">
-                              {s.sample_count} {s.sample_count === 1 ? "sample" : "samples"} · last seen{" "}
-                              {new Date(s.last_seen_at).toLocaleDateString()}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="speaker-row-actions">
-                        <div className="color-dots">
-                          {PALETTE.slice(0, 6).map((c) => (
-                            <button
-                              key={c}
-                              className={`color-dot${s.color === c ? " active" : ""}`}
-                              style={{ background: c }}
-                              onClick={() => setColor(s.id, c)}
-                              title="Set badge color"
+                          {editingId === s.id ? (
+                            <input
+                              className="speaker-inline-input"
+                              autoFocus
+                              value={editName}
+                              onChange={(e) => setEditName(e.target.value)}
+                              onBlur={() => commitRename(s.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter")
+                                  (e.target as HTMLInputElement).blur();
+                                if (e.key === "Escape") setEditingId(null);
+                              }}
                             />
-                          ))}
+                          ) : (
+                            <div className="speaker-meta">
+                              <div className="speaker-name-line">
+                                <strong>{s.name}</strong>
+                                {s.is_self && (
+                                  <span className="pill pill-self">You</span>
+                                )}
+                              </div>
+                              <div className="muted small">
+                                {s.sample_count}{" "}
+                                {s.sample_count === 1 ? "sample" : "samples"} ·
+                                last seen{" "}
+                                {new Date(s.last_seen_at).toLocaleDateString()}
+                              </div>
+                            </div>
+                          )}
                         </div>
-                        <button
-                          className="ghost"
-                          onClick={() => {
-                            setEditingId(s.id);
-                            setEditName(s.name);
-                          }}
-                          title="Rename speaker"
-                        >
-                          Rename
-                        </button>
-                        {!s.is_self && (
+
+                        <div className="speaker-row-actions">
+                          <div className="color-dots">
+                            {PALETTE.slice(0, 6).map((c) => (
+                              <button
+                                key={c}
+                                className={`color-dot${s.color === c ? " active" : ""}`}
+                                style={{ background: c }}
+                                onClick={() => setColor(s.id, c)}
+                                title="Set badge color"
+                              />
+                            ))}
+                          </div>
                           <button
                             className="ghost"
-                            onClick={() => markSelf(s.id, true)}
-                            title="Mark this voiceprint as you"
+                            onClick={() => {
+                              setArmedDeleteId(null);
+                              setEditingId(s.id);
+                              setEditName(s.name);
+                            }}
+                            title="Rename speaker"
                           >
-                            Set as Me
+                            Rename
                           </button>
-                        )}
-                        {speakers.length > 1 && (
-                          mergeSourceId === s.id ? (
-                            <select
-                              className="mini-select"
-                              defaultValue=""
-                              onChange={(e) => {
-                                if (e.target.value) doMerge(s.id, e.target.value);
-                              }}
-                              onBlur={() => setMergeSourceId(null)}
-                            >
-                              <option value="" disabled>Merge into…</option>
-                              {speakers
-                                .filter((other) => other.id !== s.id)
-                                .map((other) => (
-                                  <option key={other.id} value={other.id}>
-                                    {other.name}
-                                  </option>
-                                ))}
-                            </select>
-                          ) : (
+                          {!s.is_self && (
                             <button
                               className="ghost"
-                              onClick={() => setMergeSourceId(s.id)}
-                              title="Combine voice samples into another speaker"
+                              onClick={() => markSelf(s.id, true)}
+                              title="Mark this voiceprint as you"
                             >
-                              Merge
+                              Set as Me
                             </button>
-                          )
-                        )}
-                        <button
-                          className="ghost danger"
-                          onClick={() => doDelete(s.id)}
-                          title="Delete voiceprint"
-                        >
-                          🗑
-                        </button>
+                          )}
+                          {speakers.length > 1 &&
+                            (mergeSourceId === s.id ? (
+                              <select
+                                className="mini-select"
+                                defaultValue=""
+                                onChange={(e) => {
+                                  if (e.target.value)
+                                    doMerge(s.id, e.target.value);
+                                }}
+                                onBlur={() => setMergeSourceId(null)}
+                              >
+                                <option value="" disabled>
+                                  Merge into…
+                                </option>
+                                {speakers
+                                  .filter((other) => other.id !== s.id)
+                                  .map((other) => (
+                                    <option key={other.id} value={other.id}>
+                                      {other.name}
+                                    </option>
+                                  ))}
+                              </select>
+                            ) : (
+                              <button
+                                className="ghost"
+                                onClick={() => setMergeSourceId(s.id)}
+                                title="Combine voice samples into another speaker"
+                              >
+                                Merge
+                              </button>
+                            ))}
+                          <button
+                            className="ghost danger"
+                            onClick={() => {
+                              if (armed) {
+                                setArmedDeleteId(null);
+                                doDelete(s.id);
+                              } else {
+                                setArmedDeleteId(s.id);
+                              }
+                            }}
+                            title={
+                              armed
+                                ? "Click again to confirm deletion"
+                                : "Delete voiceprint"
+                            }
+                          >
+                            {armed ? "Delete?" : "🗑"}
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>

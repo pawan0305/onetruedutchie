@@ -116,11 +116,11 @@ def compute_fbank(audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
 class SpeakerEmbedder:
     """Thread-safe ONNX WeSpeaker ResNet293-LM voiceprint extractor (0 MiB VRAM)."""
 
-    def __init__(self, model_path: Path, vad: SileroVadModel):
+    def __init__(self, model_path: Path, vad: SileroVadModel, intra_threads: int = 3):
         ensure_wespeaker_model(model_path)
         self.model_name = model_path.name
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 6
+        opts.intra_op_num_threads = max(1, int(intra_threads))
         opts.inter_op_num_threads = 1
         opts.log_severity_level = 3
         self.session = ort.InferenceSession(
@@ -132,10 +132,11 @@ class SpeakerEmbedder:
         self.vad = vad
         self._lock = threading.Lock()
         logger.info(
-            "Loaded WeSpeaker ONNX (%s) from %s (input=%s)",
+            "Loaded WeSpeaker ONNX (%s) from %s (input=%s, threads=%d)",
             self.model_name,
             model_path,
             self.input_name,
+            max(1, int(intra_threads)),
         )
 
     def extract(
@@ -1036,16 +1037,37 @@ class SessionSpeakerTracker:
 
         return updates
 
-    def find_speaker_split_time(self, audio: np.ndarray) -> Optional[float]:
-        """For long segments (>5.5s), detect if two genuinely different speakers spoke back-to-back."""
+    def analyze_speaker_split(
+        self, audio: np.ndarray
+    ) -> Tuple[Optional[float], Optional[Tuple[Optional[np.ndarray], float]]]:
+        """Fast 2-stage mid-utterance speaker-change check for segments >= 5.5s.
+
+        Stage 1 compares only the left/right halves (2 WeSpeaker calls instead of 5-7!).
+        If both halves match (single speaker, >95% of utterances), returns `(None, (merged_emb, voiced_s))`
+        immediately so `identify()` reuses the embedding with 0 ms extra compute.
+        Only if the two halves diverge (`half_sim < 0.44`) does Stage 2 localize the exact cut point.
+        """
         dur_s = float(audio.size) / 16000.0
         if dur_s < 5.5:
-            return None
-        win_s = 2.0
-        hop_s = 1.0
-        win_n = int(win_s * 16000)
-        hop_n = int(hop_s * 16000)
+            return None, None
 
+        mid = audio.size // 2
+        left_emb, left_v = self.embedder.extract(audio[:mid], strip_silence=True, min_voiced_s=1.1)
+        right_emb, right_v = self.embedder.extract(audio[mid:], strip_silence=True, min_voiced_s=1.1)
+
+        if left_emb is None or right_emb is None:
+            single = left_emb if left_emb is not None else right_emb
+            return None, (single, left_v + right_v) if single is not None else None
+
+        mid_sim = float(np.dot(left_emb, right_emb))
+        if mid_sim >= 0.44:
+            # Same speaker across both halves -> merge embeddings weighted by voiced duration!
+            merged = l2_normalize(left_emb * max(left_v, 0.5) + right_emb * max(right_v, 0.5))
+            return None, (merged, left_v + right_v)
+
+        # Candidate speaker switch! Localize boundary with 2.0s windows stepped every 1.0s.
+        win_n = int(2.0 * 16000)
+        hop_n = int(1.0 * 16000)
         windows: List[Tuple[float, np.ndarray]] = []
         pos = 0
         while pos + win_n <= audio.size:
@@ -1057,7 +1079,8 @@ class SessionSpeakerTracker:
             pos += hop_n
 
         if len(windows) < 3:
-            return None
+            merged = l2_normalize(left_emb * max(left_v, 0.5) + right_emb * max(right_v, 0.5))
+            return None, (merged, left_v + right_v)
 
         min_sim = 1.0
         split_time: Optional[float] = None
@@ -1068,16 +1091,19 @@ class SessionSpeakerTracker:
                 split_time = windows[i + 1][0]
 
         if split_time is None or min_sim >= self.cfg.speaker_split_threshold:
-            return None
+            merged = l2_normalize(left_emb * max(left_v, 0.5) + right_emb * max(right_v, 0.5))
+            return None, (merged, left_v + right_v)
         if not (2.0 <= split_time <= dur_s - 2.0):
-            return None
+            merged = l2_normalize(left_emb * max(left_v, 0.5) + right_emb * max(right_v, 0.5))
+            return None, (merged, left_v + right_v)
 
         cut = int(split_time * 16000)
-        left_emb, left_v = self.embedder.extract(audio[:cut], strip_silence=True, min_voiced_s=1.3)
-        right_emb, right_v = self.embedder.extract(audio[cut:], strip_silence=True, min_voiced_s=1.3)
-        if left_emb is None or right_emb is None or left_v < 1.3 or right_v < 1.3:
-            return None
-        half_sim = float(np.dot(left_emb, right_emb))
+        l2_emb, l2_v = self.embedder.extract(audio[:cut], strip_silence=True, min_voiced_s=1.3)
+        r2_emb, r2_v = self.embedder.extract(audio[cut:], strip_silence=True, min_voiced_s=1.3)
+        if l2_emb is None or r2_emb is None or l2_v < 1.3 or r2_v < 1.3:
+            merged = l2_normalize(left_emb * max(left_v, 0.5) + right_emb * max(right_v, 0.5))
+            return None, (merged, left_v + right_v)
+        half_sim = float(np.dot(l2_emb, r2_emb))
         if half_sim < 0.34:
             logger.debug(
                 "Confirmed mid-utterance speaker change at %.2fs (win_sim=%.3f, half_sim=%.3f)",
@@ -1085,8 +1111,14 @@ class SessionSpeakerTracker:
                 min_sim,
                 half_sim,
             )
-            return split_time
-        return None
+            return split_time, None
+        merged = l2_normalize(l2_emb * l2_v + r2_emb * r2_v)
+        return None, (merged, l2_v + r2_v)
+
+    def find_speaker_split_time(self, audio: np.ndarray) -> Optional[float]:
+        """For long segments (>5.5s), detect if two genuinely different speakers spoke back-to-back."""
+        split_t, _ = self.analyze_speaker_split(audio)
+        return split_t
 
     def apply_profile_assignment(
         self,

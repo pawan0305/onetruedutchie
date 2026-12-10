@@ -1,32 +1,60 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
+import { MarkdownText } from "../lib/markdown";
 
 interface Props {
+  meetingId?: string;
   summary: string | null;
   updatedAt: string | null;
+  hasTranscript: boolean;
+  errorTick?: number;
   onRegenerate?: () => Promise<void> | void;
   onCollapse?: () => void;
 }
 
 export const SummaryPane = memo(function SummaryPane({
+  meetingId,
   summary,
   updatedAt,
+  hasTranscript,
+  errorTick = 0,
   onRegenerate,
   onCollapse,
 }: Props) {
   const [generating, setGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
+  const timeoutRef = useRef<number | null>(null);
 
   useEffect(() => {
     setGenerating(false);
-  }, [summary, updatedAt]);
+    if (timeoutRef.current) {
+      window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+  }, [meetingId, summary, updatedAt, errorTick]);
+
+  useEffect(() => {
+    return () => {
+      if (timeoutRef.current) window.clearTimeout(timeoutRef.current);
+    };
+  }, []);
 
   const trigger = async () => {
-    if (!onRegenerate || generating) return;
+    if (!onRegenerate || generating || !hasTranscript) return;
     setGenerating(true);
+    if (timeoutRef.current) window.clearTimeout(timeoutRef.current);
+    // Safety fallback so UI can never stay stuck if backend exits quietly.
+    timeoutRef.current = window.setTimeout(() => {
+      setGenerating(false);
+      timeoutRef.current = null;
+    }, 90_000);
     try {
       await onRegenerate();
     } catch {
       setGenerating(false);
+      if (timeoutRef.current) {
+        window.clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
     }
   };
 
@@ -60,7 +88,16 @@ export const SummaryPane = memo(function SummaryPane({
             </button>
           )}
           {onRegenerate && (
-            <button className="ghost" onClick={trigger} disabled={generating}>
+            <button
+              className="ghost"
+              onClick={trigger}
+              disabled={generating || !hasTranscript}
+              title={
+                hasTranscript
+                  ? "Generate or refresh meeting summary"
+                  : "Record some transcript first"
+              }
+            >
               {generating ? "Generating…" : summary ? "↻ Refresh" : "✦ Generate"}
             </button>
           )}
@@ -79,11 +116,7 @@ export const SummaryPane = memo(function SummaryPane({
           </div>
         ) : summary ? (
           <div className="summary-content">
-            {summary.split(/\n\n+/).map((para, i) => (
-              <p key={i} className="summary-para">
-                {para}
-              </p>
-            ))}
+            <MarkdownText text={summary} className="summary-md" />
           </div>
         ) : (
           <div className="empty-state">

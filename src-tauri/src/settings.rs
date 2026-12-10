@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,7 +17,7 @@ pub struct ApiKeys {
     /// Subtitle overlay mode: "off" | "dual" | "en".
     #[serde(default = "default_overlay")]
     pub overlay_mode: String,
-    /// Subtitle font size in px.
+    /// Subtitle font size in px (clamped to 12..=64).
     #[serde(default = "default_overlay_size")]
     pub overlay_font_size: u32,
     /// Click-through lock for subtitle overlay.
@@ -33,6 +34,9 @@ pub struct ApiKeys {
     pub overlay_w: Option<u32>,
     #[serde(default)]
     pub overlay_h: Option<u32>,
+    /// True once overlay_x/y/w/h are stored in logical screen points (v1.1+); false for legacy physical px.
+    #[serde(default)]
+    pub overlay_coords_logical: bool,
     /// Target language for translation, summary, and chat.
     #[serde(default = "default_target_language")]
     pub target_language: String,
@@ -42,6 +46,9 @@ pub struct ApiKeys {
     /// STT backend: "server" (private GPU server) or "deepgram" (cloud).
     #[serde(default = "default_stt_provider")]
     pub stt_provider: String,
+    /// Selected private GPU server STT preset ID (e.g. "parakeet-v3" | "whisper-turbo" | "whisper-large-v3"; "" = server default).
+    #[serde(default)]
+    pub stt_model: String,
     /// LLM backend: "server" (private GPU server), "anthropic", or "openai".
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
@@ -79,9 +86,11 @@ impl Default for ApiKeys {
             overlay_y: None,
             overlay_w: None,
             overlay_h: None,
+            overlay_coords_logical: true,
             target_language: default_target_language(),
             source_language: default_source_language(),
             stt_provider: default_stt_provider(),
+            stt_model: String::new(),
             llm_provider: default_llm_provider(),
             server_url: String::new(),
             server_token: None,
@@ -115,6 +124,7 @@ pub struct SettingsView {
     pub target_language: String,
     pub source_language: String,
     pub stt_provider: String,
+    pub stt_model: String,
     pub llm_provider: String,
     pub server_url: String,
     pub server_token_set: bool,
@@ -141,6 +151,15 @@ fn cache() -> &'static RwLock<ApiKeys> {
     CACHE.get_or_init(|| RwLock::new(load_from_disk().unwrap_or_default()))
 }
 
+/// Serializes read-modify-write + atomic file replacement so concurrent commands
+/// (e.g. `save_overlay_geometry` + `set_overlay_locked`) never clobber updates or collide on `.tmp`.
+fn write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn load_from_disk() -> Result<ApiKeys> {
     let path = keys_path();
     if !path.exists() {
@@ -148,10 +167,15 @@ fn load_from_disk() -> Result<ApiKeys> {
     }
     let data = fs::read_to_string(&path).context("read keys file")?;
     let mut parsed: ApiKeys = serde_json::from_str(&data).context("parse keys file")?;
+    parsed.overlay_font_size = parsed.overlay_font_size.clamp(12, 64);
     // Backward compatibility: if upgrading from v0.5 where user had Deepgram set
     // and has not configured a private server URL yet, preserve their working mode.
     if parsed.server_url.trim().is_empty()
-        && parsed.deepgram.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        && parsed
+            .deepgram
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
         && !data.contains("\"stt_provider\"")
     {
         parsed.stt_provider = "deepgram".to_string();
@@ -162,13 +186,22 @@ fn load_from_disk() -> Result<ApiKeys> {
     Ok(parsed)
 }
 
-fn write_keys_back(keys: &ApiKeys) -> Result<()> {
+fn update_keys<F>(mutate: F) -> Result<()>
+where
+    F: FnOnce(&mut ApiKeys),
+{
+    let _guard = write_lock().lock();
+    let mut keys = cache().read().clone();
+    mutate(&mut keys);
+    keys.overlay_font_size = keys.overlay_font_size.clamp(12, 64);
+
     let path = keys_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("create config dir")?;
     }
-    let data = serde_json::to_string_pretty(keys).context("serialize keys")?;
-    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_string_pretty(&keys).context("serialize keys")?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, &data).context("write tmp keys file")?;
     #[cfg(unix)]
     {
@@ -176,7 +209,7 @@ fn write_keys_back(keys: &ApiKeys) -> Result<()> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, &path).context("rename keys file")?;
-    *cache().write() = keys.clone();
+    *cache().write() = keys;
     Ok(())
 }
 
@@ -202,9 +235,17 @@ pub fn settings_view() -> Result<SettingsView> {
     let keys = read_keys()?;
     let deepgram_set = keys.deepgram.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
     let anthropic_set = keys.anthropic.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
-    let openai_set = keys.openai_api_key.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let openai_set = keys
+        .openai_api_key
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
     let server_url_set = !keys.server_url.trim().is_empty();
-    let server_token_set = keys.server_token.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let server_token_set = keys
+        .server_token
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
 
     let stt_ready = match keys.stt_provider.as_str() {
         "server" => server_url_set,
@@ -232,12 +273,13 @@ pub fn settings_view() -> Result<SettingsView> {
         anthropic_set,
         translate: keys.translate,
         overlay_mode: keys.overlay_mode,
-        overlay_font_size: keys.overlay_font_size,
+        overlay_font_size: keys.overlay_font_size.clamp(12, 64),
         overlay_locked: keys.overlay_locked,
         keywords: keys.keywords,
         target_language: keys.target_language,
         source_language: keys.source_language,
         stt_provider: keys.stt_provider,
+        stt_model: keys.stt_model,
         llm_provider: keys.llm_provider,
         server_url: keys.server_url,
         server_token_set,
@@ -252,6 +294,17 @@ pub fn settings_view() -> Result<SettingsView> {
 
 pub fn read_stt_provider() -> String {
     cache().read().stt_provider.clone()
+}
+
+pub fn read_stt_model() -> String {
+    cache().read().stt_model.clone()
+}
+
+pub fn set_stt_model(model: &str) -> Result<()> {
+    let trimmed = model.trim().to_string();
+    update_keys(|keys| {
+        keys.stt_model = trimmed;
+    })
 }
 
 pub fn read_llm_provider() -> String {
@@ -294,48 +347,48 @@ pub fn set_server_config(
     server_token: Option<&str>,
     audio_mode: Option<&str>,
 ) -> Result<()> {
-    let mut keys = read_keys()?;
-    if let Some(p) = stt_provider {
-        keys.stt_provider = match p {
-            "deepgram" => "deepgram".to_string(),
-            _ => "server".to_string(),
-        };
-    }
-    if let Some(p) = llm_provider {
-        keys.llm_provider = match p {
-            "anthropic" => "anthropic".to_string(),
-            "openai" => "openai".to_string(),
-            _ => "server".to_string(),
-        };
-    }
-    if let Some(u) = server_url {
-        keys.server_url = u.trim().trim_end_matches('/').to_string();
-    }
-    if let Some(t) = server_token {
-        let trimmed = t.trim();
-        keys.server_token = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-    }
-    if let Some(m) = audio_mode {
-        keys.audio_mode = match m {
-            "room" => "room".to_string(),
-            _ => "call".to_string(),
-        };
-    }
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        if let Some(p) = stt_provider {
+            keys.stt_provider = match p {
+                "deepgram" => "deepgram".to_string(),
+                _ => "server".to_string(),
+            };
+        }
+        if let Some(p) = llm_provider {
+            keys.llm_provider = match p {
+                "anthropic" => "anthropic".to_string(),
+                "openai" => "openai".to_string(),
+                _ => "server".to_string(),
+            };
+        }
+        if let Some(u) = server_url {
+            keys.server_url = u.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(t) = server_token {
+            let trimmed = t.trim();
+            keys.server_token = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(m) = audio_mode {
+            keys.audio_mode = match m {
+                "room" => "room".to_string(),
+                _ => "call".to_string(),
+            };
+        }
+    })
 }
 
 pub fn set_llm_provider(provider: &str) -> Result<()> {
-    let mut keys = read_keys()?;
-    keys.llm_provider = match provider {
-        "server" => "server".to_string(),
-        "openai" | "OpenAI" | "openai-compatible" => "openai".to_string(),
-        _ => "anthropic".to_string(),
-    };
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        keys.llm_provider = match provider {
+            "server" => "server".to_string(),
+            "openai" | "OpenAI" | "openai-compatible" => "openai".to_string(),
+            _ => "anthropic".to_string(),
+        };
+    })
 }
 
 pub fn set_openai_config(
@@ -343,17 +396,17 @@ pub fn set_openai_config(
     base_url: Option<&str>,
     model: Option<&str>,
 ) -> Result<()> {
-    let mut keys = read_keys()?;
-    if let Some(k) = api_key {
-        keys.openai_api_key = if k.is_empty() { None } else { Some(k.to_string()) };
-    }
-    if let Some(u) = base_url {
-        keys.openai_base_url = u.trim_end_matches('/').to_string();
-    }
-    if let Some(m) = model {
-        keys.openai_model = m.to_string();
-    }
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        if let Some(k) = api_key {
+            keys.openai_api_key = if k.is_empty() { None } else { Some(k.to_string()) };
+        }
+        if let Some(u) = base_url {
+            keys.openai_base_url = u.trim_end_matches('/').to_string();
+        }
+        if let Some(m) = model {
+            keys.openai_model = m.to_string();
+        }
+    })
 }
 
 pub fn read_target_language() -> String {
@@ -361,14 +414,14 @@ pub fn read_target_language() -> String {
 }
 
 pub fn set_target_language(lang: &str) -> Result<()> {
-    let mut keys = read_keys()?;
-    let trimmed = lang.trim();
-    keys.target_language = if trimmed.is_empty() {
-        "English".into()
-    } else {
-        trimmed.to_string()
-    };
-    write_keys_back(&keys)
+    let trimmed = lang.trim().to_string();
+    update_keys(|keys| {
+        keys.target_language = if trimmed.is_empty() {
+            "English".into()
+        } else {
+            trimmed
+        };
+    })
 }
 
 pub fn read_source_language() -> String {
@@ -376,14 +429,14 @@ pub fn read_source_language() -> String {
 }
 
 pub fn set_source_language(code: &str) -> Result<()> {
-    let mut keys = read_keys()?;
-    let trimmed = code.trim();
-    keys.source_language = if trimmed.is_empty() {
-        "multi".into()
-    } else {
-        trimmed.to_string()
-    };
-    write_keys_back(&keys)
+    let trimmed = code.trim().to_string();
+    update_keys(|keys| {
+        keys.source_language = if trimmed.is_empty() {
+            "multi".into()
+        } else {
+            trimmed
+        };
+    })
 }
 
 pub fn read_keywords() -> Vec<String> {
@@ -391,27 +444,40 @@ pub fn read_keywords() -> Vec<String> {
 }
 
 pub fn set_keywords(words: Vec<String>) -> Result<()> {
-    let mut keys = read_keys()?;
-    keys.keywords = words
+    let cleaned: Vec<String> = words
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        keys.keywords = cleaned;
+    })
 }
 
-pub fn read_overlay_geometry() -> (Option<i32>, Option<i32>, Option<u32>, Option<u32>) {
+pub fn read_overlay_geometry_logical() -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, bool)
+{
     let k = cache().read();
-    (k.overlay_x, k.overlay_y, k.overlay_w, k.overlay_h)
+    (
+        k.overlay_x.map(|v| v as f64),
+        k.overlay_y.map(|v| v as f64),
+        k.overlay_w.map(|v| v as f64),
+        k.overlay_h.map(|v| v as f64),
+        k.overlay_coords_logical,
+    )
 }
 
-pub fn set_overlay_geometry(x: i32, y: i32, w: u32, h: u32) -> Result<()> {
-    let mut keys = read_keys()?;
-    keys.overlay_x = Some(x);
-    keys.overlay_y = Some(y);
-    keys.overlay_w = Some(w);
-    keys.overlay_h = Some(h);
-    write_keys_back(&keys)
+pub fn set_overlay_geometry_logical(x: f64, y: f64, w: f64, h: f64) -> Result<()> {
+    let xi = x.round() as i32;
+    let yi = y.round() as i32;
+    let wi = w.round().clamp(320.0, 2400.0) as u32;
+    let hi = h.round().clamp(80.0, 900.0) as u32;
+    update_keys(|keys| {
+        keys.overlay_x = Some(xi);
+        keys.overlay_y = Some(yi);
+        keys.overlay_w = Some(wi);
+        keys.overlay_h = Some(hi);
+        keys.overlay_coords_logical = true;
+    })
 }
 
 pub fn read_overlay_mode() -> String {
@@ -423,21 +489,22 @@ pub fn read_overlay_locked() -> bool {
 }
 
 pub fn set_overlay_mode(mode: &str) -> Result<()> {
-    let mut keys = read_keys()?;
-    keys.overlay_mode = mode.to_string();
-    write_keys_back(&keys)
+    let mode_str = mode.to_string();
+    update_keys(|keys| {
+        keys.overlay_mode = mode_str;
+    })
 }
 
 pub fn set_overlay_font_size(size: u32) -> Result<()> {
-    let mut keys = read_keys()?;
-    keys.overlay_font_size = size.clamp(12, 64);
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        keys.overlay_font_size = size.clamp(12, 64);
+    })
 }
 
 pub fn set_overlay_locked(locked: bool) -> Result<()> {
-    let mut keys = read_keys()?;
-    keys.overlay_locked = locked;
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        keys.overlay_locked = locked;
+    })
 }
 
 pub fn read_translate_enabled() -> bool {
@@ -445,20 +512,20 @@ pub fn read_translate_enabled() -> bool {
 }
 
 pub fn set_translate_enabled(enabled: bool) -> Result<()> {
-    let mut keys = read_keys()?;
-    keys.translate = enabled;
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        keys.translate = enabled;
+    })
 }
 
 pub fn write_keys(deepgram: Option<&str>, anthropic: Option<&str>) -> Result<()> {
-    let mut keys = read_keys()?;
-    if let Some(v) = deepgram {
-        keys.deepgram = if v.is_empty() { None } else { Some(v.to_string()) };
-    }
-    if let Some(v) = anthropic {
-        keys.anthropic = if v.is_empty() { None } else { Some(v.to_string()) };
-    }
-    write_keys_back(&keys)
+    update_keys(|keys| {
+        if let Some(v) = deepgram {
+            keys.deepgram = if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+        if let Some(v) = anthropic {
+            keys.anthropic = if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+    })
 }
 
 pub fn require_deepgram() -> Result<String> {

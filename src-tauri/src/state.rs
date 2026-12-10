@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+use crate::settings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Segment {
@@ -173,6 +176,7 @@ pub enum LiveSessionControl {
         source_language: Option<String>,
         audio_mode: Option<String>,
         keywords: Option<Vec<String>>,
+        stt_model: Option<String>,
     },
     Flush,
 }
@@ -180,8 +184,24 @@ pub enum LiveSessionControl {
 pub struct MeetingHandle {
     pub meeting: Arc<RwLock<Meeting>>,
     pub cancel: CancellationToken,
-    pub paused: Arc<std::sync::atomic::AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    /// Set whenever `meeting` mutates so periodic autosave skips unchanged/paused meetings.
+    pub dirty: Arc<AtomicBool>,
+    /// Signaled once the orchestrator completes final save and clears `state.current()`.
+    pub finished: Arc<Notify>,
+    pub is_finished: Arc<AtomicBool>,
     pub control_tx: Option<mpsc::UnboundedSender<LiveSessionControl>>,
+}
+
+impl MeetingHandle {
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn signal_finished(&self) {
+        self.is_finished.store(true, Ordering::Release);
+        self.finished.notify_waiters();
+    }
 }
 
 pub struct AppState {
@@ -220,9 +240,42 @@ impl AppState {
         self.inner.write().current = None;
     }
 
-    pub fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) {
-        if let Err(err) = self.app_handle.emit(event, payload) {
-            tracing::warn!(?err, %event, "emit failed");
+    /// Emit strictly to the main application window (avoids flooding hidden/overlay WebView).
+    pub fn emit_main<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Err(err) = self.app_handle.emit_to("main", event, payload) {
+            tracing::debug!(?err, %event, "emit_main failed");
+        }
+    }
+
+    /// Emit strictly to the subtitle overlay window.
+    pub fn emit_overlay<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Err(err) = self.app_handle.emit_to("overlay", event, payload) {
+            tracing::debug!(?err, %event, "emit_overlay failed");
+        }
+    }
+
+    /// Emit to `main` and also to `overlay` ONLY when the subtitle overlay is active (`mode != "off"`).
+    pub fn emit_live<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        let overlay_active = settings::read_overlay_mode() != "off";
+        if overlay_active {
+            if let Err(err) = self.app_handle.emit_to("main", event, payload.clone()) {
+                tracing::debug!(?err, %event, "emit_live(main) failed");
+            }
+            if let Err(err) = self.app_handle.emit_to("overlay", event, payload) {
+                tracing::debug!(?err, %event, "emit_live(overlay) failed");
+            }
+        } else {
+            self.emit_main(event, payload);
+        }
+    }
+
+    /// Emit to both `main` and `overlay` unconditionally (e.g. `overlay:mode`, `overlay:settings`).
+    pub fn emit_both<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Err(err) = self.app_handle.emit_to("main", event, payload.clone()) {
+            tracing::debug!(?err, %event, "emit_both(main) failed");
+        }
+        if let Err(err) = self.app_handle.emit_to("overlay", event, payload) {
+            tracing::debug!(?err, %event, "emit_both(overlay) failed");
         }
     }
 }

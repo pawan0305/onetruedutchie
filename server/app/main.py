@@ -18,11 +18,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket,
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .config import ServerConfig, load_config
+from .config import STT_PRESETS, ServerConfig, SttPreset, load_config, resolve_stt_preset_id
 from .gpu_manager import ManagedLlamaServer
 from .pipeline import SessionConfig, StreamingPipeline
 from .speakers import SpeakerEmbedder, SpeakerStore
-from .stt import WhisperEngine
+from .stt import SttEngine
 from .translator import LocalTranslator
 from .vad import SileroVadModel
 
@@ -38,20 +38,62 @@ class ServerRuntime:
         self.cfg = cfg
         # CPU-only ONNX models (~130 MB RAM, 0 MiB GPU VRAM): always ready instantly.
         self.vad = SileroVadModel(cfg.silero_vad_path)
-        self.embedder = SpeakerEmbedder(cfg.wespeaker_path, self.vad)
+        self.embedder = SpeakerEmbedder(
+            cfg.wespeaker_path,
+            self.vad,
+            intra_threads=cfg.speaker_intra_threads,
+        )
         self.speakers = SpeakerStore(cfg.db_path, model_name=self.embedder.model_name)
-        # GPU models start sleeping (0 MiB VRAM) and wake automatically on use!
-        self.whisper = WhisperEngine(cfg)
-        self.llama = ManagedLlamaServer(cfg)
+        # STT + LLM start sleeping (0 MiB VRAM) and wake automatically on use!
+        self.whisper = SttEngine(cfg)
+        self.llama = ManagedLlamaServer(
+            cfg,
+            get_gpu_layers=lambda: self.whisper.active_preset.llm_gpu_layers,
+        )
         self.translator = LocalTranslator(cfg, self.llama)
         self.active_sessions: Dict[str, StreamingPipeline] = {}
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self.whisper.add_status_listener(self._on_stt_status)
+
+    def _on_stt_status(self, state: str, preset: SttPreset, detail: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        payload = {
+            "type": "stt_status",
+            "state": state,
+            "stt_preset": preset.id,
+            "stt_model": preset.model_name,
+            "detail": detail,
+        }
+        loop.call_soon_threadsafe(self._schedule_broadcast, payload)
+
+    def _schedule_broadcast(self, payload: dict) -> None:
+        for pipe in list(self.active_sessions.values()):
+            asyncio.create_task(pipe.send_json(payload))
+
+    async def switch_stt_preset(
+        self,
+        preset_or_model: str,
+        wake_if_loaded: bool = True,
+    ) -> tuple[SttPreset, bool]:
+        pid = resolve_stt_preset_id(preset_or_model, default="")
+        if not pid or pid not in STT_PRESETS:
+            raise ValueError(f"Unknown STT preset '{preset_or_model}'")
+        target = STT_PRESETS[pid]
+        # Ensure llama-server respects the VRAM budget of the new STT preset (0-cost no-op when LLM is sleeping).
+        await self.llama.ensure_vram_budget(target.llm_gpu_layers)
+        return await asyncio.to_thread(self.whisper.set_preset, pid, wake_if_loaded)
 
 
 runtime: Optional[ServerRuntime] = None
 
 
 async def gpu_idle_watchdog() -> None:
-    """Unload STT and LLM GPU workers back to 0 MiB VRAM after `gpu_idle_unload_s` idle."""
+    """Unload STT and LLM workers back to 0 MiB VRAM after `gpu_idle_unload_s` idle."""
     while True:
         await asyncio.sleep(20.0)
         if runtime is None:
@@ -59,9 +101,18 @@ async def gpu_idle_watchdog() -> None:
         idle_limit = runtime.cfg.gpu_idle_unload_s
         if idle_limit <= 0:
             continue
-        if runtime.active_sessions:
-            continue
         now = time.monotonic()
+
+        if runtime.active_sessions:
+            # Allow open but completely silent/abandoned WS sessions to sleep after idle_limit
+            # of zero speech activity (re-wakes transparently if speech resumes!).
+            latest_speech = max(
+                (p.last_speech_at for p in runtime.active_sessions.values()),
+                default=0.0,
+            )
+            if (now - latest_speech) < idle_limit:
+                continue
+
         if runtime.whisper.is_loaded and (now - runtime.whisper.last_used) >= idle_limit:
             await asyncio.to_thread(runtime.whisper.unload)
         if runtime.llama.is_running and (now - runtime.llama.last_used) >= idle_limit:
@@ -73,12 +124,14 @@ async def lifespan(_app: FastAPI):
     global runtime
     cfg = load_config()
     runtime = ServerRuntime(cfg)
+    runtime.attach_loop(asyncio.get_running_loop())
     watchdog = asyncio.create_task(gpu_idle_watchdog())
     logger.info(
-        "OneTrueDutchie private GPU server ready on %s:%d (0-VRAM idle sleep=%ds, speaker=%s)",
+        "OneTrueDutchie private GPU server ready on %s:%d (0-VRAM idle sleep=%ds, preset=%s, speaker=%s)",
         cfg.host,
         cfg.port,
         cfg.gpu_idle_unload_s,
+        runtime.whisper.active_preset.id,
         cfg.speaker_model,
     )
     yield
@@ -89,7 +142,7 @@ async def lifespan(_app: FastAPI):
         await runtime.translator.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.2.0", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -144,19 +197,25 @@ def query_gpu_stats() -> dict:
 async def health():
     """Non-waking health check — never loads GPU models when sleeping."""
     assert runtime is not None
+    preset = runtime.whisper.active_preset
     stt_loaded = runtime.whisper.is_loaded
+    stt_loading = runtime.whisper.is_loading
     llm_loaded = runtime.llama.is_running
     gpu = await asyncio.to_thread(query_gpu_stats)
     gpu_state = "active" if (stt_loaded or llm_loaded) else "sleeping"
     return {
         "ok": True,
-        "version": "1.1.0",
+        "version": "1.2.0",
         "gpu_state": gpu_state,
         "stt_loaded": stt_loaded,
+        "stt_loading": stt_loading,
+        "stt_preset": preset.id,
+        "stt_model": preset.model_name,
+        "stt_device": preset.device,
+        "available_stt_models": runtime.whisper.list_models_public(),
         "llm_loaded": llm_loaded,
+        "llm_gpu_layers": runtime.llama.active_ngl if llm_loaded else runtime.llama.target_gpu_layers(),
         "idle_unload_s": runtime.cfg.gpu_idle_unload_s,
-        "stt_model": runtime.cfg.whisper_model,
-        "stt_device": runtime.cfg.whisper_device,
         "speaker_model": runtime.cfg.speaker_model,
         "llm_ok": True,
         "llm_model": runtime.cfg.llm_model_name,
@@ -166,16 +225,64 @@ async def health():
     }
 
 
+@app.get("/v1/stt/models", dependencies=[Depends(require_auth)])
+async def list_stt_models():
+    """Non-waking catalog of curated STT presets (0 MiB VRAM invariant)."""
+    assert runtime is not None
+    return {
+        "active_preset": runtime.whisper.active_preset.id,
+        "stt_loaded": runtime.whisper.is_loaded,
+        "models": runtime.whisper.list_models_public(),
+    }
+
+
+class SwitchSttModelReq(BaseModel):
+    preset: Optional[str] = None
+    model: Optional[str] = None
+
+
+@app.post("/v1/stt/model", dependencies=[Depends(require_auth)])
+async def switch_stt_model(req: SwitchSttModelReq):
+    """Switch active STT preset. NEVER wakes GPU when sleeping (preserves 0 MiB idle VRAM)."""
+    assert runtime is not None
+    requested = (req.preset or req.model or "").strip()
+    if not requested:
+        raise HTTPException(status_code=400, detail="Missing 'preset' field")
+    try:
+        # When sleeping (not loaded), switch_stt_preset will NOT spawn any worker!
+        preset, reloaded = await runtime.switch_stt_preset(requested, wake_if_loaded=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed switching STT model: {exc}")
+
+    gpu_state = "active" if (runtime.whisper.is_loaded or runtime.llama.is_running) else "sleeping"
+    return {
+        "ok": True,
+        "preset": preset.id,
+        "model": preset.model_name,
+        "gpu_state": gpu_state,
+        "reloaded": reloaded,
+    }
+
+
 class WarmupReq(BaseModel):
     stt: bool = True
     llm: bool = True
+    preset: Optional[str] = None
 
 
 @app.post("/v1/gpu/warmup", dependencies=[Depends(require_auth)])
 async def gpu_warmup(req: WarmupReq):
     assert runtime is not None
+    if req.preset:
+        try:
+            await runtime.switch_stt_preset(req.preset, wake_if_loaded=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     tasks = []
     if req.stt:
+        await runtime.llama.ensure_vram_budget(runtime.whisper.active_preset.llm_gpu_layers)
         tasks.append(asyncio.to_thread(runtime.whisper.ensure_loaded))
     if req.llm:
         tasks.append(runtime.llama.ensure_running())
@@ -186,7 +293,7 @@ async def gpu_warmup(req: WarmupReq):
 
 @app.post("/v1/gpu/unload", dependencies=[Depends(require_auth)])
 async def gpu_unload():
-    """Immediately release 100% of GPU VRAM (0 MiB idle)."""
+    """Immediately release 100% of GPU VRAM (0 MiB idle) and STT model RAM."""
     assert runtime is not None
     if runtime.active_sessions:
         raise HTTPException(status_code=409, detail="Stop active meeting before unloading GPU")
@@ -446,6 +553,7 @@ async def ws_transcribe(ws: WebSocket):
         initial_audio: Optional[bytes] = None
         if "text" in first and first["text"]:
             msg = json.loads(first["text"])
+            req_model = msg.get("stt_model") or msg.get("stt_preset")
             scfg = SessionConfig(
                 session_id=str(msg.get("session_id") or f"sess_{int(time.time())}"),
                 channels=int(msg.get("channels", 2)),
@@ -455,9 +563,19 @@ async def ws_transcribe(ws: WebSocket):
                 target_language=str(msg.get("target_language", "English")),
                 translate=bool(msg.get("translate", True)),
                 keywords=list(msg.get("keywords") or []),
+                stt_model=str(req_model).strip() if req_model else None,
             )
         elif "bytes" in first and first["bytes"]:
             initial_audio = first["bytes"]
+
+        # Apply requested STT preset before waking worker (fallback cleanly if invalid).
+        if scfg.stt_model:
+            pid = resolve_stt_preset_id(scfg.stt_model, default="")
+            if pid and pid != runtime.whisper.active_preset.id:
+                try:
+                    await runtime.switch_stt_preset(pid, wake_if_loaded=False)
+                except Exception as exc:
+                    logger.warning("Ignoring invalid session stt_model=%r: %s", scfg.stt_model, exc)
 
         session_id = scfg.session_id
         pipeline = StreamingPipeline(
@@ -472,21 +590,44 @@ async def ws_transcribe(ws: WebSocket):
         )
         runtime.active_sessions[session_id] = pipeline
 
-        # Wake GPU Whisper immediately (in background so audio streaming starts with zero drop);
-        # LLM wakes lazily ONLY if a non-target-language utterance actually needs translation!
-        asyncio.create_task(asyncio.to_thread(runtime.whisper.ensure_loaded))
-
+        preset = runtime.whisper.active_preset
+        already_loaded = runtime.whisper.is_loaded
         gpu = await asyncio.to_thread(query_gpu_stats)
         await send_json(
             {
                 "type": "ready",
                 "session_id": session_id,
-                "stt_model": runtime.cfg.whisper_model,
+                "stt_preset": preset.id,
+                "stt_model": preset.model_name,
+                "stt_loaded": already_loaded,
                 "llm_model": runtime.cfg.llm_model_name,
                 "gpu": gpu.get("name", "GPU"),
                 "known_speakers": len(runtime.speakers.list_profiles()),
             }
         )
+
+        # Wake STT worker immediately in background (streams `stt_status` waking/downloading/ready);
+        # LLM wakes lazily ONLY if a non-target-language utterance actually needs translation!
+        async def _wake_stt_bg() -> None:
+            try:
+                await runtime.llama.ensure_vram_budget(runtime.whisper.active_preset.llm_gpu_layers)
+                if runtime.whisper.is_loaded:
+                    p = runtime.whisper.active_preset
+                    await send_json(
+                        {
+                            "type": "stt_status",
+                            "state": "ready",
+                            "stt_preset": p.id,
+                            "stt_model": p.model_name,
+                            "detail": f"{p.label} ready",
+                        }
+                    )
+                else:
+                    await asyncio.to_thread(runtime.whisper.ensure_loaded)
+            except Exception as exc:
+                logger.warning("Background STT wake failed: %s", exc)
+
+        asyncio.create_task(_wake_stt_bg())
 
         if initial_audio:
             await pipeline.ingest_pcm(initial_audio)
@@ -505,6 +646,19 @@ async def ws_transcribe(ws: WebSocket):
                 ctype = cmd.get("type")
                 if ctype == "update_config":
                     pipeline.update_config(cmd)
+                    req_model = cmd.get("stt_model") or cmd.get("stt_preset")
+                    if req_model:
+                        pid = resolve_stt_preset_id(str(req_model), default="")
+                        if pid and pid != runtime.whisper.active_preset.id:
+                            async def _hot_switch(target_pid: str) -> None:
+                                try:
+                                    await runtime.switch_stt_preset(target_pid, wake_if_loaded=True)
+                                    if not runtime.whisper.is_loaded:
+                                        await asyncio.to_thread(runtime.whisper.ensure_loaded)
+                                except Exception as exc:
+                                    logger.warning("WS hot-switch to %s failed: %s", target_pid, exc)
+
+                            asyncio.create_task(_hot_switch(pid))
                 elif ctype == "ping":
                     await send_json({"type": "pong", "ts": time.time()})
                 elif ctype == "flush":

@@ -1,5 +1,7 @@
 //! Client for the self-hosted private GPU server (WebSocket STT + Speaker Fingerprinting + REST).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -28,6 +30,59 @@ pub struct PrivateServerConfig {
     pub target_language: String,
     pub translate: bool,
     pub keywords: Vec<String>,
+    /// Optional curated STT preset ID (e.g. "parakeet-v3" | "whisper-turbo" | "whisper-large-v3").
+    pub stt_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SttModelInfo {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub model_name: String,
+    #[serde(default)]
+    pub vram_mib_est: u32,
+    #[serde(default)]
+    pub latency_est: String,
+    #[serde(default)]
+    pub languages: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub supports_keywords: bool,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SttModelsResponse {
+    #[serde(default)]
+    pub active_preset: String,
+    #[serde(default)]
+    pub stt_loaded: bool,
+    #[serde(default)]
+    pub models: Vec<SttModelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SttModelSwitchResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub gpu_state: String,
+    #[serde(default)]
+    pub reloaded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,13 +109,19 @@ pub struct ServerHealth {
     #[serde(default)]
     pub stt_loaded: bool,
     #[serde(default)]
+    pub stt_loading: bool,
+    #[serde(default)]
     pub llm_loaded: bool,
     #[serde(default)]
     pub idle_unload_s: u32,
     #[serde(default)]
+    pub stt_preset: String,
+    #[serde(default)]
     pub stt_model: String,
     #[serde(default)]
     pub stt_device: String,
+    #[serde(default)]
+    pub available_stt_models: Vec<SttModelInfo>,
     #[serde(default)]
     pub speaker_model: String,
     #[serde(default)]
@@ -125,10 +186,18 @@ pub struct AssignedSpeakerDescriptor {
 #[derive(Debug, Clone)]
 pub enum ServerEvent {
     Ready {
+        stt_preset: String,
         stt_model: String,
+        stt_loaded: bool,
         llm_model: String,
         gpu: String,
         known_speakers: u32,
+    },
+    SttStatus {
+        state: String,
+        stt_preset: Option<String>,
+        stt_model: Option<String>,
+        detail: Option<String>,
     },
     Interim {
         segment_id: String,
@@ -139,6 +208,7 @@ pub enum ServerEvent {
         speaker: Option<String>,
         speaker_color: Option<String>,
         is_self: bool,
+        stt_ms: Option<u64>,
     },
     Final {
         segment_id: String,
@@ -153,6 +223,7 @@ pub enum ServerEvent {
         speaker_confidence: Option<f32>,
         is_self: bool,
         needs_translation: bool,
+        stt_ms: Option<u64>,
     },
     Translated {
         segment_id: String,
@@ -164,6 +235,7 @@ pub enum ServerEvent {
         speaker_profile_id: Option<String>,
         speaker: String,
         speaker_color: String,
+        speaker_confidence: Option<f32>,
         is_self: bool,
         segment_ids: Vec<String>,
     },
@@ -212,7 +284,19 @@ struct RawServerMsg {
     #[serde(default)]
     message: Option<String>,
     #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    stt_preset: Option<String>,
+    #[serde(default)]
     stt_model: Option<String>,
+    #[serde(default)]
+    stt_loaded: bool,
+    #[serde(default)]
+    stt_ms: Option<u64>,
+    #[serde(default)]
+    inference_ms: Option<u64>,
     #[serde(default)]
     llm_model: Option<String>,
     #[serde(default)]
@@ -245,7 +329,10 @@ pub async fn run_ws(
     cancel: CancellationToken,
 ) -> Result<()> {
     let url = to_ws_url(&cfg.base_url);
-    let mut req = url.clone().into_client_request().context("build private ws request")?;
+    let mut req = url
+        .clone()
+        .into_client_request()
+        .context("build private ws request")?;
     if !cfg.token.is_empty() {
         req.headers_mut().insert(
             "Authorization",
@@ -253,40 +340,70 @@ pub async fn run_ws(
         );
     }
 
-    let (ws, _) = tokio_tungstenite::connect_async(req)
-        .await
-        .with_context(|| format!("connecting to private server {url}"))?;
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out connecting to private server {url}"))?
+    .with_context(|| format!("connecting to private server {url}"))?;
+
     tracing::info!(%url, "private GPU server connected");
     let (mut sink, mut stream) = ws.split();
 
     // Send initial config frame immediately.
-    let init_msg = json!({
-        "type": "config",
-        "session_id": cfg.session_id,
-        "channels": cfg.channels,
-        "sample_rate": cfg.sample_rate,
-        "audio_mode": cfg.audio_mode,
-        "source_language": cfg.source_language,
-        "target_language": cfg.target_language,
-        "translate": cfg.translate,
-        "keywords": cfg.keywords,
-    });
-    sink.send(Message::Text(init_msg.to_string()))
+    let mut init_obj = serde_json::Map::new();
+    init_obj.insert("type".into(), json!("config"));
+    init_obj.insert("session_id".into(), json!(cfg.session_id));
+    init_obj.insert("channels".into(), json!(cfg.channels));
+    init_obj.insert("sample_rate".into(), json!(cfg.sample_rate));
+    init_obj.insert("audio_mode".into(), json!(cfg.audio_mode));
+    init_obj.insert("source_language".into(), json!(cfg.source_language));
+    init_obj.insert("target_language".into(), json!(cfg.target_language));
+    init_obj.insert("translate".into(), json!(cfg.translate));
+    init_obj.insert("keywords".into(), json!(cfg.keywords));
+    if !cfg.stt_model.trim().is_empty() {
+        init_obj.insert("stt_model".into(), json!(cfg.stt_model.trim()));
+    }
+    sink.send(Message::Text(serde_json::Value::Object(init_obj).to_string()))
         .await
         .context("send initial config")?;
 
-    let send_cancel = cancel.clone();
-    let sender = tokio::spawn(async move {
+    // Emit Connected ONLY after handshake & initial config actually succeed.
+    let _ = out.send(ServerEvent::Status(DgStatus::Connected)).await;
+
+    // Per-connection child cancellation token ensures when EITHER sender or receiver exits,
+    // the sibling task terminates immediately (zero half-open zombie hangs).
+    let conn_cancel = cancel.child_token();
+    let started_at = Instant::now();
+    let last_rx_ms = Arc::new(AtomicU64::new(0));
+
+    let send_cancel = conn_cancel.clone();
+    let send_last_rx = last_rx_ms.clone();
+    let mut sender = tokio::spawn(async move {
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         ping.tick().await;
+        const WATCHDOG_TIMEOUT_MS: u64 = 35_000;
         loop {
             tokio::select! {
                 _ = send_cancel.cancelled() => {
-                    let _ = sink.send(Message::Text(r#"{"type":"close"}"#.into())).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        sink.send(Message::Text(r#"{"type":"close"}"#.into())),
+                    ).await;
                     break;
                 }
                 _ = ping.tick() => {
-                    if sink.send(Message::Text(r#"{"type":"ping"}"#.into())).await.is_err() {
+                    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                    let last = send_last_rx.load(Ordering::Acquire);
+                    if elapsed_ms.saturating_sub(last) > WATCHDOG_TIMEOUT_MS {
+                        tracing::warn!("private server ws pong/rx watchdog expired; reconnecting");
+                        break;
+                    }
+                    if tokio::time::timeout(
+                        Duration::from_secs(5),
+                        sink.send(Message::Text(r#"{"type":"ping"}"#.into())),
+                    ).await.map(|r| r.is_err()).unwrap_or(true) {
                         break;
                     }
                 }
@@ -297,6 +414,7 @@ pub async fn run_ws(
                         source_language,
                         audio_mode,
                         keywords,
+                        stt_model,
                     }) => {
                         let mut obj = serde_json::Map::new();
                         obj.insert("type".into(), json!("update_config"));
@@ -305,6 +423,11 @@ pub async fn run_ws(
                         if let Some(v) = source_language { obj.insert("source_language".into(), json!(v)); }
                         if let Some(v) = audio_mode { obj.insert("audio_mode".into(), json!(v)); }
                         if let Some(v) = keywords { obj.insert("keywords".into(), json!(v)); }
+                        if let Some(v) = stt_model {
+                            if !v.trim().is_empty() {
+                                obj.insert("stt_model".into(), json!(v.trim()));
+                            }
+                        }
                         if sink.send(Message::Text(serde_json::Value::Object(obj).to_string())).await.is_err() {
                             break;
                         }
@@ -318,7 +441,10 @@ pub async fn run_ws(
                 },
                 chunk = audio_rx.recv() => match chunk {
                     Some(bytes) => {
-                        if sink.send(Message::Binary(bytes.to_vec())).await.is_err() {
+                        if tokio::time::timeout(
+                            Duration::from_secs(5),
+                            sink.send(Message::Binary(bytes.to_vec())),
+                        ).await.map(|r| r.is_err()).unwrap_or(true) {
                             break;
                         }
                     }
@@ -329,17 +455,19 @@ pub async fn run_ws(
                 }
             }
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), sink.close()).await;
     });
 
-    let recv_cancel = cancel.clone();
+    let recv_cancel = conn_cancel.clone();
     let recv_out = out.clone();
-    let receiver = tokio::spawn(async move {
+    let recv_last_rx = last_rx_ms.clone();
+    let mut receiver = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = recv_cancel.cancelled() => break,
                 msg = stream.next() => match msg {
                     Some(Ok(Message::Text(txt))) => {
+                        recv_last_rx.store(started_at.elapsed().as_millis() as u64, Ordering::Release);
                         match serde_json::from_str::<RawServerMsg>(&txt) {
                             Ok(m) => {
                                 if let Some(evt) = parse_event(m) {
@@ -352,7 +480,9 @@ pub async fn run_ws(
                         }
                     }
                     Some(Ok(Message::Close(_))) => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        recv_last_rx.store(started_at.elapsed().as_millis() as u64, Ordering::Release);
+                    }
                     Some(Err(err)) => {
                         let _ = recv_out.send(ServerEvent::Error(format!("ws error: {err}"))).await;
                         break;
@@ -364,17 +494,34 @@ pub async fn run_ws(
         let _ = recv_out.send(ServerEvent::Closed).await;
     });
 
-    let _ = tokio::join!(sender, receiver);
+    tokio::select! {
+        _ = &mut sender => {
+            conn_cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_millis(500), receiver).await;
+        }
+        _ = &mut receiver => {
+            conn_cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_millis(500), sender).await;
+        }
+    }
     Ok(())
 }
 
 fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
     match m.typ.as_str() {
         "ready" => Some(ServerEvent::Ready {
+            stt_preset: m.stt_preset.unwrap_or_default(),
             stt_model: m.stt_model.unwrap_or_default(),
+            stt_loaded: m.stt_loaded,
             llm_model: m.llm_model.unwrap_or_default(),
             gpu: m.gpu.unwrap_or_default(),
             known_speakers: m.known_speakers,
+        }),
+        "stt_status" => Some(ServerEvent::SttStatus {
+            state: m.state.unwrap_or_else(|| "waking".into()),
+            stt_preset: m.stt_preset,
+            stt_model: m.stt_model,
+            detail: m.detail.or(m.message),
         }),
         "interim" => Some(ServerEvent::Interim {
             segment_id: m.segment_id.unwrap_or_default(),
@@ -385,6 +532,7 @@ fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
             speaker: m.speaker,
             speaker_color: m.speaker_color,
             is_self: m.is_self,
+            stt_ms: m.stt_ms.or(m.inference_ms),
         }),
         "final" => Some(ServerEvent::Final {
             segment_id: m.segment_id.unwrap_or_default(),
@@ -399,6 +547,7 @@ fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
             speaker_confidence: m.speaker_confidence,
             is_self: m.is_self,
             needs_translation: m.needs_translation,
+            stt_ms: m.stt_ms.or(m.inference_ms),
         }),
         "translated" => Some(ServerEvent::Translated {
             segment_id: m.segment_id.unwrap_or_default(),
@@ -410,6 +559,7 @@ fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
             speaker_profile_id: m.speaker_profile_id,
             speaker: m.speaker.unwrap_or_default(),
             speaker_color: m.speaker_color.unwrap_or_else(|| "#58b8ff".into()),
+            speaker_confidence: m.speaker_confidence,
             is_self: m.is_self,
             segment_ids: m.segment_ids,
         }),
@@ -424,13 +574,18 @@ fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
     }
 }
 
-// ---------- REST helpers ----------
+// ---------- Shared pooled REST client ----------
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .expect("reqwest client")
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(25))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .expect("reqwest client")
+    })
 }
 
 fn with_auth(req: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
@@ -456,6 +611,41 @@ pub async fn check_health(base_url: &str, token: &str) -> Result<ServerHealth> {
     let mut h: ServerHealth = resp.json().await.context("decode health")?;
     h.latency_ms = t0.elapsed().as_millis() as u64;
     Ok(h)
+}
+
+pub async fn list_stt_models(base_url: &str, token: &str) -> Result<SttModelsResponse> {
+    let url = format!("{}/v1/stt/models", base_url.trim().trim_end_matches('/'));
+    let resp = with_auth(http_client().get(&url), token)
+        .send()
+        .await
+        .with_context(|| format!("list_stt_models send {url}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("list_stt_models HTTP {st}: {body}"));
+    }
+    resp.json().await.context("decode stt models")
+}
+
+pub async fn set_stt_model(
+    base_url: &str,
+    token: &str,
+    preset: &str,
+) -> Result<SttModelSwitchResponse> {
+    let url = format!("{}/v1/stt/model", base_url.trim().trim_end_matches('/'));
+    // Switching an active loaded model may take ~10-45s if downloading weights for the first time.
+    let resp = with_auth(http_client().post(&url), token)
+        .timeout(Duration::from_secs(120))
+        .json(&json!({ "preset": preset }))
+        .send()
+        .await
+        .with_context(|| format!("set_stt_model send {url}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("set_stt_model HTTP {st}: {body}"));
+    }
+    resp.json().await.context("decode set_stt_model")
 }
 
 pub async fn unload_gpu(base_url: &str, token: &str) -> Result<()> {

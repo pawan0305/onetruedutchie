@@ -1,4 +1,6 @@
-html, body, #overlay-root {
+html,
+body,
+#overlay-root {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -21,116 +23,226 @@ html, body, #overlay-root {
   width: 100%;
   height: 100%;
   background: transparent;
-  padding: 6px 6px;
+  padding: 6px 8px;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   position: relative;
+}
+
+.overlay-shell.unlocked {
+  /* Subtle scrim ensures macOS transparent NSWindow reliably hit-tests clicks & drags */
+  background: rgba(14, 18, 28, 0.22);
+  border: 1.5px dashed rgba(249, 115, 22, 0.72);
+  border-radius: 10px;
+  cursor: grab;
+  padding: 0 8px 10px;
+}
+
+.overlay-shell.unlocked:active {
+  cursor: grabbing;
+}
+
+/* Dedicated non-overlapping drag + controls strip (NO backdrop-filter on transparent WKWebView) */
+.overlay-dragbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 4px 5px 8px;
+  margin: 0 -8px 6px;
+  background: rgba(11, 14, 22, 0.9);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px 9px 0 0;
   cursor: grab;
 }
-.overlay-shell:active { cursor: grabbing; }
+
+.overlay-dragbar:active {
+  cursor: grabbing;
+}
+
+.overlay-drag-hint {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.72);
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.overlay-controls {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.ovc-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #fff;
+  font: 500 11px -apple-system, system-ui, sans-serif;
+  padding: 4px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ovc-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.ovc-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.ovc-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.ovc-btn.ovc-lock {
+  background: rgba(249, 115, 22, 0.22);
+  border-color: rgba(249, 115, 22, 0.5);
+  color: #fed7aa;
+  font-weight: 600;
+}
+
+.ovc-btn.ovc-lock:hover {
+  background: rgba(249, 115, 22, 0.36);
+}
 
 .overlay-lines {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  gap: 8px;
-  height: 100%;
+  gap: 6px;
   overflow: hidden;
+  transition: opacity 450ms ease;
+}
+
+.overlay-lines.idle-faded {
+  opacity: 0;
 }
 
 .overlay-line {
+  flex: 0 0 auto;
   font-size: var(--overlay-font-size);
-  line-height: 1.42;
+  line-height: 1.38;
 }
-.overlay-line.enter {
-  animation: ov-fade-up 180ms cubic-bezier(0.22, 1, 0.36, 1);
+
+/* Smooth micro-settle without blinking from opacity: 0 */
+.overlay-line.settle {
+  animation: ov-settle 130ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-@keyframes ov-fade-up {
+
+@keyframes ov-settle {
   from {
-    opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(3px);
   }
   to {
-    opacity: 1;
     transform: translateY(0);
   }
 }
-.overlay-line.pending { opacity: 0.78; font-style: italic; }
-.overlay-line.muted  { opacity: 0.55; font-style: italic; }
 
-.line { display: block; margin-bottom: 4px; }
-.line:last-child { margin-bottom: 0; }
+.overlay-line.status {
+  font-size: max(13px, calc(var(--overlay-font-size) * 0.65));
+}
+
+.line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  margin-bottom: 3px;
+}
+
+.line:last-child {
+  margin-bottom: 0;
+}
 
 .hl {
   display: inline;
-  background: rgba(8, 10, 15, 0.84);
-  padding: 3px 10px;
+  background: rgba(9, 11, 17, 0.88);
+  padding: 2px 10px;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
-  border-radius: 5px;
+  border-radius: 6px;
   font-weight: 500;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
 }
-.hl.nl { color: #ffd1a6; }
-.hl.en { color: #ffffff; }
-.hl.muted { color: rgba(255, 255, 255, 0.65); background: rgba(8, 10, 15, 0.6); }
+
+.hl.nl {
+  color: #ffd1a6;
+}
+
+.hl.en {
+  color: #ffffff;
+}
+
+/* Keep dark background opaque on pending text so contrast stays crisp over bright windows */
+.hl.pending-src {
+  color: rgba(226, 232, 240, 0.85);
+}
+
+.hl.muted {
+  color: rgba(255, 255, 255, 0.76);
+  background: rgba(9, 11, 17, 0.76);
+  font-style: italic;
+}
 
 .ov-speaker {
   font-weight: 700;
 }
+
+.ov-stable {
+  color: inherit;
+}
+
+.ov-tentative {
+  opacity: 0.72;
+  font-style: italic;
+}
+
 .ov-translating {
   opacity: 0.55;
   letter-spacing: 2px;
 }
 
+/* Generous 22×22px bottom-right custom resize grip */
 .resize-handle {
   position: absolute;
   right: 2px;
   bottom: 2px;
-  width: 14px;
-  height: 14px;
+  width: 22px;
+  height: 22px;
   cursor: nwse-resize;
+  z-index: 5;
+  border-radius: 0 0 8px 0;
   background:
-    linear-gradient(135deg,
-      transparent 0%, transparent 55%,
-      rgba(255, 255, 255, 0.6) 55%, rgba(255, 255, 255, 0.6) 65%,
-      transparent 65%, transparent 75%,
-      rgba(255, 255, 255, 0.6) 75%, rgba(255, 255, 255, 0.6) 85%,
-      transparent 85%);
+    linear-gradient(
+      135deg,
+      transparent 0%,
+      transparent 48%,
+      rgba(249, 115, 22, 0.85) 48%,
+      rgba(249, 115, 22, 0.85) 56%,
+      transparent 56%,
+      transparent 66%,
+      rgba(255, 255, 255, 0.75) 66%,
+      rgba(255, 255, 255, 0.75) 74%,
+      transparent 74%,
+      transparent 82%,
+      rgba(255, 255, 255, 0.55) 82%,
+      rgba(255, 255, 255, 0.55) 88%,
+      transparent 88%
+    );
 }
-.overlay-shell:not(.unlocked) .resize-handle { display: none; }
 
-.overlay-shell.unlocked {
-  outline: 2px dashed rgba(249, 115, 22, 0.65);
-  outline-offset: -2px;
-  border-radius: 8px;
+.resize-handle:hover {
+  background-color: rgba(249, 115, 22, 0.14);
 }
-
-.overlay-controls {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  display: flex;
-  gap: 4px;
-  background: rgba(14, 18, 26, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 7px;
-  padding: 3px;
-  z-index: 10;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-}
-.ovc-btn {
-  background: transparent;
-  border: 0;
-  color: #fff;
-  font: 500 11px -apple-system, system-ui, sans-serif;
-  padding: 4px 7px;
-  border-radius: 4px;
-  cursor: pointer;
-  line-height: 1;
-  white-space: nowrap;
-}
-.ovc-btn:hover { background: rgba(255, 255, 255, 0.16); }
-.ovc-btn:active { background: rgba(255, 255, 255, 0.28); }

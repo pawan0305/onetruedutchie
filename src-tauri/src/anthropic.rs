@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -100,13 +101,23 @@ enum RespBlock {
     Other,
 }
 
+fn shared_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .build()
+                .expect("reqwest client")
+        })
+        .clone()
+}
+
 impl AnthropicClient {
     pub fn new(api_key: String, target_language: String) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .expect("reqwest client");
+        let http = shared_http_client();
         let target_language = if target_language.trim().is_empty() {
             "English".to_string()
         } else {

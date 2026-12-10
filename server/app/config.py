@@ -1,10 +1,192 @@
-"""Configuration for the OneTrueDutchie private GPU backend."""
+"""Configuration and curated STT model presets for the OneTrueDutchie private GPU backend."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class SttPreset:
+    id: str
+    label: str
+    tier: str  # "ultra-fast" | "balanced" | "max-accuracy"
+    backend: str  # "onnx-cpu" | "faster-whisper-cuda"
+    model_name: str
+    hf_repo: str
+    device: str  # "cpu" | "cuda"
+    compute_type: str  # "int8" | "int8_float16" | "float16"
+    beam_size: int
+    interim_interval_ms: int
+    vram_mib_est: int
+    llm_gpu_layers: int
+    latency_est: str
+    languages: str
+    description: str
+    supports_keywords: bool
+    allow_word_timestamps: bool
+    recommended: bool = False
+
+
+DEFAULT_STT_PRESET = "whisper-turbo"
+
+STT_PRESET_ORDER: List[str] = [
+    "parakeet-v3",
+    "whisper-turbo",
+    "whisper-large-v3",
+]
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def build_stt_presets() -> Dict[str, SttPreset]:
+    compute_override = os.environ.get("WHISPER_COMPUTE_TYPE", "").strip()
+    gpu_compute = compute_override if compute_override in ("int8_float16", "float16", "int8") else "int8_float16"
+    turbo_beam = max(1, min(5, _env_int("WHISPER_BEAM_SIZE", 2)))
+    large_beam = max(1, min(3, _env_int("WHISPER_LARGE_BEAM_SIZE", 2)))
+
+    return {
+        "parakeet-v3": SttPreset(
+            id="parakeet-v3",
+            label="Parakeet TDT v3",
+            tier="ultra-fast",
+            backend="onnx-cpu",
+            model_name="nemo-parakeet-tdt-0.6b-v3",
+            hf_repo="istupakov/parakeet-tdt-0.6b-v3-onnx",
+            device="cpu",
+            compute_type="int8",
+            beam_size=1,
+            interim_interval_ms=350,
+            vram_mib_est=0,
+            llm_gpu_layers=_env_int("LLM_GPU_LAYERS_PARAKEET", 36),
+            latency_est="~150 ms",
+            languages="25 EU languages (NL, EN, DE, FR…)",
+            description="Ultra-fast AVX-512 CPU ONNX with 0 MiB VRAM — frees full GPU for instant translation.",
+            supports_keywords=False,
+            allow_word_timestamps=True,
+            recommended=False,
+        ),
+        "whisper-turbo": SttPreset(
+            id="whisper-turbo",
+            label="Whisper Large-v3 Turbo",
+            tier="balanced",
+            backend="faster-whisper-cuda",
+            model_name="deepdml/faster-whisper-large-v3-turbo-ct2",
+            hf_repo="deepdml/faster-whisper-large-v3-turbo-ct2",
+            device=os.environ.get("WHISPER_DEVICE", "cuda"),
+            compute_type=gpu_compute,
+            beam_size=turbo_beam,
+            interim_interval_ms=350,
+            vram_mib_est=1350,
+            llm_gpu_layers=_env_int("LLM_GPU_LAYERS_TURBO", 24),
+            latency_est="~250 ms",
+            languages="99+ languages (NL, EN, global)",
+            description="Best balance of speed, Dutch/English accuracy, 99+ languages, and custom vocabulary.",
+            supports_keywords=True,
+            allow_word_timestamps=True,
+            recommended=True,
+        ),
+        "whisper-large-v3": SttPreset(
+            id="whisper-large-v3",
+            label="Whisper Large-v3",
+            tier="max-accuracy",
+            backend="faster-whisper-cuda",
+            model_name="Systran/faster-whisper-large-v3",
+            hf_repo="Systran/faster-whisper-large-v3",
+            device=os.environ.get("WHISPER_DEVICE", "cuda"),
+            compute_type=gpu_compute,
+            beam_size=large_beam,
+            interim_interval_ms=650,
+            vram_mib_est=2050,
+            llm_gpu_layers=_env_int("LLM_GPU_LAYERS_LARGE", 10),
+            latency_est="~650 ms",
+            languages="99+ languages (NL, EN, global)",
+            description="Maximum accuracy for heavy accents and rare languages; higher latency and VRAM.",
+            supports_keywords=True,
+            allow_word_timestamps=False,
+            recommended=False,
+        ),
+    }
+
+
+STT_PRESETS: Dict[str, SttPreset] = build_stt_presets()
+
+_LEGACY_MODEL_ALIASES: Dict[str, str] = {
+    "parakeet-v3": "parakeet-v3",
+    "parakeet": "parakeet-v3",
+    "nemo-parakeet-tdt-0.6b-v3": "parakeet-v3",
+    "istupakov/parakeet-tdt-0.6b-v3-onnx": "parakeet-v3",
+    "nvidia/parakeet-tdt-0.6b-v3": "parakeet-v3",
+    "whisper-turbo": "whisper-turbo",
+    "turbo": "whisper-turbo",
+    "large-v3-turbo": "whisper-turbo",
+    "deepdml/faster-whisper-large-v3-turbo-ct2": "whisper-turbo",
+    "mobiuslabsgmbh/faster-whisper-large-v3-turbo": "whisper-turbo",
+    "whisper-large-v3": "whisper-large-v3",
+    "large-v3": "whisper-large-v3",
+    "systran/faster-whisper-large-v3": "whisper-large-v3",
+}
+
+
+def resolve_stt_preset_id(value: Optional[str], default: str = DEFAULT_STT_PRESET) -> Optional[str]:
+    """Map preset ID or legacy model repo string to a canonical curated preset ID."""
+    if not value or not value.strip():
+        return default
+    key = value.strip().lower()
+    if key in STT_PRESETS:
+        return key
+    if key in _LEGACY_MODEL_ALIASES:
+        return _LEGACY_MODEL_ALIASES[key]
+    return None
+
+
+def get_stt_preset(value: Optional[str], fallback: str = DEFAULT_STT_PRESET) -> SttPreset:
+    pid = resolve_stt_preset_id(value, default=fallback)
+    if pid and pid in STT_PRESETS:
+        return STT_PRESETS[pid]
+    return STT_PRESETS[fallback]
+
+
+def is_preset_cached(preset: SttPreset, models_dir: Path) -> bool:
+    if preset.backend == "onnx-cpu":
+        local_dir = models_dir / "onnx-asr" / preset.id
+        return (local_dir / "encoder-model.int8.onnx").exists() and (
+            (local_dir / "decoder_joint-model.int8.onnx").exists()
+            or (local_dir / "decoder-joint-model.int8.onnx").exists()
+        )
+    # faster-whisper / HuggingFace hub cache layout under models_dir / "whisper"
+    repo_dir = models_dir / "whisper" / f"models--{preset.hf_repo.replace('/', '--')}"
+    snapshots = repo_dir / "snapshots"
+    if not snapshots.is_dir():
+        return False
+    for snap in snapshots.iterdir():
+        if snap.is_dir() and (snap / "model.bin").exists():
+            return True
+    return False
+
+
+def _initial_preset_id() -> str:
+    env_preset = os.environ.get("STT_PRESET", "").strip()
+    if env_preset:
+        pid = resolve_stt_preset_id(env_preset)
+        if pid:
+            return pid
+    env_model = os.environ.get("WHISPER_MODEL", "").strip()
+    if env_model:
+        pid = resolve_stt_preset_id(env_model)
+        if pid:
+            return pid
+    return DEFAULT_STT_PRESET
 
 
 @dataclass(frozen=True)
@@ -18,18 +200,20 @@ class ServerConfig:
     # On-demand GPU lifecycle: auto-unload STT + LLM after N seconds idle -> 0 MiB VRAM!
     gpu_idle_unload_s: int = int(os.environ.get("GPU_IDLE_UNLOAD_S", "180"))
 
-    # STT (faster-whisper on GPU; spawned in isolated child worker so unload frees 100% VRAM)
-    whisper_model: str = os.environ.get("WHISPER_MODEL", "Systran/faster-whisper-large-v3")
+    # STT preset & defaults (isolated child worker -> 0 MiB VRAM & 0 MB model RAM when sleeping)
+    stt_preset: str = _initial_preset_id()
+    whisper_model: str = os.environ.get("WHISPER_MODEL", "deepdml/faster-whisper-large-v3-turbo-ct2")
     whisper_device: str = os.environ.get("WHISPER_DEVICE", "cuda")
-    whisper_compute_type: str = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
-    whisper_beam_size: int = int(os.environ.get("WHISPER_BEAM_SIZE", "5"))
+    whisper_compute_type: str = os.environ.get("WHISPER_COMPUTE_TYPE", "int8_float16")
+    whisper_beam_size: int = int(os.environ.get("WHISPER_BEAM_SIZE", "2"))
+    stt_cpu_threads: int = int(os.environ.get("STT_CPU_THREADS", "6"))
 
     # Local LLM (managed llama-server CUDA subprocess — 0 MiB VRAM when idle!)
     llm_bin: str = os.environ.get("LLM_BIN", "/opt/llama/llama-server")
     llm_model_file: str = os.environ.get("LLM_MODEL_FILE", "Qwen3-4B-Instruct-2507-IQ4_XS.gguf")
     llm_model_name: str = os.environ.get("LLM_MODEL_NAME", "Qwen3-4B-Instruct-2507")
     llm_port: int = int(os.environ.get("LLM_PORT", "18766"))
-    llm_gpu_layers: int = int(os.environ.get("LLM_GPU_LAYERS", "10"))
+    llm_gpu_layers: int = int(os.environ.get("LLM_GPU_LAYERS", "24"))
     llm_ctx_size: int = int(os.environ.get("LLM_CTX_SIZE", "12288"))
     llm_parallel: int = int(os.environ.get("LLM_PARALLEL", "2"))
     llm_threads: int = int(os.environ.get("LLM_THREADS", "6"))
@@ -44,8 +228,9 @@ class ServerConfig:
     vad_max_utterance_s: float = float(os.environ.get("VAD_MAX_UTTERANCE_S", "6.5"))
     interim_interval_ms: int = int(os.environ.get("INTERIM_INTERVAL_MS", "350"))
 
-    # Speaker fingerprinting (WeSpeaker ResNet293-LM ONNX on CPU, 0 MiB VRAM)
+    # Speaker fingerprinting (WeSpeaker ONNX on CPU, 0 MiB VRAM)
     speaker_model: str = os.environ.get("SPEAKER_MODEL", "wespeaker_en_voxceleb_resnet293_LM.onnx")
+    speaker_intra_threads: int = int(os.environ.get("SPEAKER_INTRA_THREADS", "3"))
     speaker_known_threshold: float = float(os.environ.get("SPEAKER_KNOWN_THRESHOLD", "0.52"))
     speaker_cluster_threshold: float = float(os.environ.get("SPEAKER_CLUSTER_THRESHOLD", "0.42"))
     speaker_merge_threshold: float = float(os.environ.get("SPEAKER_MERGE_THRESHOLD", "0.44"))
@@ -69,9 +254,16 @@ class ServerConfig:
     def llm_model_path(self) -> Path:
         return self.models_dir / "llm" / self.llm_model_file
 
+    @property
+    def onnx_asr_dir(self) -> Path:
+        return self.models_dir / "onnx-asr"
+
 
 def load_config() -> ServerConfig:
+    global STT_PRESETS
+    STT_PRESETS = build_stt_presets()
     cfg = ServerConfig()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
+    cfg.onnx_asr_dir.mkdir(parents=True, exist_ok=True)
     return cfg

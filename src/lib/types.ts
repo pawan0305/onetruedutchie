@@ -3,6 +3,7 @@ export interface Segment {
   started_at: string;
   dutch: string;
   english?: string | null;
+  translation_error?: boolean;
   speaker?: string | null;
   speaker_id?: number | null;
   speaker_profile_id?: string | null;
@@ -13,6 +14,7 @@ export interface Segment {
   language?: string | null;
   is_self?: boolean;
   stable_text?: string | null;
+  stt_ms?: number | null;
   is_final: boolean;
 }
 
@@ -44,6 +46,36 @@ export interface Meeting {
   cost?: MeetingCost;
 }
 
+export interface SttModelInfo {
+  id: string;
+  label: string;
+  tier: string; // "ultra-fast" | "balanced" | "max-accuracy"
+  backend: string; // "onnx-cpu" | "faster-whisper-cuda"
+  model_name: string;
+  vram_mib_est: number;
+  latency_est: string;
+  languages: string;
+  description: string;
+  supports_keywords: boolean;
+  cached: boolean;
+  recommended: boolean;
+}
+
+export interface SttModelsResponse {
+  active_preset: string;
+  stt_loaded: boolean;
+  models: SttModelInfo[];
+}
+
+export interface SttModelSwitchResult {
+  ok: boolean;
+  preset: string;
+  model: string;
+  gpu_state?: string;
+  reloaded?: boolean;
+  settings?: SettingsView;
+}
+
 export interface SettingsView {
   deepgram_set: boolean;
   anthropic_set: boolean;
@@ -55,6 +87,7 @@ export interface SettingsView {
   target_language: string;
   source_language: string;
   stt_provider: "server" | "deepgram" | string;
+  stt_model?: string;
   llm_provider: "server" | "anthropic" | "openai" | string;
   server_url: string;
   server_token_set: boolean;
@@ -79,6 +112,9 @@ export interface ServerHealth {
   version: string;
   gpu_state?: "active" | "sleeping" | string;
   stt_loaded?: boolean;
+  stt_loading?: boolean;
+  stt_preset?: string;
+  available_stt_models?: SttModelInfo[];
   llm_loaded?: boolean;
   idle_unload_s?: number;
   stt_model: string;
@@ -93,10 +129,52 @@ export interface ServerHealth {
 }
 
 export interface ServerReadyPayload {
+  stt_preset?: string;
   stt_model: string;
+  stt_loaded?: boolean;
   llm_model: string;
   gpu: string;
   known_speakers: number;
+}
+
+export type ServerStatusState =
+  | "waking"
+  | "downloading"
+  | "ready"
+  | "reconnecting"
+  | "connected"
+  | "error";
+
+export interface ServerStatusPayload {
+  state: ServerStatusState | string;
+  stt_preset?: string | null;
+  stt_model?: string | null;
+  stt_ms?: number | null;
+  detail?: string | null;
+}
+
+export interface ServerModelPayload {
+  preset: string;
+  model: string;
+}
+
+export interface SegmentSpeakerUpdatedPayload {
+  segment_ids: string[];
+  speaker: string;
+  speaker_profile_id?: string | null;
+  speaker_cluster_id?: string | null;
+  speaker_color?: string | null;
+  speaker_confidence?: number | null;
+  is_self: boolean;
+}
+
+export interface OverlayHydratePayload {
+  segments: Segment[];
+  running: boolean;
+  paused: boolean;
+  mode: string;
+  target_language: string;
+  is_private: boolean;
 }
 
 export interface SpeakerProfile {

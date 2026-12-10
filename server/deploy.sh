@@ -18,8 +18,8 @@ REMOTE_DIR="/opt/onetruedutchie-server"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 echo "▶ Syncing server/ to ${SSH_HOST}:${REMOTE_DIR}..."
-ssh "$SSH_HOST" "mkdir -p ${REMOTE_DIR} /var/lib/onetruedutchie/data /var/lib/onetruedutchie/models/llm /etc/onetruedutchie && chmod 700 /etc/onetruedutchie"
-tar -C "$SCRIPT_DIR" --exclude='__pycache__' --exclude='.env' -cf - . | ssh "$SSH_HOST" "tar -C ${REMOTE_DIR} -xf -"
+ssh "$SSH_HOST" "mkdir -p ${REMOTE_DIR} /var/lib/onetruedutchie/data /var/lib/onetruedutchie/models/llm /var/lib/onetruedutchie/models/onnx-asr /etc/onetruedutchie && chmod 700 /etc/onetruedutchie"
+COPYFILE_DISABLE=1 tar -C "$SCRIPT_DIR" --exclude='__pycache__' --exclude='.env' -cf - . | ssh "$SSH_HOST" "tar -C ${REMOTE_DIR} -xf -"
 
 echo "▶ Configuring token, model weights, and starting containers on ${SSH_HOST}..."
 ssh "$SSH_HOST" bash -s -- "$REMOTE_DIR" "$TS_PORT" <<'REMOTE_EOF'

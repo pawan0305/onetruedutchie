@@ -3,6 +3,7 @@ mod audio;
 mod commands;
 mod deepgram;
 mod llm;
+mod macos_window;
 mod openai;
 mod private_server;
 mod settings;
@@ -11,26 +12,35 @@ mod storage;
 
 use std::sync::{Arc, Mutex};
 
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB rotation cap
 
 fn open_log_file() -> Option<std::fs::File> {
     let home = std::env::var("HOME").ok()?;
     let dir = std::path::PathBuf::from(home).join("Library/Logs/com.onetruedutchie.app");
     std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("onetrue.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let backup = dir.join("onetrue.log.1");
+            let _ = std::fs::rename(&path, &backup);
+        }
+    }
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("onetrue.log"))
+        .open(&path)
         .ok()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,onetruedutchie_lib=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,onetruedutchie_lib=info"));
     if let Some(file) = open_log_file() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(env_filter)
@@ -44,7 +54,7 @@ pub fn run() {
     }
     tracing::info!("OneTrueDutchie v1.0.0 starting");
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             let app_handle = app.handle().clone();
             let data_dir = app
@@ -53,41 +63,62 @@ pub fn run() {
                 .expect("could not resolve app data dir");
             std::fs::create_dir_all(&data_dir).ok();
 
-            let state = AppState::new(app_handle, data_dir);
+            let state = AppState::new(app_handle.clone(), data_dir);
             app.manage(Arc::new(state));
 
             let mode = settings::read_overlay_mode();
             let locked = settings::read_overlay_locked();
-            let (gx, gy, gw, gh) = settings::read_overlay_geometry();
             if let Some(win) = app.get_webview_window("overlay") {
-                if let (Some(w), Some(h)) = (gw, gh) {
-                    let _ = win.set_size(tauri::PhysicalSize::new(w, h));
-                }
-                if let (Some(x), Some(y)) = (gx, gy) {
-                    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-                }
+                macos_window::restore_overlay_geometry(&app_handle, &win);
                 if mode != "off" {
-                    let _ = win.show();
-                    let _ = win.set_always_on_top(true);
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = win.set_visible_on_all_workspaces(true);
-                    }
+                    macos_window::show_overlay_non_activating(&app_handle, &win, locked);
+                } else {
+                    macos_window::configure_overlay_window(&win, locked);
                 }
-                let _ = win.set_ignore_cursor_events(locked);
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    // On macOS, clicking the red close button hides `main` to the Dock
+                    // instead of destroying it (so live recordings survive and clicking
+                    // the Dock icon immediately reopens `main` via RunEvent::Reopen).
+                    "main" => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = api;
+                        }
+                    }
+                    "overlay" => {
+                        api.prevent_close();
+                        if let Some(win) = window.app_handle().get_webview_window("overlay") {
+                            macos_window::hide_overlay(&win);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::set_api_keys,
             commands::set_server_config,
             commands::check_server_health,
+            commands::list_server_stt_models,
+            commands::set_stt_model,
             commands::unload_server_gpu,
             commands::set_translate_enabled,
             commands::set_overlay_mode,
             commands::set_overlay_font_size,
             commands::set_overlay_locked,
+            commands::resize_overlay,
+            commands::reset_overlay_position,
             commands::set_vocab,
             commands::set_target_language,
             commands::set_source_language,
@@ -120,6 +151,25 @@ pub fn run() {
             commands::regenerate_summary,
             commands::set_meeting_title,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => {
+            // Always restore, unminimize, and focus `main` on Dock icon click,
+            // regardless of `has_visible_windows` (which can be true when the floating
+            // subtitle overlay is visible, or false when `main` is minimized/hidden).
+            macos_window::bring_main_window_to_front(app_handle);
+        }
+        tauri::RunEvent::Exit => {
+            // Ensure any active meeting and Swift audio sidecar shut down cleanly.
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                if let Some(handle) = state.current() {
+                    handle.cancel.cancel();
+                }
+            }
+        }
+        _ => {}
+    });
 }

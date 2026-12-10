@@ -17,6 +17,7 @@
 //! wrong for non-OpenAI backends, but the token counts themselves are
 //! accurate and the user can read them in the meeting's cost block.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -102,6 +103,20 @@ fn to_usage(u: OpenAIUsage) -> Usage {
     }
 }
 
+fn shared_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(180))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .build()
+                .expect("reqwest client")
+        })
+        .clone()
+}
+
 impl OpenAIClient {
     pub fn new(
         api_key: String,
@@ -109,11 +124,7 @@ impl OpenAIClient {
         model: String,
         target_language: String,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(180))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .expect("reqwest client");
+        let http = shared_http_client();
         let target_language = if target_language.trim().is_empty() {
             "English".to_string()
         } else {

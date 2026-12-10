@@ -4,6 +4,7 @@ import type { MeetingSummaryRow } from "../lib/types";
 
 interface Props {
   rows: MeetingSummaryRow[];
+  meetingRunning?: boolean;
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
   onRename: (id: string, title: string) => void;
@@ -15,6 +16,7 @@ interface Props {
 
 export function HistoryDrawer({
   rows,
+  meetingRunning = false,
   onOpen,
   onDelete,
   onRename,
@@ -29,33 +31,48 @@ export function HistoryDrawer({
   const [editingTagsId, setEditingTagsId] = useState<string | null>(null);
   const [tagsDraft, setTagsDraft] = useState("");
   const [query, setQuery] = useState("");
-  // Drag state. WKWebView's HTML5 drag-and-drop is unreliable, so we do
-  // it ourselves with raw mouse events. `drag` holds the active drag (id,
-  // title, cursor pos), `hoverTarget` is the id under the cursor.
-  const [drag, setDrag] = useState<
-    { id: string; title: string; x: number; y: number } | null
-  >(null);
+
+  // GPU-composited ref-driven drag ghost (ZERO React re-renders per mousemove!).
+  const [draggingRow, setDraggingRow] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
   const [hoverTarget, setHoverTarget] = useState<string | null>(null);
-  // `window.confirm` is unreliable inside Tauri's WKWebView (no dialog
-  // plugin), so we show an inline confirmation banner instead.
+  const ghostRef = useRef<HTMLDivElement>(null);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const hoverTargetRef = useRef<string | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
   const [pendingMerge, setPendingMerge] = useState<{
     source: string;
     sourceTitle: string;
     target: string;
     targetTitle: string;
   } | null>(null);
-  const dragInfo = useRef<{
-    id: string;
-    title: string;
-    startX: number;
-    startY: number;
-    started: boolean;
-  } | null>(null);
 
   useEffect(() => {
     onRefresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Clean up any active drag listeners on unmount.
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  // Close drawer on Escape (unless inline editing).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && renamingId === null && editingTagsId === null) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, renamingId, editingTagsId]);
 
   const startDrag = (
     e: React.MouseEvent<HTMLSpanElement>,
@@ -64,67 +81,87 @@ export function HistoryDrawer({
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
-    dragInfo.current = {
-      id: row.id,
-      title: row.title,
-      startX: e.clientX,
-      startY: e.clientY,
-      started: false,
+    dragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+    let raf = 0;
+    let lastX = startX;
+    let lastY = startY;
+
+    const updateGhostAndTarget = () => {
+      raf = 0;
+      if (ghostRef.current) {
+        ghostRef.current.style.transform = `translate3d(${lastX + 12}px, ${lastY + 12}px, 0)`;
+      }
+      const el = document.elementFromPoint(lastX, lastY) as HTMLElement | null;
+      const li = el?.closest("li[data-meeting-id]") as HTMLElement | null;
+      const tid = li?.dataset.meetingId ?? null;
+      const nextTarget = tid && tid !== row.id ? tid : null;
+      if (nextTarget !== hoverTargetRef.current) {
+        hoverTargetRef.current = nextTarget;
+        setHoverTarget(nextTarget);
+      }
     };
 
     const onMove = (ev: MouseEvent) => {
-      const info = dragInfo.current;
-      if (!info) return;
-      if (!info.started) {
-        const dx = Math.abs(ev.clientX - info.startX);
-        const dy = Math.abs(ev.clientY - info.startY);
-        if (dx < 4 && dy < 4) return;
-        info.started = true;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (!started) {
+        if (Math.abs(lastX - startX) < 4 && Math.abs(lastY - startY) < 4) {
+          return;
+        }
+        started = true;
         document.body.style.cursor = "grabbing";
+        setDraggingRow({ id: row.id, title: row.title });
       }
-      setDrag({
-        id: info.id,
-        title: info.title,
-        x: ev.clientX,
-        y: ev.clientY,
-      });
-      // Hit-test for drop target.
-      const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
-      const li = el?.closest("li[data-meeting-id]") as HTMLElement | null;
-      const tid = li?.dataset.meetingId ?? null;
-      setHoverTarget(tid && tid !== info.id ? tid : null);
+      if (!raf) raf = window.requestAnimationFrame(updateGhostAndTarget);
+    };
+
+    const cleanup = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      if (raf) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      document.body.style.cursor = "";
+      dragCleanupRef.current = null;
+      hoverTargetRef.current = null;
+      setDraggingRow(null);
+      setHoverTarget(null);
     };
 
     const onUp = (ev: MouseEvent) => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      document.body.style.cursor = "";
-      const info = dragInfo.current;
-      dragInfo.current = null;
-      setDrag(null);
-      setHoverTarget(null);
-      if (!info || !info.started) return;
-      const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+      const wasStarted = started;
+      cleanup();
+      if (!wasStarted) return;
+      const el = document.elementFromPoint(
+        ev.clientX,
+        ev.clientY,
+      ) as HTMLElement | null;
       const li = el?.closest("li[data-meeting-id]") as HTMLElement | null;
       const tid = li?.dataset.meetingId;
-      if (!tid || tid === info.id) return;
-      const tgtRow = rows.find((x) => x.id === tid);
+      if (!tid || tid === row.id) return;
+      const tgtRow = rowsRef.current.find((x) => x.id === tid);
       setPendingMerge({
-        source: info.id,
-        sourceTitle: info.title,
+        source: row.id,
+        sourceTitle: row.title,
         target: tid,
         targetTitle: tgtRow?.title ?? "that meeting",
       });
     };
 
+    dragCleanupRef.current = cleanup;
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
   };
 
   useEffect(() => {
     if (!armedDeleteId) return;
-    const t = setTimeout(() => setArmedDeleteId(null), 3000);
-    return () => clearTimeout(t);
+    const t = window.setTimeout(() => setArmedDeleteId(null), 3000);
+    return () => window.clearTimeout(t);
   }, [armedDeleteId]);
 
   const visible = useMemo(() => {
@@ -153,19 +190,28 @@ export function HistoryDrawer({
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
-      {drag && (
+      {draggingRow && (
         <div
+          ref={ghostRef}
           className="drag-ghost"
-          style={{ left: drag.x + 12, top: drag.y + 12 }}
+          style={{ left: 0, top: 0, transform: "translate3d(-9999px, -9999px, 0)" }}
         >
-          {drag.title}
+          {draggingRow.title}
         </div>
       )}
       <aside className="drawer" onClick={(e) => e.stopPropagation()}>
         <header className="drawer-header">
           <h2>Meeting history</h2>
-          <button onClick={onClose}>✕</button>
+          <button onClick={onClose} title="Close (Esc)">
+            ✕
+          </button>
         </header>
+        {meetingRunning && (
+          <div className="drawer-live-note">
+            Recording in progress — stop the active meeting before opening a past
+            meeting.
+          </div>
+        )}
         <div className="drawer-search">
           <input
             type="text"
@@ -210,9 +256,11 @@ export function HistoryDrawer({
             const armed = armedDeleteId === r.id;
             const renaming = renamingId === r.id;
             const editingTags = editingTagsId === r.id;
-            const isDragging = drag?.id === r.id;
+            const isDragging = draggingRow?.id === r.id;
             const isDropTarget =
-              hoverTarget === r.id && drag != null && drag.id !== r.id;
+              hoverTarget === r.id &&
+              draggingRow != null &&
+              draggingRow.id !== r.id;
             return (
               <li
                 key={r.id}
@@ -254,6 +302,12 @@ export function HistoryDrawer({
                 ) : (
                   <button
                     className="history-row"
+                    disabled={meetingRunning}
+                    title={
+                      meetingRunning
+                        ? "Stop active meeting before opening"
+                        : "Open meeting"
+                    }
                     onClick={() => onOpen(r.id)}
                   >
                     <div className="history-title">{r.title}</div>
@@ -287,11 +341,15 @@ export function HistoryDrawer({
                         }}
                         title="Click to edit tags"
                       >
-                        {(r.tags ?? []).length === 0
-                          ? <span className="muted">+ tags</span>
-                          : (r.tags ?? []).map((t) => (
-                              <span key={t} className="tag-pill">{t}</span>
-                            ))}
+                        {(r.tags ?? []).length === 0 ? (
+                          <span className="muted">+ tags</span>
+                        ) : (
+                          (r.tags ?? []).map((t) => (
+                            <span key={t} className="tag-pill">
+                              {t}
+                            </span>
+                          ))
+                        )}
                       </div>
                     )}
                   </button>

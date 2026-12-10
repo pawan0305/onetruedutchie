@@ -1,4 +1,9 @@
-"""On-demand GPU process manager for local llama-server (0 MiB VRAM when idle)."""
+"""On-demand GPU process manager for local llama-server (0 MiB VRAM when idle).
+
+Supports dynamic `n_gpu_layers` matched to the active STT preset's VRAM budget so
+`parakeet-v3` (0 MiB STT) gets full GPU LLM offload while `whisper-turbo` /
+`whisper-large-v3` stay safely within 4 GB VRAM with zero CUDA OOMs.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +13,7 @@ import os
 import signal
 import subprocess
 import time
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import httpx
 
@@ -20,13 +25,19 @@ logger = logging.getLogger("dutchie.gpu")
 class ManagedLlamaServer:
     """Spawns llama-server on GPU only when needed and terminates it when idle (0 MiB VRAM)."""
 
-    def __init__(self, cfg: ServerConfig):
+    def __init__(
+        self,
+        cfg: ServerConfig,
+        get_gpu_layers: Optional[Callable[[], int]] = None,
+    ):
         self.cfg = cfg
+        self._get_gpu_layers = get_gpu_layers
         self._proc: Optional[subprocess.Popen] = None
         self._lock = asyncio.Lock()
         self._last_used: float = 0.0
         self._starting = False
         self._ready = False
+        self._active_ngl: Optional[int] = None
 
     @property
     def is_running(self) -> bool:
@@ -37,11 +48,42 @@ class ManagedLlamaServer:
         return self._ready and self.is_running
 
     @property
+    def active_ngl(self) -> Optional[int]:
+        return self._active_ngl if self.is_running else None
+
+    @property
     def last_used(self) -> float:
         return self._last_used
 
     def touch(self) -> None:
         self._last_used = time.monotonic()
+
+    def target_gpu_layers(self) -> int:
+        if self._get_gpu_layers is not None:
+            try:
+                return max(0, int(self._get_gpu_layers()))
+            except Exception:
+                pass
+        return self.cfg.llm_gpu_layers
+
+    async def ensure_vram_budget(self, target_ngl: int) -> bool:
+        """Stop running llama-server if its current GPU layer count exceeds the budget
+        for a newly selected STT model, OR is far below a newly freed budget (e.g. switching
+        from Whisper Large-v3 ngl=10 to Parakeet CPU ngl=36)."""
+        async with self._lock:
+            if not self.is_running:
+                return False
+            if self._active_ngl is not None and (
+                self._active_ngl > target_ngl or (target_ngl - self._active_ngl) >= 12
+            ):
+                logger.info(
+                    "Stopping local GPU LLM (ngl=%d -> target=%d) to match STT preset VRAM budget",
+                    self._active_ngl,
+                    target_ngl,
+                )
+                await self._kill_proc_locked()
+                return True
+            return False
 
     async def ensure_running(self) -> None:
         """Start llama-server if not already healthy; takes ~1.5-2.5s from SSD cache."""
@@ -60,13 +102,14 @@ class ManagedLlamaServer:
             if not os.path.exists(self.cfg.llm_bin):
                 raise RuntimeError(f"llama-server binary missing at {self.cfg.llm_bin}")
 
+            ngl = self.target_gpu_layers()
             cmd = [
                 self.cfg.llm_bin,
                 "--model", str(model_path),
                 "--alias", self.cfg.llm_model_name,
                 "--host", "127.0.0.1",
                 "--port", str(self.cfg.llm_port),
-                "--n-gpu-layers", str(self.cfg.llm_gpu_layers),
+                "--n-gpu-layers", str(ngl),
                 "--ctx-size", str(self.cfg.llm_ctx_size),
                 "--parallel", str(self.cfg.llm_parallel),
                 "--kv-unified",
@@ -84,11 +127,12 @@ class ManagedLlamaServer:
             logger.info(
                 "Waking local GPU LLM (%s, ngl=%d, ctx=%d)...",
                 self.cfg.llm_model_name,
-                self.cfg.llm_gpu_layers,
+                ngl,
                 self.cfg.llm_ctx_size,
             )
             t0 = time.perf_counter()
             self._starting = True
+            self._active_ngl = ngl
             try:
                 self._proc = subprocess.Popen(
                     cmd,
@@ -106,13 +150,16 @@ class ManagedLlamaServer:
                             if self._proc.stderr:
                                 err_tail = self._proc.stderr.read().decode("utf-8", "ignore")[-600:]
                             self._proc = None
+                            self._active_ngl = None
                             raise RuntimeError(f"llama-server exited early: {err_tail}")
                         try:
                             r = await client.get(health_url)
                             if r.status_code == 200:
                                 self._ready = True
                                 logger.info(
-                                    "Local GPU LLM awake in %.2fs", time.perf_counter() - t0
+                                    "Local GPU LLM awake in %.2fs (ngl=%d)",
+                                    time.perf_counter() - t0,
+                                    ngl,
                                 )
                                 self.touch()
                                 return
@@ -126,6 +173,7 @@ class ManagedLlamaServer:
 
     async def _kill_proc_locked(self) -> None:
         self._ready = False
+        self._active_ngl = None
         proc = self._proc
         self._proc = None
         if proc is None or proc.poll() is not None:

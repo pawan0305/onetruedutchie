@@ -19,7 +19,7 @@ import numpy as np
 from .config import ServerConfig
 from .echo import EchoBleedSuppressor
 from .speakers import SpeakerEmbedder, SpeakerProfile, SpeakerStore, SessionSpeakerTracker
-from .stt import WhisperEngine, WordTiming
+from .stt import SttEngine, WordTiming
 from .translator import LocalTranslator, languages_match
 from .vad import SAMPLE_RATE, WINDOW_SAMPLES, SileroVadModel, VadStream
 
@@ -39,6 +39,7 @@ class SessionConfig:
     target_language: str = "English"
     translate: bool = True
     keywords: List[str] = field(default_factory=list)
+    stt_model: Optional[str] = None
 
 
 @dataclass
@@ -97,14 +98,14 @@ def find_sentence_split(words: List[WordTiming], total_dur_s: float) -> Optional
         w = words[i].word.strip()
         if not w:
             continue
-        if w[-1] in ".?!;" and words[i].end >= 1.6 and (total_dur_s - words[i].end) >= 0.35:
+        if w[-1] in ".?!;" and words[i].end >= 1.6 and (total_dur_s - words[i].end) >= 0.65:
             return i + 1
 
     # Next prefer a comma or natural inter-word pause (>= 140 ms) in the second half.
     for i in range(len(words) - 2, max(2, len(words) // 2 - 1), -1):
         w = words[i].word.strip()
         gap = words[i + 1].start - words[i].end
-        if ((w and w[-1] in ",:") or gap >= 0.14) and words[i].end >= 2.2 and (total_dur_s - words[i].end) >= 0.4:
+        if ((w and w[-1] in ",:") or gap >= 0.14) and words[i].end >= 2.2 and (total_dur_s - words[i].end) >= 0.65:
             return i + 1
 
     return None
@@ -130,7 +131,9 @@ class ChannelTracker:
         self.last_interim_frames: int = 0
         self.last_interim_text: str = ""
         self.interim_in_flight: bool = False
+        self.interim_lang_hint: Optional[str] = None
         self.prev_final_text: str = ""
+        self.prev_final_lang: Optional[str] = None
         # Leftover audio carried over when a continuous monologue is split at a sentence boundary.
         self.carry_prefix: Optional[Tuple[datetime, np.ndarray]] = None
 
@@ -145,6 +148,7 @@ class ChannelTracker:
         self.last_interim_at = 0.0
         self.last_interim_frames = 0
         self.last_interim_text = ""
+        self.interim_lang_hint = None
 
     def set_carry_prefix(self, started_at: datetime, tail_audio: np.ndarray) -> None:
         if tail_audio.size >= 1600:  # >= 100ms
@@ -158,6 +162,7 @@ class ChannelTracker:
     def ingest(
         self,
         samples: np.ndarray,
+        interim_interval_ms: Optional[int] = None,
     ) -> tuple[List[FinalizedChunk], Optional[tuple[str, np.ndarray]]]:
         """Feed float32 samples; returns (finalized_chunks, optional_interim_snapshot)."""
         if samples.size == 0:
@@ -243,7 +248,8 @@ class ChannelTracker:
             total_frames = len(self.utterance_frames)
             elapsed_ms = (now - self.last_interim_at) * 1000.0
             new_frames = total_frames - self.last_interim_frames
-            if total_frames >= 16 and new_frames >= 8 and elapsed_ms >= self.cfg.interim_interval_ms:
+            interval_ms = interim_interval_ms if interim_interval_ms is not None else self.cfg.interim_interval_ms
+            if total_frames >= 16 and new_frames >= 8 and elapsed_ms >= interval_ms:
                 self.last_interim_at = now
                 self.last_interim_frames = total_frames
                 interim_snap = (self.segment_id, np.concatenate(self.utterance_frames))
@@ -275,7 +281,7 @@ class StreamingPipeline:
         session_cfg: SessionConfig,
         server_cfg: ServerConfig,
         vad_model: SileroVadModel,
-        whisper: WhisperEngine,
+        whisper: SttEngine,
         speaker_store: SpeakerStore,
         embedder: SpeakerEmbedder,
         translator: LocalTranslator,
@@ -315,6 +321,9 @@ class StreamingPipeline:
             k: asyncio.Lock() for k in self.channels
         }
         self._closed = False
+        now = time.monotonic()
+        self.last_audio_at: float = now
+        self.last_speech_at: float = now
 
     def update_config(self, msg: dict) -> None:
         if "translate" in msg:
@@ -328,6 +337,10 @@ class StreamingPipeline:
             self.tracker.set_audio_mode(self.scfg.audio_mode)
         if "keywords" in msg and isinstance(msg["keywords"], list):
             self.scfg.keywords = [str(k) for k in msg["keywords"]]
+        if "stt_model" in msg and msg["stt_model"]:
+            self.scfg.stt_model = str(msg["stt_model"])
+        elif "stt_preset" in msg and msg["stt_preset"]:
+            self.scfg.stt_model = str(msg["stt_preset"])
 
     def _spawn(self, coro: Awaitable[None]) -> None:
         task = asyncio.create_task(coro)
@@ -382,6 +395,7 @@ class StreamingPipeline:
     async def ingest_pcm(self, pcm_bytes: bytes) -> None:
         if self._closed or not pcm_bytes:
             return
+        self.last_audio_at = time.monotonic()
         n_int16 = len(pcm_bytes) // 2
         if n_int16 == 0:
             return
@@ -394,24 +408,33 @@ class StreamingPipeline:
             stereo = raw[: n_frames * 2].reshape(-1, 2)
             mic_raw = stereo[:, 0]
             sys_raw = stereo[:, 1]
+            # Process sys first so echo gate sees up-to-the-frame sys VAD activity!
+            await self._process_channel("sys", sys_raw)
+            sys_active = self.channels["sys"].in_speech
             mic_clean = (
-                self.echo.process(mic_raw, sys_raw)
+                self.echo.process(mic_raw, sys_raw, sys_vad_active=sys_active)
                 if self.scfg.audio_mode == "call"
                 else mic_raw
             )
             await self._process_channel("mic", mic_clean)
-            await self._process_channel("sys", sys_raw)
         else:
             await self._process_channel("sys", raw)
 
     async def _process_channel(self, ch_name: str, samples: np.ndarray) -> None:
         ch = self.channels[ch_name]
-        finalized, interim_snap = ch.ingest(samples)
+        interval_ms = max(self.cfg.interim_interval_ms, self.whisper.active_preset.interim_interval_ms)
+        finalized, interim_snap = ch.ingest(samples, interim_interval_ms=interval_ms)
+
+        if ch.in_speech or finalized:
+            self.last_speech_at = time.monotonic()
 
         for chunk in finalized:
             self._spawn(self._finalize_utterance(ch_name, chunk))
 
         if interim_snap is not None:
+            # Skip mic interims while echo gate actively detects speaker bleed!
+            if ch_name == "mic" and self.scfg.audio_mode == "call" and self.echo.bleed_active:
+                return
             seg_id, audio = interim_snap
             ch.interim_in_flight = True
             self._spawn(self._run_interim(ch_name, seg_id, audio))
@@ -440,21 +463,33 @@ class StreamingPipeline:
     async def _run_interim(self, ch_name: str, seg_id: str, audio: np.ndarray) -> None:
         ch = self.channels[ch_name]
         try:
+            if self._closed or ch.segment_id != seg_id:
+                return
             # Prepend carried sentence tail if any so live preview reads continuously!
             full_audio = (
                 np.concatenate([ch.carry_prefix[1], audio])
                 if ch.carry_prefix is not None
                 else audio
             )
+            lang_hint = ch.interim_lang_hint or ch.prev_final_lang
             res = await asyncio.to_thread(
                 self.whisper.transcribe_interim,
                 full_audio,
                 self.scfg.source_language,
                 self.scfg.keywords,
                 ch.prev_final_text,
+                lang_hint,
+                lambda: self._closed or ch.segment_id != seg_id,
             )
-            if self._closed or ch.segment_id != seg_id or not res.text:
+            if res is None or self._closed or ch.segment_id != seg_id or not res.text:
                 return
+
+            if (
+                self.scfg.source_language.strip().lower() in ("auto", "multi", "")
+                and res.language
+                and res.language_probability >= 0.85
+            ):
+                ch.interim_lang_hint = res.language
 
             if ch_name == "sys":
                 self._last_sys_interim_words = (time.monotonic(), normalize_words(res.text))
@@ -489,6 +524,7 @@ class StreamingPipeline:
                     "speaker": speaker,
                     "speaker_color": color,
                     "is_self": is_self,
+                    "stt_ms": res.elapsed_ms,
                 }
             )
         except asyncio.CancelledError:
@@ -496,6 +532,8 @@ class StreamingPipeline:
         except Exception as exc:
             logger.warning("Interim error on %s: %s", ch_name, exc)
         finally:
+            # Stamp completion time so slow models respect full cooldown instead of 100%-saturating GPU.
+            ch.last_interim_at = time.monotonic()
             ch.interim_in_flight = False
 
     async def _finalize_utterance(self, ch_name: str, chunk: FinalizedChunk) -> None:
@@ -513,21 +551,30 @@ class StreamingPipeline:
                     audio = np.concatenate([carry[1], audio])
 
                 dur_s = float(audio.size) / SAMPLE_RATE
+                allow_wt = self.whisper.active_preset.allow_word_timestamps
 
-                # 1. Forced continuous-speech split: use word timestamps to cut cleanly on a
-                #    sentence/clause boundary and carry the remaining tail to the next utterance!
+                # 1. Forced continuous-speech split: overlap STT + WeSpeaker concurrently!
+                #    Use word timestamps only on fast/OOM-safe presets (Parakeet & Turbo).
                 if chunk.forced_cut and dur_s >= 4.0:
-                    res = await asyncio.to_thread(
+                    whisper_task = asyncio.to_thread(
                         self.whisper.transcribe_final,
                         audio,
                         self.scfg.source_language,
                         self.scfg.keywords,
                         ch.prev_final_text,
-                        True,
+                        allow_wt,
+                        ch.prev_final_lang,
                     )
+                    embed_task = asyncio.to_thread(
+                        self.tracker.embedder.extract,
+                        audio,
+                        True,
+                        self.cfg.speaker_min_voiced_s,
+                    )
+                    res, precomputed_emb = await asyncio.gather(whisper_task, embed_task)
                     if not res.text:
                         return
-                    split_idx = find_sentence_split(res.words, dur_s)
+                    split_idx = find_sentence_split(res.words, dur_s) if allow_wt else None
                     if split_idx is not None:
                         emit_words = res.words[:split_idx]
                         tail_words = res.words[split_idx:]
@@ -547,68 +594,84 @@ class StreamingPipeline:
                                 emit_text,
                                 res.language,
                                 res.elapsed_ms,
+                                precomputed_emb=precomputed_emb if cut_t >= dur_s * 0.65 else None,
                             )
                         return
                     await self._emit_final_segment(
-                        ch_name, seg_id, started_at, audio, res.text, res.language, res.elapsed_ms
+                        ch_name,
+                        seg_id,
+                        started_at,
+                        audio,
+                        res.text,
+                        res.language,
+                        res.elapsed_ms,
+                        precomputed_emb=precomputed_emb,
                     )
                     return
 
-                # 2. Check for mid-utterance speaker change on long multi-speaker utterances.
+                # 2. Long multi-speaker candidate (>= 5.5s): run STT and fast 2-half speaker-split
+                #    CONCURRENTLY so speaker-change detection adds 0 ms pre-STT latency!
                 check_split = (
                     dur_s >= 5.5
+                    and allow_wt
                     and not (self.scfg.audio_mode == "call" and ch_name == "mic")
                 )
-                split_t: Optional[float] = None
                 if check_split:
-                    split_t = await asyncio.to_thread(self.tracker.find_speaker_split_time, audio)
-
-                if split_t is not None:
-                    res = await asyncio.to_thread(
+                    whisper_task = asyncio.to_thread(
                         self.whisper.transcribe_final,
                         audio,
                         self.scfg.source_language,
                         self.scfg.keywords,
                         ch.prev_final_text,
                         True,
+                        ch.prev_final_lang,
                     )
+                    split_task = asyncio.to_thread(self.tracker.analyze_speaker_split, audio)
+                    res, (split_t, merged_emb) = await asyncio.gather(whisper_task, split_task)
                     if not res.text:
                         return
-                    first_words = [w for w in res.words if (w.start + w.end) * 0.5 < split_t]
-                    second_words = [w for w in res.words if (w.start + w.end) * 0.5 >= split_t]
-                    if first_words and second_words:
-                        cut_sample = int(second_words[0].start * SAMPLE_RATE)
-                        cut_sample = max(
-                            int(1.2 * SAMPLE_RATE),
-                            min(audio.size - int(1.2 * SAMPLE_RATE), cut_sample),
-                        )
-                        parts = [
-                            (
-                                seg_id,
-                                started_at,
-                                audio[:cut_sample],
-                                "".join(w.word for w in first_words).strip(),
-                            ),
-                            (
-                                str(uuid.uuid4()),
-                                started_at + timedelta(seconds=cut_sample / SAMPLE_RATE),
-                                audio[cut_sample:],
-                                "".join(w.word for w in second_words).strip(),
-                            ),
-                        ]
-                        for p_id, p_start, p_audio, p_text in parts:
-                            if p_text:
-                                await self._emit_final_segment(
-                                    ch_name, p_id, p_start, p_audio, p_text, res.language, res.elapsed_ms
-                                )
-                        return
+                    if split_t is not None and res.words:
+                        first_words = [w for w in res.words if (w.start + w.end) * 0.5 < split_t]
+                        second_words = [w for w in res.words if (w.start + w.end) * 0.5 >= split_t]
+                        if first_words and second_words:
+                            cut_sample = int(second_words[0].start * SAMPLE_RATE)
+                            cut_sample = max(
+                                int(1.2 * SAMPLE_RATE),
+                                min(audio.size - int(1.2 * SAMPLE_RATE), cut_sample),
+                            )
+                            parts = [
+                                (
+                                    seg_id,
+                                    started_at,
+                                    audio[:cut_sample],
+                                    "".join(w.word for w in first_words).strip(),
+                                ),
+                                (
+                                    str(uuid.uuid4()),
+                                    started_at + timedelta(seconds=cut_sample / SAMPLE_RATE),
+                                    audio[cut_sample:],
+                                    "".join(w.word for w in second_words).strip(),
+                                ),
+                            ]
+                            for p_id, p_start, p_audio, p_text in parts:
+                                if p_text:
+                                    await self._emit_final_segment(
+                                        ch_name, p_id, p_start, p_audio, p_text, res.language, res.elapsed_ms
+                                    )
+                            return
                     await self._emit_final_segment(
-                        ch_name, seg_id, started_at, audio, res.text, res.language, res.elapsed_ms
+                        ch_name,
+                        seg_id,
+                        started_at,
+                        audio,
+                        res.text,
+                        res.language,
+                        res.elapsed_ms,
+                        precomputed_emb=merged_emb,
                     )
                     return
 
-                # 3. Normal utterance finalization — run GPU Whisper and CPU WeSpeaker ResNet293-LM
-                #    CONCURRENTLY so the flagship 293-layer voiceprint extractor adds 0 ms latency!
+                # 3. Normal utterance finalization — run STT and CPU WeSpeaker CONCURRENTLY!
                 whisper_task = asyncio.to_thread(
                     self.whisper.transcribe_final,
                     audio,
@@ -616,6 +679,7 @@ class StreamingPipeline:
                     self.scfg.keywords,
                     ch.prev_final_text,
                     False,
+                    ch.prev_final_lang,
                 )
                 embed_task = asyncio.to_thread(
                     self.tracker.embedder.extract,
@@ -687,6 +751,8 @@ class StreamingPipeline:
 
         ch = self.channels[ch_name]
         ch.prev_final_text = text
+        if language:
+            ch.prev_final_lang = language
 
         match, retro_updates = await asyncio.to_thread(
             self.tracker.identify, seg_id, ch_name, audio, precomputed_emb

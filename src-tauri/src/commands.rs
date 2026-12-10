@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use base64::Engine as _;
@@ -7,8 +9,8 @@ use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::mpsc;
+use tauri::{AppHandle, Manager, State};
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -16,8 +18,10 @@ use crate::anthropic::ChatStreamEvent;
 use crate::audio;
 use crate::deepgram::{self, DeepgramConfig, DeepgramEvent};
 use crate::llm::LlmClient;
+use crate::macos_window;
 use crate::private_server::{
     self, AssignSpeakerPayload, PrivateServerConfig, ServerEvent, ServerHealth, SpeakerProfile,
+    SttModelsResponse,
 };
 use crate::settings::{self, SettingsView};
 use crate::state::{AppState, ChatMessage, LiveSessionControl, Meeting, MeetingHandle, Segment};
@@ -38,6 +42,16 @@ pub struct AssignSpeakerResult {
     pub updated_count: usize,
 }
 
+#[derive(Serialize)]
+pub struct SttModelSwitchResult {
+    pub ok: bool,
+    pub preset: String,
+    pub model: String,
+    pub gpu_state: String,
+    pub reloaded: bool,
+    pub settings: SettingsView,
+}
+
 // ------- settings & server config -------
 
 #[tauri::command]
@@ -50,7 +64,12 @@ pub async fn set_api_keys(
     deepgram: Option<String>,
     anthropic: Option<String>,
 ) -> Result<SettingsView, String> {
-    settings::write_keys(deepgram.as_deref(), anthropic.as_deref()).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        settings::write_keys(deepgram.as_deref(), anthropic.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     settings::settings_view().map_err(|e| e.to_string())
 }
 
@@ -63,16 +82,21 @@ pub async fn set_server_config(
     audio_mode: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SettingsView, String> {
-    settings::set_server_config(
-        stt_provider.as_deref(),
-        llm_provider.as_deref(),
-        server_url.as_deref(),
-        server_token.as_deref(),
-        audio_mode.as_deref(),
-    )
+    let audio_mode_for_ws = audio_mode.clone();
+    tokio::task::spawn_blocking(move || {
+        settings::set_server_config(
+            stt_provider.as_deref(),
+            llm_provider.as_deref(),
+            server_url.as_deref(),
+            server_token.as_deref(),
+            audio_mode.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
-    if let Some(mode) = audio_mode {
+    if let Some(mode) = audio_mode_for_ws {
         if let Some(h) = state.current() {
             if let Some(tx) = &h.control_tx {
                 let _ = tx.send(LiveSessionControl::UpdateConfig {
@@ -81,6 +105,7 @@ pub async fn set_server_config(
                     source_language: None,
                     audio_mode: Some(mode),
                     keywords: None,
+                    stt_model: None,
                 });
             }
         }
@@ -110,6 +135,84 @@ pub async fn check_server_health(
 }
 
 #[tauri::command]
+pub async fn list_server_stt_models() -> Result<SttModelsResponse, String> {
+    let (url, tok) = settings::require_server().map_err(|e| e.to_string())?;
+    private_server::list_stt_models(&url, &tok)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_stt_model(
+    preset: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SttModelSwitchResult, String> {
+    let preset_trimmed = preset.trim().to_string();
+    if preset_trimmed.is_empty() {
+        return Err("STT preset cannot be empty".into());
+    }
+
+    let (url, tok) = settings::read_server_config();
+    let switch_resp = if !url.trim().is_empty() {
+        private_server::set_stt_model(&url, &tok, &preset_trimmed)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        private_server::SttModelSwitchResponse {
+            ok: true,
+            preset: preset_trimmed.clone(),
+            model: preset_trimmed.clone(),
+            gpu_state: "offline".to_string(),
+            reloaded: false,
+        }
+    };
+
+    let saved_preset = if switch_resp.preset.is_empty() {
+        preset_trimmed.clone()
+    } else {
+        switch_resp.preset.clone()
+    };
+    let saved_preset_for_disk = saved_preset.clone();
+    tokio::task::spawn_blocking(move || settings::set_stt_model(&saved_preset_for_disk))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    if let Some(h) = state.current() {
+        if let Some(tx) = &h.control_tx {
+            let _ = tx.send(LiveSessionControl::UpdateConfig {
+                translate: None,
+                target_language: None,
+                source_language: None,
+                audio_mode: None,
+                keywords: None,
+                stt_model: Some(saved_preset.clone()),
+            });
+        }
+    }
+
+    let model_name = if switch_resp.model.is_empty() {
+        saved_preset.clone()
+    } else {
+        switch_resp.model.clone()
+    };
+    state.emit_both(
+        "server:model",
+        json!({ "preset": saved_preset, "model": model_name }),
+    );
+
+    let view = settings::settings_view().map_err(|e| e.to_string())?;
+    Ok(SttModelSwitchResult {
+        ok: switch_resp.ok,
+        preset: saved_preset,
+        model: model_name,
+        gpu_state: switch_resp.gpu_state,
+        reloaded: switch_resp.reloaded,
+        settings: view,
+    })
+}
+
+#[tauri::command]
 pub async fn unload_server_gpu() -> Result<ServerHealth, String> {
     let (url, tok) = settings::require_server().map_err(|e| e.to_string())?;
     private_server::unload_gpu(&url, &tok)
@@ -125,7 +228,10 @@ pub async fn set_translate_enabled(
     enabled: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SettingsView, String> {
-    settings::set_translate_enabled(enabled).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || settings::set_translate_enabled(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     if let Some(h) = state.current() {
         if let Some(tx) = &h.control_tx {
             let _ = tx.send(LiveSessionControl::UpdateConfig {
@@ -134,6 +240,7 @@ pub async fn set_translate_enabled(
                 source_language: None,
                 audio_mode: None,
                 keywords: None,
+                stt_model: None,
             });
         }
     }
@@ -141,24 +248,65 @@ pub async fn set_translate_enabled(
 }
 
 #[tauri::command]
-pub async fn set_overlay_mode(mode: String, app: AppHandle) -> Result<SettingsView, String> {
-    settings::set_overlay_mode(&mode).map_err(|e| e.to_string())?;
+pub async fn set_overlay_mode(
+    mode: String,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<SettingsView, String> {
+    let mode_for_disk = mode.clone();
+    tokio::task::spawn_blocking(move || settings::set_overlay_mode(&mode_for_disk))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
     if let Some(win) = app.get_webview_window("overlay") {
         if mode == "off" {
-            let _ = win.hide();
+            macos_window::hide_overlay(&win);
         } else {
-            let _ = win.show();
-            let _ = win.set_always_on_top(true);
-            #[cfg(target_os = "macos")]
-            {
-                let _ = win.set_visible_on_all_workspaces(true);
-            }
             let locked = settings::read_overlay_locked();
-            let _ = win.set_ignore_cursor_events(locked);
+            macos_window::show_overlay_non_activating(&app, &win, locked);
         }
     }
-    let _ = app.emit("overlay:mode", json!({ "mode": mode }));
-    settings::settings_view().map_err(|e| e.to_string())
+
+    state.emit_both("overlay:mode", json!({ "mode": mode }));
+
+    let view = settings::settings_view().map_err(|e| e.to_string())?;
+    if mode != "off" {
+        emit_overlay_hydrate(&state, &view);
+    }
+    Ok(view)
+}
+
+fn emit_overlay_hydrate(state: &Arc<AppState>, view: &SettingsView) {
+    let (segments, running, paused) = if let Some(handle) = state.current() {
+        let m = handle.meeting.read();
+        let finals: Vec<Segment> = m
+            .segments
+            .iter()
+            .rev()
+            .filter(|s| s.is_final)
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        (finals, true, handle.paused.load(Ordering::Relaxed))
+    } else {
+        (Vec::new(), false, false)
+    };
+
+    state.emit_overlay(
+        "overlay:hydrate",
+        json!({
+            "segments": segments,
+            "running": running,
+            "paused": paused,
+            "mode": view.overlay_mode,
+            "target_language": view.target_language,
+            "is_private": view.is_fully_private,
+        }),
+    );
 }
 
 #[tauri::command]
@@ -166,7 +314,10 @@ pub async fn set_vocab(
     words: Vec<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SettingsView, String> {
-    settings::set_keywords(words.clone()).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || settings::set_keywords(words))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     if let Some(h) = state.current() {
         if let Some(tx) = &h.control_tx {
             let _ = tx.send(LiveSessionControl::UpdateConfig {
@@ -175,6 +326,7 @@ pub async fn set_vocab(
                 source_language: None,
                 audio_mode: None,
                 keywords: Some(settings::read_keywords()),
+                stt_model: None,
             });
         }
     }
@@ -183,7 +335,10 @@ pub async fn set_vocab(
 
 #[tauri::command]
 pub async fn set_llm_provider(provider: String) -> Result<SettingsView, String> {
-    settings::set_llm_provider(&provider).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || settings::set_llm_provider(&provider))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     settings::settings_view().map_err(|e| e.to_string())
 }
 
@@ -193,8 +348,12 @@ pub async fn set_openai_config(
     base_url: Option<String>,
     model: Option<String>,
 ) -> Result<SettingsView, String> {
-    settings::set_openai_config(api_key.as_deref(), base_url.as_deref(), model.as_deref())
-        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        settings::set_openai_config(api_key.as_deref(), base_url.as_deref(), model.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     settings::settings_view().map_err(|e| e.to_string())
 }
 
@@ -203,7 +362,10 @@ pub async fn set_source_language(
     code: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SettingsView, String> {
-    settings::set_source_language(&code).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || settings::set_source_language(&code))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     if let Some(h) = state.current() {
         if let Some(tx) = &h.control_tx {
             let _ = tx.send(LiveSessionControl::UpdateConfig {
@@ -212,6 +374,7 @@ pub async fn set_source_language(
                 source_language: Some(settings::read_source_language()),
                 audio_mode: None,
                 keywords: None,
+                stt_model: None,
             });
         }
     }
@@ -221,10 +384,12 @@ pub async fn set_source_language(
 #[tauri::command]
 pub async fn set_target_language(
     language: String,
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SettingsView, String> {
-    settings::set_target_language(&language).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || settings::set_target_language(&language))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let resolved = settings::read_target_language();
     if let Some(h) = state.current() {
         if let Some(tx) = &h.control_tx {
@@ -234,10 +399,11 @@ pub async fn set_target_language(
                 source_language: None,
                 audio_mode: None,
                 keywords: None,
+                stt_model: None,
             });
         }
     }
-    let _ = app.emit(
+    state.emit_overlay(
         "overlay:target_language",
         json!({ "target_language": resolved }),
     );
@@ -245,15 +411,41 @@ pub async fn set_target_language(
 }
 
 #[tauri::command]
-pub async fn save_overlay_geometry(x: i32, y: i32, w: u32, h: u32) -> Result<(), String> {
-    settings::set_overlay_geometry(x, y, w, h).map_err(|e| e.to_string())
+pub async fn save_overlay_geometry(
+    _x: Option<f64>,
+    _y: Option<f64>,
+    _w: Option<f64>,
+    _h: Option<f64>,
+    app: AppHandle,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || macos_window::capture_and_save_overlay_geometry(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn set_overlay_font_size(size: u32, app: AppHandle) -> Result<SettingsView, String> {
-    settings::set_overlay_font_size(size).map_err(|e| e.to_string())?;
+pub async fn resize_overlay(width: f64, height: f64, app: AppHandle) -> Result<(), String> {
+    macos_window::resize_overlay_window(&app, width, height)
+}
+
+#[tauri::command]
+pub async fn reset_overlay_position(app: AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || macos_window::reset_overlay_position(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_overlay_font_size(
+    size: u32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SettingsView, String> {
+    tokio::task::spawn_blocking(move || settings::set_overlay_font_size(size))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let view = settings::settings_view().map_err(|e| e.to_string())?;
-    let _ = app.emit(
+    state.emit_both(
         "overlay:settings",
         json!({ "font_size": view.overlay_font_size, "locked": view.overlay_locked }),
     );
@@ -261,13 +453,20 @@ pub async fn set_overlay_font_size(size: u32, app: AppHandle) -> Result<Settings
 }
 
 #[tauri::command]
-pub async fn set_overlay_locked(locked: bool, app: AppHandle) -> Result<SettingsView, String> {
-    settings::set_overlay_locked(locked).map_err(|e| e.to_string())?;
+pub async fn set_overlay_locked(
+    locked: bool,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<SettingsView, String> {
+    tokio::task::spawn_blocking(move || settings::set_overlay_locked(locked))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.set_ignore_cursor_events(locked);
+        macos_window::set_overlay_locked_native(&win, locked);
     }
     let view = settings::settings_view().map_err(|e| e.to_string())?;
-    let _ = app.emit(
+    state.emit_both(
         "overlay:settings",
         json!({ "font_size": view.overlay_font_size, "locked": view.overlay_locked }),
     );
@@ -332,50 +531,82 @@ pub async fn assign_segment_speaker(
         .map(|h| meeting_id.map(|id| id == h.meeting.read().id).unwrap_or(true))
         .unwrap_or(false);
 
-    let mut meeting = if is_live {
-        state.current().unwrap().meeting.read().clone()
-    } else {
-        let Some(mid) = meeting_id else {
-            return Err("no meeting selected".into());
-        };
-        let dir = state.meetings_dir();
-        tokio::task::spawn_blocking(move || storage::load_meeting(&dir, mid))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
-    };
-
-    let target_seg = meeting
-        .segments
-        .iter()
-        .find(|s| s.id == segment_id)
-        .cloned()
-        .ok_or_else(|| "segment not found".to_string())?;
-
-    let cluster_id = target_seg.speaker_cluster_id.clone();
-    let affected_ids: Vec<Uuid> = if apply_to_cluster {
-        if let Some(cid) = &cluster_id {
-            meeting
+    let (resolved_meeting_id, cluster_id, target_color, affected_ids, mut historical_meeting) =
+        if is_live {
+            let handle = state.current().ok_or_else(|| "no live meeting".to_string())?;
+            let m = handle.meeting.read();
+            let target_seg = m
                 .segments
                 .iter()
-                .filter(|s| s.speaker_cluster_id.as_deref() == Some(cid.as_str()))
-                .map(|s| s.id)
-                .collect()
+                .rev()
+                .find(|s| s.id == segment_id)
+                .ok_or_else(|| "segment not found".to_string())?;
+            let cid = target_seg.speaker_cluster_id.clone();
+            let color = target_seg
+                .speaker_color
+                .clone()
+                .unwrap_or_else(|| "#58b8ff".into());
+            let ids: HashSet<Uuid> = if apply_to_cluster {
+                if let Some(c) = &cid {
+                    m.segments
+                        .iter()
+                        .filter(|s| s.speaker_cluster_id.as_deref() == Some(c.as_str()))
+                        .map(|s| s.id)
+                        .collect()
+                } else {
+                    HashSet::from([segment_id])
+                }
+            } else {
+                HashSet::from([segment_id])
+            };
+            (m.id, cid, color, ids, None)
         } else {
-            vec![segment_id]
-        }
-    } else {
-        vec![segment_id]
-    };
+            let Some(mid) = meeting_id else {
+                return Err("no meeting selected".into());
+            };
+            let dir = state.meetings_dir();
+            let m = tokio::task::spawn_blocking(move || storage::load_meeting(&dir, mid))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let target_seg = m
+                .segments
+                .iter()
+                .find(|s| s.id == segment_id)
+                .ok_or_else(|| "segment not found".to_string())?;
+            let cid = target_seg.speaker_cluster_id.clone();
+            let color = target_seg
+                .speaker_color
+                .clone()
+                .unwrap_or_else(|| "#58b8ff".into());
+            let ids: HashSet<Uuid> = if apply_to_cluster {
+                if let Some(c) = &cid {
+                    m.segments
+                        .iter()
+                        .filter(|s| s.speaker_cluster_id.as_deref() == Some(c.as_str()))
+                        .map(|s| s.id)
+                        .collect()
+                } else {
+                    HashSet::from([segment_id])
+                }
+            } else {
+                HashSet::from([segment_id])
+            };
+            (m.id, cid, color, ids, Some(m))
+        };
 
     // Teach the private GPU server if configured.
     let (server_url, server_token) = settings::read_server_config();
     let (profile_id, final_name, final_color, final_self, learned_samples) =
         if !server_url.trim().is_empty() {
             let payload = AssignSpeakerPayload {
-                session_id: Some(meeting.id.to_string()),
+                session_id: Some(resolved_meeting_id.to_string()),
                 segment_ids: affected_ids.iter().map(|id| id.to_string()).collect(),
-                cluster_id: if apply_to_cluster { cluster_id.clone() } else { None },
+                cluster_id: if apply_to_cluster {
+                    cluster_id.clone()
+                } else {
+                    None
+                },
                 target_profile_id: target_profile_id.clone(),
                 new_name: new_name.clone(),
                 is_self,
@@ -400,16 +631,13 @@ pub async fn assign_segment_speaker(
             (
                 target_profile_id.clone(),
                 fallback_name,
-                target_seg
-                    .speaker_color
-                    .clone()
-                    .unwrap_or_else(|| "#58b8ff".into()),
+                target_color,
                 is_self.unwrap_or(false),
                 0,
             )
         };
 
-    let mut updated_count = 0usize;
+    let mut updated_ids: Vec<Uuid> = Vec::with_capacity(affected_ids.len());
     let mut apply_updates = |m: &mut Meeting| {
         for seg in &mut m.segments {
             if affected_ids.contains(&seg.id) {
@@ -417,9 +645,15 @@ pub async fn assign_segment_speaker(
                 seg.speaker_profile_id = profile_id.clone();
                 seg.speaker_color = Some(final_color.clone());
                 seg.is_self = final_self;
-                updated_count += 1;
+                updated_ids.push(seg.id);
             }
         }
+    };
+
+    let emit_cluster_id = if apply_to_cluster {
+        cluster_id.clone()
+    } else {
+        None
     };
 
     if is_live {
@@ -428,10 +662,21 @@ pub async fn assign_segment_speaker(
                 let mut m = handle.meeting.write();
                 apply_updates(&mut m);
             }
-            let snap = handle.meeting.read().clone();
-            state.emit("meeting:update", snap);
+            handle.mark_dirty();
+            state.emit_live(
+                "segment:speaker_updated",
+                json!({
+                    "segment_ids": updated_ids,
+                    "speaker": final_name,
+                    "speaker_profile_id": profile_id,
+                    "speaker_cluster_id": emit_cluster_id,
+                    "speaker_color": final_color,
+                    "speaker_confidence": Option::<f32>::None,
+                    "is_self": final_self,
+                }),
+            );
         }
-    } else {
+    } else if let Some(mut meeting) = historical_meeting.take() {
         apply_updates(&mut meeting);
         let dir = state.meetings_dir();
         let to_save = meeting.clone();
@@ -439,7 +684,19 @@ pub async fn assign_segment_speaker(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        state.emit("meeting:update", meeting);
+        state.emit_main(
+            "segment:speaker_updated",
+            json!({
+                "segment_ids": updated_ids,
+                "speaker": final_name,
+                "speaker_profile_id": profile_id,
+                "speaker_cluster_id": emit_cluster_id,
+                "speaker_color": final_color,
+                "speaker_confidence": Option::<f32>::None,
+                "is_self": final_self,
+            }),
+        );
+        state.emit_main("meeting:update", meeting);
     }
 
     Ok(AssignSpeakerResult {
@@ -448,7 +705,7 @@ pub async fn assign_segment_speaker(
         color: final_color,
         is_self: final_self,
         learned_samples,
-        updated_count,
+        updated_count: updated_ids.len(),
     })
 }
 
@@ -496,8 +753,9 @@ pub async fn set_meeting_notes(
         let live_id = handle.meeting.read().id;
         if id.map(|i| i == live_id).unwrap_or(true) {
             handle.meeting.write().notes = notes;
+            handle.mark_dirty();
             let snap = handle.meeting.read().clone();
-            state.emit("meeting:update", snap);
+            state.emit_main("meeting:update", snap);
             return Ok(());
         }
     }
@@ -515,7 +773,7 @@ pub async fn set_meeting_notes(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
-    .map(|m| state_clone.emit("meeting:update", m))
+    .map(|m| state_clone.emit_main("meeting:update", m))
 }
 
 #[tauri::command]
@@ -533,8 +791,9 @@ pub async fn set_meeting_tags(
         let live_id = handle.meeting.read().id;
         if id.map(|i| i == live_id).unwrap_or(true) {
             handle.meeting.write().tags = tags;
+            handle.mark_dirty();
             let snap = handle.meeting.read().clone();
-            state.emit("meeting:update", snap);
+            state.emit_main("meeting:update", snap);
             return Ok(());
         }
     }
@@ -552,7 +811,7 @@ pub async fn set_meeting_tags(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
-    .map(|m| state_clone.emit("meeting:update", m))
+    .map(|m| state_clone.emit_main("meeting:update", m))
 }
 
 // ------- meetings -------
@@ -585,7 +844,10 @@ pub async fn start_meeting(
     let handle = Arc::new(MeetingHandle {
         meeting: Arc::new(RwLock::new(meeting.clone())),
         cancel: cancel.clone(),
-        paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        paused: Arc::new(AtomicBool::new(false)),
+        dirty: Arc::new(AtomicBool::new(true)),
+        finished: Arc::new(Notify::new()),
+        is_finished: Arc::new(AtomicBool::new(false)),
         control_tx: if stt_provider == "server" {
             Some(ctrl_tx)
         } else {
@@ -593,6 +855,20 @@ pub async fn start_meeting(
         },
     });
     state.set_current(handle.clone());
+
+    // Emit `meeting:started` BEFORE `server:status: waking` so Overlay resets cleanly first.
+    state.emit_live("meeting:started", meeting.clone());
+
+    if stt_provider == "server" {
+        let stt_preset = settings::read_stt_model();
+        state.emit_live(
+            "server:status",
+            json!({
+                "state": "waking",
+                "stt_preset": if stt_preset.is_empty() { None } else { Some(stt_preset) },
+            }),
+        );
+    }
 
     let app_state = state.inner().clone();
     tokio::spawn(async move {
@@ -612,15 +888,20 @@ pub async fn start_meeting(
 
         if let Err(err) = res {
             tracing::error!(?err, "meeting loop failed");
-            app_state.emit("error", json!({ "message": format!("meeting failed: {err}") }));
+            app_state.emit_main("error", json!({ "message": format!("meeting failed: {err}") }));
+            app_state.emit_live(
+                "server:status",
+                json!({ "state": "error", "detail": format!("{err}") }),
+            );
             handle.cancel.cancel();
             let final_meeting = handle.meeting.read().clone();
-            app_state.emit("meeting:stopped", final_meeting);
+            app_state.emit_live("meeting:stopped", final_meeting);
+            app_state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
             app_state.clear_current();
+            handle.signal_finished();
         }
     });
 
-    state.emit("meeting:started", meeting.clone());
     Ok(meeting)
 }
 
@@ -631,10 +912,15 @@ pub async fn stop_meeting(state: State<'_, Arc<AppState>>) -> Result<Meeting, St
     };
     if let Some(tx) = &handle.control_tx {
         let _ = tx.send(LiveSessionControl::Flush);
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let notified = handle.finished.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     handle.cancel.cancel();
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    if !handle.is_finished.load(Ordering::Acquire) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+    }
     let m = handle.meeting.read().clone();
     Ok(m)
 }
@@ -653,11 +939,10 @@ pub async fn set_paused(paused: bool, state: State<'_, Arc<AppState>>) -> Result
         if let Some(tx) = &handle.control_tx {
             let _ = tx.send(LiveSessionControl::Flush);
         }
+        state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
     }
-    handle
-        .paused
-        .store(paused, std::sync::atomic::Ordering::Relaxed);
-    state.emit("meeting:paused", json!({ "paused": paused }));
+    handle.paused.store(paused, Ordering::Relaxed);
+    state.emit_live("meeting:paused", json!({ "paused": paused }));
     Ok(paused)
 }
 
@@ -665,7 +950,7 @@ pub async fn set_paused(paused: bool, state: State<'_, Arc<AppState>>) -> Result
 pub async fn is_paused(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
     Ok(state
         .current()
-        .map(|h| h.paused.load(std::sync::atomic::Ordering::Relaxed))
+        .map(|h| h.paused.load(Ordering::Relaxed))
         .unwrap_or(false))
 }
 
@@ -681,8 +966,9 @@ pub async fn set_meeting_title(
         let mut m = handle.meeting.write();
         m.title = title;
     }
+    handle.mark_dirty();
     let snapshot = handle.meeting.read().clone();
-    state.emit("meeting:update", snapshot);
+    state.emit_main("meeting:update", snapshot);
     Ok(())
 }
 
@@ -810,7 +1096,10 @@ pub async fn export_raw_transcript_file(
     if text.trim().is_empty() {
         return Err("transcript is empty".into());
     }
-    let path = write_to_downloads(&meeting.title, "raw", &text)?;
+    let title = meeting.title;
+    let path = tokio::task::spawn_blocking(move || write_to_downloads(&title, "raw", &text))
+        .await
+        .map_err(|e| e.to_string())??;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -820,18 +1109,24 @@ pub async fn export_meeting_json(
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let meeting = load_meeting_for_export(id, &state).await?;
-    let bytes = serde_json::to_vec_pretty(&meeting).map_err(|e| e.to_string())?;
-    let home = std::env::var("HOME").map_err(|_| "HOME unset".to_string())?;
-    let downloads = std::path::PathBuf::from(home).join("Downloads");
-    std::fs::create_dir_all(&downloads).map_err(|e| format!("create downloads dir: {e}"))?;
-    let stem = safe_filename(&meeting.title);
-    let stem = if stem.is_empty() {
-        "meeting".to_string()
-    } else {
-        stem
-    };
-    let path = downloads.join(format!("{stem}-meeting.json"));
-    std::fs::write(&path, bytes).map_err(|e| format!("write {path:?}: {e}"))?;
+    let path = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+        let bytes = serde_json::to_vec_pretty(&meeting).map_err(|e| e.to_string())?;
+        let home = std::env::var("HOME").map_err(|_| "HOME unset".to_string())?;
+        let downloads = std::path::PathBuf::from(home).join("Downloads");
+        std::fs::create_dir_all(&downloads)
+            .map_err(|e| format!("create downloads dir: {e}"))?;
+        let stem = safe_filename(&meeting.title);
+        let stem = if stem.is_empty() {
+            "meeting".to_string()
+        } else {
+            stem
+        };
+        let path = downloads.join(format!("{stem}-meeting.json"));
+        std::fs::write(&path, bytes).map_err(|e| format!("write {path:?}: {e}"))?;
+        Ok(path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -841,8 +1136,8 @@ pub async fn export_cleaned_translated_transcript_file(
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
-    let llm = LlmClient::from_settings(an_key, settings::read_target_language());
     let target = settings::read_target_language();
+    let llm = LlmClient::from_settings(an_key, target.clone());
 
     let meeting = load_meeting_for_export(id, &state).await?;
     let formatted = meeting.formatted_transcript();
@@ -891,11 +1186,11 @@ pub async fn export_cleaned_translated_transcript_file(
         format!("{}\n{}\n", header.trim_end(), body)
     };
 
-    let path = write_to_downloads(
-        &meeting.title,
-        &format!("cleaned-{}", target.to_lowercase().replace(' ', "-")),
-        &out,
-    )?;
+    let title = meeting.title;
+    let suffix = format!("cleaned-{}", target.to_lowercase().replace(' ', "-"));
+    let path = tokio::task::spawn_blocking(move || write_to_downloads(&title, &suffix, &out))
+        .await
+        .map_err(|e| e.to_string())??;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -908,8 +1203,9 @@ pub async fn rename_meeting(
     if let Some(handle) = state.current() {
         if handle.meeting.read().id == id {
             handle.meeting.write().title = title.clone();
+            handle.mark_dirty();
             let snap = handle.meeting.read().clone();
-            state.emit("meeting:update", snap);
+            state.emit_main("meeting:update", snap);
             return Ok(());
         }
     }
@@ -1011,6 +1307,7 @@ pub async fn regenerate_summary(
             return Ok(());
         }
         let meeting = handle.meeting.clone();
+        let dirty = handle.dirty.clone();
         tokio::spawn(async move {
             match summarize_chunked(&llm, &transcript).await {
                 Ok((s, usage)) => {
@@ -1024,11 +1321,15 @@ pub async fn regenerate_summary(
                         m.cost.anthropic_output_tokens += usage.output_tokens;
                         m.cost.anthropic_cache_read_tokens += usage.cache_read_input_tokens;
                     }
+                    dirty.store(true, Ordering::Release);
                     emit_cost(&app_state, &meeting);
-                    app_state.emit("summary:update", json!({ "summary": s, "updated_at": now }));
+                    app_state.emit_main("summary:update", json!({ "summary": s, "updated_at": now }));
                 }
                 Err(err) => {
-                    app_state.emit("error", json!({ "message": format!("summary failed: {err}") }));
+                    app_state.emit_main(
+                        "error",
+                        json!({ "message": format!("summary failed: {err}") }),
+                    );
                 }
             }
         });
@@ -1041,10 +1342,15 @@ pub async fn regenerate_summary(
     let dir = state.meetings_dir();
     tokio::spawn(async move {
         let load_dir = dir.clone();
-        let m = match tokio::task::spawn_blocking(move || storage::load_meeting(&load_dir, meeting_id)).await {
+        let m = match tokio::task::spawn_blocking(move || storage::load_meeting(&load_dir, meeting_id))
+            .await
+        {
             Ok(Ok(m)) => m,
             other => {
-                app_state.emit("error", json!({ "message": format!("load failed: {other:?}") }));
+                app_state.emit_main(
+                    "error",
+                    json!({ "message": format!("load failed: {other:?}") }),
+                );
                 return;
             }
         };
@@ -1064,12 +1370,17 @@ pub async fn regenerate_summary(
                 updated.cost.anthropic_cache_read_tokens += usage.cache_read_input_tokens;
                 let save_dir = dir.clone();
                 let to_save = updated.clone();
-                let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&save_dir, &to_save)).await;
-                app_state.emit("summary:update", json!({ "summary": s, "updated_at": now }));
-                app_state.emit("meeting:update", updated);
+                let _ =
+                    tokio::task::spawn_blocking(move || storage::save_meeting(&save_dir, &to_save))
+                        .await;
+                app_state.emit_main("summary:update", json!({ "summary": s, "updated_at": now }));
+                app_state.emit_main("meeting:update", updated);
             }
             Err(err) => {
-                app_state.emit("error", json!({ "message": format!("summary failed: {err}") }));
+                app_state.emit_main(
+                    "error",
+                    json!({ "message": format!("summary failed: {err}") }),
+                );
             }
         }
     });
@@ -1089,22 +1400,23 @@ pub async fn ask_question(
     }
     let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
 
-    let meeting_arc: Arc<RwLock<Meeting>> = if let Some(id) = meeting_id {
-        if let Some(handle) = state.current().filter(|h| h.meeting.read().id == id) {
-            handle.meeting.clone()
+    let (meeting_arc, live_dirty): (Arc<RwLock<Meeting>>, Option<Arc<AtomicBool>>) =
+        if let Some(id) = meeting_id {
+            if let Some(handle) = state.current().filter(|h| h.meeting.read().id == id) {
+                (handle.meeting.clone(), Some(handle.dirty.clone()))
+            } else {
+                let dir = state.meetings_dir();
+                let m = tokio::task::spawn_blocking(move || storage::load_meeting(&dir, id))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (Arc::new(RwLock::new(m)), None)
+            }
+        } else if let Some(handle) = state.current() {
+            (handle.meeting.clone(), Some(handle.dirty.clone()))
         } else {
-            let dir = state.meetings_dir();
-            let m = tokio::task::spawn_blocking(move || storage::load_meeting(&dir, id))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            Arc::new(RwLock::new(m))
-        }
-    } else if let Some(handle) = state.current() {
-        handle.meeting.clone()
-    } else {
-        return Err("no current meeting and no meeting_id given".into());
-    };
+            return Err("no current meeting and no meeting_id given".into());
+        };
 
     let stream_id = Uuid::new_v4();
     let app_state = state.inner().clone();
@@ -1148,7 +1460,13 @@ pub async fn ask_question(
             at: Utc::now(),
         });
     }
-    app_state.emit("chat:user", json!({ "stream_id": stream_id, "question": question }));
+    if let Some(d) = &live_dirty {
+        d.store(true, Ordering::Release);
+    }
+    app_state.emit_main(
+        "chat:user",
+        json!({ "stream_id": stream_id, "question": question }),
+    );
 
     let q = question.clone();
     let meeting_for_save = meeting_arc.clone();
@@ -1156,24 +1474,49 @@ pub async fn ask_question(
     let app_for_task = app_state.clone();
     tokio::spawn(async move {
         let (tx, mut rx) = mpsc::channel::<ChatStreamEvent>(32);
-        let llm_task = tokio::spawn(async move { llm.chat_stream(&transcript, &history, &q, tx).await });
+        let llm_task =
+            tokio::spawn(async move { llm.chat_stream(&transcript, &history, &q, tx).await });
 
         let mut full = String::new();
+        let mut saw_error = false;
         while let Some(evt) = rx.recv().await {
             match evt {
                 ChatStreamEvent::Delta(d) => {
                     full.push_str(&d);
-                    app_for_task.emit("chat:delta", json!({ "stream_id": stream_id, "delta": d }));
+                    app_for_task.emit_main(
+                        "chat:delta",
+                        json!({ "stream_id": stream_id, "delta": d }),
+                    );
                 }
                 ChatStreamEvent::Done(text) => {
                     full = text;
                 }
                 ChatStreamEvent::Error(err) => {
-                    app_for_task.emit("chat:error", json!({ "stream_id": stream_id, "error": err }));
+                    saw_error = true;
+                    app_for_task.emit_main(
+                        "chat:error",
+                        json!({ "stream_id": stream_id, "error": err }),
+                    );
                 }
             }
         }
-        let _ = llm_task.await;
+        match llm_task.await {
+            Ok(Err(err)) if !saw_error => {
+                saw_error = true;
+                app_for_task.emit_main(
+                    "chat:error",
+                    json!({ "stream_id": stream_id, "error": err.to_string() }),
+                );
+            }
+            Err(join_err) if !saw_error => {
+                saw_error = true;
+                app_for_task.emit_main(
+                    "chat:error",
+                    json!({ "stream_id": stream_id, "error": join_err.to_string() }),
+                );
+            }
+            _ => {}
+        }
 
         if !full.is_empty() {
             {
@@ -1184,16 +1527,28 @@ pub async fn ask_question(
                     at: Utc::now(),
                 });
             }
+            if let Some(d) = &live_dirty {
+                d.store(true, Ordering::Release);
+            }
             let snap = meeting_for_save.read().clone();
-            let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir_for_save, &snap)).await;
-            app_for_task.emit("chat:done", json!({ "stream_id": stream_id, "answer": full }));
+            let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir_for_save, &snap))
+                .await;
+            app_for_task.emit_main(
+                "chat:done",
+                json!({ "stream_id": stream_id, "answer": full }),
+            );
+        } else if !saw_error {
+            app_for_task.emit_main(
+                "chat:done",
+                json!({ "stream_id": stream_id, "answer": "" }),
+            );
         }
     });
 
     Ok(AskHandle { stream_id })
 }
 
-// ------- meeting orchestrator: Private GPU Server (stereo + Whisper + WeSpeaker + Local LLM) -------
+// ------- meeting orchestrator: Private GPU Server (stereo + STT + WeSpeaker + Local LLM) -------
 
 async fn run_meeting_private_server(
     state: Arc<AppState>,
@@ -1204,14 +1559,16 @@ async fn run_meeting_private_server(
 ) -> Result<()> {
     let cancel = handle.cancel.clone();
     let meeting = handle.meeting.clone();
+    let dirty = handle.dirty.clone();
     let session_id = meeting.read().id.to_string();
     let (server_url, server_token) = settings::require_server()?;
 
     // 1. Stereo dual-channel audio capture (ch0 = Mic, ch1 = System Audio).
     let audio_rx = audio::start_capture(&state.app_handle, cancel.clone(), true, true).await?;
 
-    // 2. Broadcast audio + control messages so reconnects never restart the sidecar.
-    let (audio_bcast, _) = tokio::sync::broadcast::channel::<bytes::Bytes>(256);
+    // 2. Tight broadcast channel (~1.9s) so reconnects never restart the sidecar
+    //    and network stalls never accumulate multi-second stale audio backlog.
+    let (audio_bcast, _) = tokio::sync::broadcast::channel::<bytes::Bytes>(48);
     {
         let bcast = audio_bcast.clone();
         let fwd_cancel = cancel.clone();
@@ -1223,7 +1580,7 @@ async fn run_meeting_private_server(
                     _ = fwd_cancel.cancelled() => break,
                     chunk = rx.recv() => match chunk {
                         Some(bytes) => {
-                            if !paused.load(std::sync::atomic::Ordering::Relaxed) {
+                            if !paused.load(Ordering::Relaxed) {
                                 let _ = bcast.send(bytes);
                             }
                         }
@@ -1251,7 +1608,7 @@ async fn run_meeting_private_server(
         });
     }
 
-    // 3. Server WebSocket reconnect loop.
+    // 3. Server WebSocket reconnect loop with drop-oldest ~0.8s audio queue & backoff reset.
     let (srv_tx, mut srv_rx) = mpsc::channel::<ServerEvent>(256);
     let server_does_translation = llm_provider == "server";
     {
@@ -1278,17 +1635,27 @@ async fn run_meeting_private_server(
                     target_language: settings::read_target_language(),
                     translate: server_does_translation && settings::read_translate_enabled(),
                     keywords: settings::read_keywords(),
+                    stt_model: settings::read_stt_model(),
                 };
 
                 let mut a_rx = bcast_audio.subscribe();
-                let (a_tx, a_mpsc_rx) = mpsc::channel::<bytes::Bytes>(128);
+                // Tight ~0.8s queue (20 x 40ms frames): drop on congestion so live captions stay real-time.
+                let (a_tx, a_mpsc_rx) = mpsc::channel::<bytes::Bytes>(20);
                 let adapter_cancel = cancel_ws.clone();
                 let audio_fwd = tokio::spawn(async move {
                     loop {
                         tokio::select! {
                             _ = adapter_cancel.cancelled() => break,
                             r = a_rx.recv() => match r {
-                                Ok(b) => { if a_tx.send(b).await.is_err() { break; } }
+                                Ok(b) => {
+                                    match a_tx.try_send(b) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            // Drop oldest backlog pressure instead of lagging behind real-time.
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    }
+                                }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                                 Err(_) => break,
                             }
@@ -1305,7 +1672,6 @@ async fn run_meeting_private_server(
                             _ = ctrl_cancel.cancelled() => break,
                             r = c_rx.recv() => match r {
                                 Ok(mut msg) => {
-                                    // If user uses an external LLM (Anthropic/OpenAI), don't ask server to translate.
                                     if !server_does_translation {
                                         if let LiveSessionControl::UpdateConfig { ref mut translate, .. } = msg {
                                             *translate = Some(false);
@@ -1320,9 +1686,7 @@ async fn run_meeting_private_server(
                     }
                 });
 
-                let _ = srv_tx_loop
-                    .send(ServerEvent::Status(deepgram::DgStatus::Connected))
-                    .await;
+                let conn_started = Instant::now();
                 let res = private_server::run_ws(
                     cfg,
                     a_mpsc_rx,
@@ -1336,6 +1700,10 @@ async fn run_meeting_private_server(
 
                 if cancel_ws.is_cancelled() {
                     break;
+                }
+                // Reset reconnect backoff if connection stayed healthy for >= 5s.
+                if conn_started.elapsed() >= Duration::from_secs(5) {
+                    attempt = 0;
                 }
                 tracing::warn!(?res, attempt, "private server ws ended, reconnecting");
                 if let Err(err) = res {
@@ -1372,36 +1740,50 @@ async fn run_meeting_private_server(
 
     let mut save_timer = tokio::time::interval(Duration::from_secs(15));
     save_timer.tick().await;
+    let mut stt_ready_emitted = false;
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             evt = srv_rx.recv() => {
                 let Some(evt) = evt else { break };
-                handle_server_event(evt, &state, &meeting, &external_llm).await;
+                handle_server_event(
+                    evt,
+                    &state,
+                    &meeting,
+                    &dirty,
+                    &external_llm,
+                    &mut stt_ready_emitted,
+                )
+                .await;
             }
             _ = save_timer.tick() => {
-                let snap = meeting.read().clone();
-                let dir = state.meetings_dir();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(err) = storage::save_meeting(&dir, &snap) {
-                        tracing::warn!(?err, "save failed");
-                    }
-                });
+                if dirty.swap(false, Ordering::AcqRel) {
+                    let snap = meeting.read().clone();
+                    let dir = state.meetings_dir();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err) = storage::save_meeting(&dir, &snap) {
+                            tracing::warn!(?err, "save failed");
+                        }
+                    });
+                }
             }
         }
     }
 
-    // Final save.
+    // Final save & deterministic completion signal.
     {
         let mut m = meeting.write();
         m.ended_at = Some(Utc::now());
     }
     let snap = meeting.read().clone();
     let dir = state.meetings_dir();
-    let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir, &snap)).await;
-    state.emit("meeting:stopped", meeting.read().clone());
+    let save_snap = snap.clone();
+    let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir, &save_snap)).await;
+    state.emit_live("meeting:stopped", snap);
+    state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
     state.clear_current();
+    handle.signal_finished();
     Ok(())
 }
 
@@ -1409,24 +1791,75 @@ async fn handle_server_event(
     evt: ServerEvent,
     state: &Arc<AppState>,
     meeting: &Arc<RwLock<Meeting>>,
+    dirty: &Arc<AtomicBool>,
     external_llm: &Option<Arc<LlmClient>>,
+    stt_ready_emitted: &mut bool,
 ) {
     match evt {
         ServerEvent::Ready {
+            stt_preset,
             stt_model,
+            stt_loaded,
             llm_model,
             gpu,
             known_speakers,
         } => {
-            state.emit(
+            if stt_loaded {
+                *stt_ready_emitted = true;
+            }
+            state.emit_main(
                 "server:ready",
                 json!({
+                    "stt_preset": stt_preset,
                     "stt_model": stt_model,
+                    "stt_loaded": stt_loaded,
                     "llm_model": llm_model,
                     "gpu": gpu,
                     "known_speakers": known_speakers,
                 }),
             );
+            state.emit_live(
+                "server:status",
+                json!({
+                    "state": if stt_loaded { "ready" } else { "waking" },
+                    "stt_preset": if stt_preset.is_empty() { None } else { Some(&stt_preset) },
+                    "stt_model": if stt_model.is_empty() { None } else { Some(&stt_model) },
+                }),
+            );
+            if !stt_preset.is_empty() || !stt_model.is_empty() {
+                state.emit_both(
+                    "server:model",
+                    json!({ "preset": stt_preset, "model": stt_model }),
+                );
+            }
+        }
+        ServerEvent::SttStatus {
+            state: st,
+            stt_preset,
+            stt_model,
+            detail,
+        } => {
+            if st == "ready" {
+                *stt_ready_emitted = true;
+            }
+            state.emit_live(
+                "server:status",
+                json!({
+                    "state": st,
+                    "stt_preset": stt_preset,
+                    "stt_model": stt_model,
+                    "detail": detail,
+                }),
+            );
+            if st == "ready" && (stt_preset.is_some() || stt_model.is_some()) {
+                state.emit_both(
+                    "server:model",
+                    json!({
+                        "preset": stt_preset.unwrap_or_default(),
+                        "model": stt_model.unwrap_or_default(),
+                    }),
+                );
+            }
         }
         ServerEvent::Status(s) => {
             let label = match s {
@@ -1441,7 +1874,16 @@ async fn handle_server_event(
                 } => json!({ "status": label, "attempt": attempt, "retry_in_ms": retry_in_ms }),
                 _ => json!({ "status": label }),
             };
-            state.emit("dg:status", payload);
+            state.emit_main("dg:status", payload);
+            match s {
+                deepgram::DgStatus::Connected => {
+                    state.emit_live("server:status", json!({ "state": "connected" }));
+                }
+                deepgram::DgStatus::Reconnecting { .. } => {
+                    state.emit_live("server:status", json!({ "state": "reconnecting" }));
+                }
+                deepgram::DgStatus::Disconnected => {}
+            }
         }
         ServerEvent::Interim {
             segment_id,
@@ -1452,6 +1894,7 @@ async fn handle_server_event(
             speaker,
             speaker_color,
             is_self,
+            stt_ms,
         } => {
             let id = Uuid::parse_str(&segment_id).unwrap_or_else(|_| Uuid::new_v4());
             let seg = Segment {
@@ -1468,10 +1911,22 @@ async fn handle_server_event(
                 channel: Some(channel),
                 language,
                 is_self,
-                stable_text: if stable_text.is_empty() { None } else { Some(stable_text) },
+                stable_text: if stable_text.is_empty() {
+                    None
+                } else {
+                    Some(stable_text)
+                },
                 is_final: false,
             };
-            state.emit("segment:pending", seg);
+            state.emit_live("segment:pending", seg);
+            // Dismiss cold-wake banner on first live interim without spamming TopBar at 3Hz.
+            if !*stt_ready_emitted {
+                *stt_ready_emitted = true;
+                state.emit_live(
+                    "server:status",
+                    json!({ "state": "ready", "stt_ms": stt_ms }),
+                );
+            }
         }
         ServerEvent::Final {
             segment_id,
@@ -1486,6 +1941,7 @@ async fn handle_server_event(
             speaker_confidence,
             is_self,
             needs_translation,
+            stt_ms,
         } => {
             if text.trim().is_empty() {
                 return;
@@ -1527,11 +1983,26 @@ async fn handle_server_event(
                 let mut m = meeting.write();
                 m.segments.push(done.clone());
             }
-            state.emit("segment:upsert", done.clone());
+            dirty.store(true, Ordering::Release);
+            state.emit_live("segment:upsert", done.clone());
+
+            if stt_ms.is_some() || !*stt_ready_emitted {
+                *stt_ready_emitted = true;
+                state.emit_main(
+                    "server:status",
+                    json!({ "state": "ready", "stt_ms": stt_ms }),
+                );
+            }
 
             if will_translate_externally {
                 if let Some(llm) = external_llm {
-                    spawn_translate(state.clone(), meeting.clone(), llm.clone(), done);
+                    spawn_translate(
+                        state.clone(),
+                        meeting.clone(),
+                        dirty.clone(),
+                        llm.clone(),
+                        done,
+                    );
                 }
             }
         }
@@ -1543,11 +2014,13 @@ async fn handle_server_event(
             if let Ok(id) = Uuid::parse_str(&segment_id) {
                 if let Some(en) = &translation {
                     let mut m = meeting.write();
-                    if let Some(s) = m.segments.iter_mut().find(|s| s.id == id) {
+                    // Translation almost always arrives for one of the newest segments -> O(1) reverse find.
+                    if let Some(s) = m.segments.iter_mut().rev().find(|s| s.id == id) {
                         s.english = Some(en.clone());
+                        dirty.store(true, Ordering::Release);
                     }
                 }
-                state.emit(
+                state.emit_live(
                     "segment:translated",
                     json!({
                         "id": id,
@@ -1562,29 +2035,48 @@ async fn handle_server_event(
             speaker_profile_id,
             speaker,
             speaker_color,
+            speaker_confidence,
             is_self,
             segment_ids,
         } => {
-            let mut changed = false;
+            let id_set: HashSet<Uuid> = segment_ids
+                .iter()
+                .filter_map(|s| Uuid::parse_str(s).ok())
+                .collect();
+            let mut updated_ids: Vec<Uuid> = Vec::new();
             {
                 let mut m = meeting.write();
                 for seg in &mut m.segments {
-                    let id_str = seg.id.to_string();
                     if seg.speaker_cluster_id.as_deref() == Some(speaker_cluster_id.as_str())
-                        || segment_ids.contains(&id_str)
+                        || id_set.contains(&seg.id)
                     {
                         seg.speaker = Some(speaker.clone());
                         seg.speaker_profile_id = speaker_profile_id.clone();
                         seg.speaker_cluster_id = Some(speaker_cluster_id.clone());
                         seg.speaker_color = Some(speaker_color.clone());
+                        if let Some(conf) = speaker_confidence {
+                            seg.speaker_confidence = Some(conf);
+                        }
                         seg.is_self = is_self;
-                        changed = true;
+                        updated_ids.push(seg.id);
                     }
                 }
             }
-            if changed {
-                let snap = meeting.read().clone();
-                state.emit("meeting:update", snap);
+            if !updated_ids.is_empty() {
+                dirty.store(true, Ordering::Release);
+                // Emit lightweight delta instead of cloning and serializing the entire Meeting!
+                state.emit_live(
+                    "segment:speaker_updated",
+                    json!({
+                        "segment_ids": updated_ids,
+                        "speaker": speaker,
+                        "speaker_profile_id": speaker_profile_id,
+                        "speaker_cluster_id": speaker_cluster_id,
+                        "speaker_color": speaker_color,
+                        "speaker_confidence": speaker_confidence,
+                        "is_self": is_self,
+                    }),
+                );
             }
         }
         ServerEvent::Retract { segment_id } => {
@@ -1596,12 +2088,17 @@ async fn handle_server_event(
                     m.segments.len() != before
                 };
                 if removed {
-                    state.emit("segment:retract", json!({ "id": id }));
+                    dirty.store(true, Ordering::Release);
+                    state.emit_live("segment:retract", json!({ "id": id }));
                 }
             }
         }
         ServerEvent::Error(msg) => {
-            state.emit("error", json!({ "message": msg }));
+            state.emit_main("error", json!({ "message": msg }));
+            state.emit_live(
+                "server:status",
+                json!({ "state": "error", "detail": msg }),
+            );
         }
         ServerEvent::Closed => {
             tracing::info!("private server session closed");
@@ -1609,7 +2106,7 @@ async fn handle_server_event(
     }
 }
 
-// ------- meeting orchestrator: Deepgram cloud fallback (clean interim/final, no text-gluing bug!) -------
+// ------- meeting orchestrator: Deepgram cloud fallback -------
 
 async fn run_meeting_deepgram(
     state: Arc<AppState>,
@@ -1619,10 +2116,11 @@ async fn run_meeting_deepgram(
 ) -> Result<()> {
     let cancel = handle.cancel.clone();
     let meeting = handle.meeting.clone();
+    let dirty = handle.dirty.clone();
 
     let audio_rx = audio::start_capture(&state.app_handle, cancel.clone(), true, false).await?;
 
-    let (audio_bcast, _) = tokio::sync::broadcast::channel::<bytes::Bytes>(256);
+    let (audio_bcast, _) = tokio::sync::broadcast::channel::<bytes::Bytes>(48);
     {
         let bcast = audio_bcast.clone();
         let fwd_cancel = cancel.clone();
@@ -1634,7 +2132,7 @@ async fn run_meeting_deepgram(
                     _ = fwd_cancel.cancelled() => break,
                     chunk = rx.recv() => match chunk {
                         Some(bytes) => {
-                            if !paused.load(std::sync::atomic::Ordering::Relaxed) {
+                            if !paused.load(Ordering::Relaxed) {
                                 let _ = bcast.send(bytes);
                             }
                         }
@@ -1662,12 +2160,9 @@ async fn run_meeting_deepgram(
                 if cancel_dg.is_cancelled() {
                     break;
                 }
-                let _ = dg_tx_for_loop
-                    .send(DeepgramEvent::Status(deepgram::DgStatus::Connected))
-                    .await;
 
                 let mut bcast_rx = bcast.subscribe();
-                let (audio_mpsc_tx, audio_mpsc_rx) = mpsc::channel::<bytes::Bytes>(128);
+                let (audio_mpsc_tx, audio_mpsc_rx) = mpsc::channel::<bytes::Bytes>(20);
                 let adapter_cancel = cancel_dg.clone();
                 let fwd = tokio::spawn(async move {
                     loop {
@@ -1675,7 +2170,11 @@ async fn run_meeting_deepgram(
                             _ = adapter_cancel.cancelled() => break,
                             r = bcast_rx.recv() => match r {
                                 Ok(bytes) => {
-                                    if audio_mpsc_tx.send(bytes).await.is_err() { break; }
+                                    match audio_mpsc_tx.try_send(bytes) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    }
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                                 Err(_) => break,
@@ -1684,6 +2183,7 @@ async fn run_meeting_deepgram(
                     }
                 });
 
+                let conn_started = Instant::now();
                 let res = deepgram::run(
                     cfg_template.clone(),
                     audio_mpsc_rx,
@@ -1695,6 +2195,9 @@ async fn run_meeting_deepgram(
 
                 if cancel_dg.is_cancelled() {
                     break;
+                }
+                if conn_started.elapsed() >= Duration::from_secs(5) {
+                    attempt = 0;
                 }
                 tracing::warn!(?res, attempt, "deepgram session ended, retrying");
 
@@ -1733,16 +2236,18 @@ async fn run_meeting_deepgram(
             _ = cancel.cancelled() => break,
             evt = dg_rx.recv() => {
                 let Some(evt) = evt else { break };
-                handle_dg_event(evt, &mut pending_id, &state, &meeting, &llm).await;
+                handle_dg_event(evt, &mut pending_id, &state, &meeting, &dirty, &llm).await;
             }
             _ = save_timer.tick() => {
-                let snap = meeting.read().clone();
-                let dir = state.meetings_dir();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(err) = storage::save_meeting(&dir, &snap) {
-                        tracing::warn!(?err, "save failed");
-                    }
-                });
+                if dirty.swap(false, Ordering::AcqRel) {
+                    let snap = meeting.read().clone();
+                    let dir = state.meetings_dir();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err) = storage::save_meeting(&dir, &snap) {
+                            tracing::warn!(?err, "save failed");
+                        }
+                    });
+                }
             }
         }
     }
@@ -1753,9 +2258,12 @@ async fn run_meeting_deepgram(
     }
     let snap = meeting.read().clone();
     let dir = state.meetings_dir();
-    let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir, &snap)).await;
-    state.emit("meeting:stopped", meeting.read().clone());
+    let save_snap = snap.clone();
+    let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir, &save_snap)).await;
+    state.emit_live("meeting:stopped", snap);
+    state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
     state.clear_current();
+    handle.signal_finished();
     Ok(())
 }
 
@@ -1789,6 +2297,7 @@ async fn handle_dg_event(
     pending: &mut Option<(Uuid, DateTime<Utc>, String)>,
     state: &Arc<AppState>,
     meeting: &Arc<RwLock<Meeting>>,
+    dirty: &Arc<AtomicBool>,
     llm: &Arc<LlmClient>,
 ) {
     match evt {
@@ -1797,6 +2306,9 @@ async fn handle_dg_event(
             {
                 let mut m = meeting.write();
                 m.cost.deepgram_audio_secs += seconds;
+            }
+            if bytes_since_last > 0 {
+                dirty.store(true, Ordering::Release);
             }
             emit_cost(state, meeting);
         }
@@ -1813,14 +2325,14 @@ async fn handle_dg_event(
                 } => json!({ "status": label, "attempt": attempt, "retry_in_ms": retry_in_ms }),
                 _ => json!({ "status": label }),
             };
-            state.emit("dg:status", payload);
+            state.emit_main("dg:status", payload);
         }
         DeepgramEvent::Interim { text, .. } => {
             if text.trim().is_empty() {
                 return;
             }
-            let (id, started_at, last_text) = pending
-                .get_or_insert_with(|| (Uuid::new_v4(), Utc::now(), String::new()));
+            let (id, started_at, last_text) =
+                pending.get_or_insert_with(|| (Uuid::new_v4(), Utc::now(), String::new()));
             *last_text = text.clone();
             let seg = Segment {
                 id: *id,
@@ -1833,13 +2345,13 @@ async fn handle_dg_event(
                 speaker_cluster_id: None,
                 speaker_color: None,
                 speaker_confidence: None,
-                channel: None,
+                channel: Some("sys".to_string()),
                 language: None,
                 is_self: false,
                 stable_text: None,
                 is_final: false,
             };
-            state.emit("segment:pending", seg);
+            state.emit_live("segment:pending", seg);
         }
         DeepgramEvent::Final { text, language, .. } => {
             let trimmed = text.trim().to_string();
@@ -1864,7 +2376,7 @@ async fn handle_dg_event(
                 speaker_cluster_id: None,
                 speaker_color: None,
                 speaker_confidence: None,
-                channel: None,
+                channel: Some("sys".to_string()),
                 language,
                 is_self: false,
                 stable_text: None,
@@ -1874,9 +2386,16 @@ async fn handle_dg_event(
                 let mut m = meeting.write();
                 m.segments.push(done.clone());
             }
-            state.emit("segment:upsert", done.clone());
+            dirty.store(true, Ordering::Release);
+            state.emit_live("segment:upsert", done.clone());
             if !skip_translate {
-                spawn_translate(state.clone(), meeting.clone(), llm.clone(), done);
+                spawn_translate(
+                    state.clone(),
+                    meeting.clone(),
+                    dirty.clone(),
+                    llm.clone(),
+                    done,
+                );
             }
         }
         DeepgramEvent::UtteranceEnd => {
@@ -1895,7 +2414,7 @@ async fn handle_dg_event(
                         speaker_cluster_id: None,
                         speaker_color: None,
                         speaker_confidence: None,
-                        channel: None,
+                        channel: Some("sys".to_string()),
                         language: None,
                         is_self: false,
                         stable_text: None,
@@ -1905,15 +2424,22 @@ async fn handle_dg_event(
                         let mut m = meeting.write();
                         m.segments.push(done.clone());
                     }
-                    state.emit("segment:upsert", done.clone());
+                    dirty.store(true, Ordering::Release);
+                    state.emit_live("segment:upsert", done.clone());
                     if translate_on {
-                        spawn_translate(state.clone(), meeting.clone(), llm.clone(), done);
+                        spawn_translate(
+                            state.clone(),
+                            meeting.clone(),
+                            dirty.clone(),
+                            llm.clone(),
+                            done,
+                        );
                     }
                 }
             }
         }
         DeepgramEvent::Error(msg) => {
-            state.emit("error", json!({ "message": msg }));
+            state.emit_main("error", json!({ "message": msg }));
         }
         DeepgramEvent::Closed => {
             tracing::info!("deepgram session closed");
@@ -1924,6 +2450,7 @@ async fn handle_dg_event(
 fn spawn_translate(
     state: Arc<AppState>,
     meeting: Arc<RwLock<Meeting>>,
+    dirty: Arc<AtomicBool>,
     llm: Arc<LlmClient>,
     seg: Segment,
 ) {
@@ -1933,7 +2460,7 @@ fn spawn_translate(
                 let en = en.trim().to_string();
                 {
                     let mut m = meeting.write();
-                    if let Some(s) = m.segments.iter_mut().find(|s| s.id == seg.id) {
+                    if let Some(s) = m.segments.iter_mut().rev().find(|s| s.id == seg.id) {
                         s.english = Some(en.clone());
                     }
                     m.cost.anthropic_input_tokens +=
@@ -1941,12 +2468,13 @@ fn spawn_translate(
                     m.cost.anthropic_output_tokens += usage.output_tokens;
                     m.cost.anthropic_cache_read_tokens += usage.cache_read_input_tokens;
                 }
+                dirty.store(true, Ordering::Release);
                 emit_cost(&state, &meeting);
-                state.emit("segment:translated", json!({ "id": seg.id, "english": en }));
+                state.emit_live("segment:translated", json!({ "id": seg.id, "english": en }));
             }
             Err(err) => {
                 tracing::warn!(?err, "translate failed");
-                state.emit(
+                state.emit_live(
                     "segment:translated",
                     json!({
                         "id": seg.id,
@@ -2001,7 +2529,7 @@ async fn summarize_chunked(
 
 fn emit_cost(state: &Arc<AppState>, meeting: &Arc<RwLock<Meeting>>) {
     let cost = meeting.read().cost.clone();
-    state.emit("cost:update", cost);
+    state.emit_main("cost:update", cost);
 }
 
 fn default_title() -> String {

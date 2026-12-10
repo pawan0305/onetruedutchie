@@ -7,11 +7,17 @@ import type {
   Meeting,
   MeetingCost,
   MeetingSummaryRow,
+  OverlayHydratePayload,
   Segment,
+  SegmentSpeakerUpdatedPayload,
   ServerHealth,
+  ServerModelPayload,
   ServerReadyPayload,
+  ServerStatusPayload,
   SettingsView,
   SpeakerProfile,
+  SttModelsResponse,
+  SttModelSwitchResult,
 } from "./types";
 
 export const api = {
@@ -34,6 +40,10 @@ export const api = {
     }),
   checkServerHealth: (serverUrl?: string, serverToken?: string) =>
     invoke<ServerHealth>("check_server_health", { serverUrl, serverToken }),
+  listServerSttModels: () =>
+    invoke<SttModelsResponse>("list_server_stt_models"),
+  setSttModel: (preset: string) =>
+    invoke<SttModelSwitchResult>("set_stt_model", { preset }),
   unloadServerGpu: () => invoke<ServerHealth>("unload_server_gpu"),
   setTranslateEnabled: (enabled: boolean) =>
     invoke<SettingsView>("set_translate_enabled", { enabled }),
@@ -43,6 +53,9 @@ export const api = {
     invoke<SettingsView>("set_overlay_font_size", { size }),
   setOverlayLocked: (locked: boolean) =>
     invoke<SettingsView>("set_overlay_locked", { locked }),
+  resizeOverlay: (width: number, height: number) =>
+    invoke<void>("resize_overlay", { width, height }),
+  resetOverlayPosition: () => invoke<void>("reset_overlay_position"),
   setVocab: (words: string[]) => invoke<SettingsView>("set_vocab", { words }),
   setTargetLanguage: (language: string) =>
     invoke<SettingsView>("set_target_language", { language }),
@@ -156,6 +169,7 @@ export type EventHandlers = {
   "segment:upsert": Segment;
   "segment:translated": { id: string; english: string | null; error?: string };
   "segment:retract": { id: string };
+  "segment:speaker_updated": SegmentSpeakerUpdatedPayload;
   "summary:update": { summary: string; updated_at: string };
   "chat:user": { stream_id: string; question: string };
   "chat:delta": { stream_id: string; delta: string };
@@ -163,6 +177,12 @@ export type EventHandlers = {
   "chat:error": { stream_id: string; error: string };
   "dg:status": DgStatusPayload;
   "server:ready": ServerReadyPayload;
+  "server:status": ServerStatusPayload;
+  "server:model": ServerModelPayload;
+  "overlay:mode": { mode: string };
+  "overlay:settings": { font_size: number; locked: boolean };
+  "overlay:target_language": { target_language: string };
+  "overlay:hydrate": OverlayHydratePayload;
   "audio:level": AudioLevel;
   "cost:update": MeetingCost;
   "meeting:paused": { paused: boolean };

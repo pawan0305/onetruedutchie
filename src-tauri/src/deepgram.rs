@@ -151,16 +151,23 @@ pub async fn run(
             .context("invalid api key")?,
     );
 
-    let (ws, _) = tokio_tungstenite::connect_async(req)
-        .await
-        .context("connecting to Deepgram")?;
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out connecting to Deepgram"))?
+    .context("connecting to Deepgram")?;
     tracing::info!("deepgram connected");
+    let _ = out.send(DeepgramEvent::Status(DgStatus::Connected)).await;
     let (mut sink, mut stream) = ws.split();
 
+    let conn_cancel = cancel.child_token();
+
     // Sender: forward audio frames to Deepgram, plus periodic KeepAlive.
-    let send_cancel = cancel.clone();
+    let send_cancel = conn_cancel.clone();
     let out_for_meta = out.clone();
-    let sender = tokio::spawn(async move {
+    let mut sender = tokio::spawn(async move {
         let mut keepalive = tokio::time::interval(Duration::from_secs(5));
         keepalive.tick().await; // skip immediate
         let mut total_bytes: u64 = 0;
@@ -172,10 +179,16 @@ pub async fn run(
                 _ = send_cancel.cancelled() => break,
                 _ = keepalive.tick() => {
                     let msg = Message::Text(r#"{"type":"KeepAlive"}"#.into());
-                    if sink.send(msg).await.is_err() { break; }
+                    if tokio::time::timeout(Duration::from_secs(5), sink.send(msg))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                    {
+                        break;
+                    }
                 }
                 _ = report.tick() => {
-                    tracing::info!(total_bytes, "deepgram audio sent");
+                    tracing::debug!(total_bytes, "deepgram audio sent");
                     // 16-bit mono 16 kHz = 32000 bytes/sec. Report seconds
                     // streamed since last tick so the Meeting can tally cost.
                     let _ = out_for_meta
@@ -187,7 +200,14 @@ pub async fn run(
                     Some(bytes) => {
                         total_bytes += bytes.len() as u64;
                         bytes_since_tick += bytes.len() as u64;
-                        if sink.send(Message::Binary(bytes.to_vec())).await.is_err() {
+                        if tokio::time::timeout(
+                            Duration::from_secs(5),
+                            sink.send(Message::Binary(bytes.to_vec())),
+                        )
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                        {
                             break;
                         }
                     }
@@ -199,13 +219,13 @@ pub async fn run(
                 }
             }
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), sink.close()).await;
     });
 
     // Receiver: parse JSON messages and emit DeepgramEvents.
-    let recv_cancel = cancel.clone();
+    let recv_cancel = conn_cancel.clone();
     let recv_out = out.clone();
-    let receiver = tokio::spawn(async move {
+    let mut receiver = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = recv_cancel.cancelled() => break,
@@ -241,7 +261,16 @@ pub async fn run(
         let _ = recv_out.send(DeepgramEvent::Closed).await;
     });
 
-    let _ = tokio::join!(sender, receiver);
+    tokio::select! {
+        _ = &mut sender => {
+            conn_cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_millis(500), receiver).await;
+        }
+        _ = &mut receiver => {
+            conn_cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_millis(500), sender).await;
+        }
+    }
     Ok(())
 }
 

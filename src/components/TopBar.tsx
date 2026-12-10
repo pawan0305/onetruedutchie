@@ -1,7 +1,8 @@
 import { memo, useEffect, useState } from "react";
+import { langShort } from "../lib/lang";
+import { shortModelLabel } from "../lib/models";
 import type {
   DgStatus,
-  Meeting,
   MeetingCost,
   ServerHealth,
   SettingsView,
@@ -9,11 +10,17 @@ import type {
 import { AudioMeter } from "./AudioMeter";
 
 interface Props {
-  meeting: Meeting | null;
+  meetingId: string | null;
+  meetingTitle: string | null;
+  meetingStartedAt: string | null;
   running: boolean;
+  starting: boolean;
   paused: boolean;
   settings: SettingsView | null;
   dgStatus: DgStatus;
+  serverState: string;
+  activeModel: string;
+  lastSttMs: number | null;
   serverHealth: ServerHealth | null;
   speakersCount: number;
   cost: MeetingCost | null;
@@ -75,11 +82,17 @@ const ElapsedClock = memo(function ElapsedClock({
 });
 
 export const TopBar = memo(function TopBar({
-  meeting,
+  meetingId,
+  meetingTitle,
+  meetingStartedAt,
   running,
+  starting,
   paused,
   settings,
   dgStatus,
+  serverState,
+  activeModel,
+  lastSttMs,
   serverHealth,
   speakersCount,
   cost,
@@ -99,22 +112,54 @@ export const TopBar = memo(function TopBar({
   const [editingTitle, setEditingTitle] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!running) setEditingTitle(null);
-  }, [running, meeting?.id]);
+    setEditingTitle(null);
+  }, [meetingId]);
 
   const ready = settings?.ready_to_start ?? false;
   const isPrivate = settings?.is_fully_private ?? false;
   const usingServer = settings?.stt_provider === "server";
   const audioMode = settings?.audio_mode === "room" ? "room" : "call";
-  const targetShort = (settings?.target_language || "EN")
-    .slice(0, 2)
-    .toUpperCase();
+  const targetShort = langShort(settings?.target_language, "EN");
+  const modelShort = shortModelLabel(activeModel);
 
   const isSleeping = serverHealth?.ok && serverHealth.gpu_state === "sleeping";
+  const isWaking =
+    running && (serverState === "waking" || serverState === "downloading");
+  const isReconnecting =
+    running && (dgStatus === "reconnecting" || serverState === "reconnecting");
+
+  const statusDotClass = (() => {
+    if (running) {
+      if (isWaking || isReconnecting) return "dg-status-reconnecting";
+      if (serverState === "error") return "dg-status-disconnected";
+      return `dg-status-${dgStatus === "disconnected" && serverState === "ready" ? "connected" : dgStatus}`;
+    }
+    if (serverHealth?.ok) return "dg-status-connected";
+    return isPrivate ? "dg-status-idle" : "dg-status-cloud";
+  })();
+
+  const pillLabel = (() => {
+    if (!isPrivate) return "Cloud API";
+    if (running) {
+      if (serverState === "downloading") return `Downloading ${modelShort}…`;
+      if (serverState === "waking") return `Waking GPU…`;
+      if (isReconnecting) return "Reconnecting…";
+      if (lastSttMs && lastSttMs > 0) return `${modelShort} · ${lastSttMs}ms`;
+      if (serverHealth?.ok) return `${modelShort} · ${serverHealth.latency_ms}ms`;
+      return modelShort;
+    }
+    if (serverHealth?.ok) {
+      return isSleeping
+        ? `GPU Idle · ${modelShort}`
+        : `${modelShort} · ${serverHealth.latency_ms}ms`;
+    }
+    return `Private · ${modelShort}`;
+  })();
+
   const serverTitle = serverHealth
-    ? `${serverHealth.gpu?.name || "Private GPU"} (${isSleeping ? "Sleeping · 0 MiB VRAM — wakes on Start" : `Active · ${serverHealth.gpu?.vram_used_mib ?? 0}/${serverHealth.gpu?.vram_total_mib ?? 0} MiB`}) · STT ${serverHealth.stt_model} · Voices ${serverHealth.speaker_model || "WeSpeaker"} · ${serverHealth.latency_ms}ms`
+    ? `${serverHealth.gpu?.name || "Private GPU"} (${isSleeping ? "Sleeping · 0 MiB VRAM — wakes on Start" : `Active · ${serverHealth.gpu?.vram_used_mib ?? 0}/${serverHealth.gpu?.vram_total_mib ?? 0} MiB`}) · STT ${serverHealth.stt_model} · Voices ${serverHealth.speaker_model || "WeSpeaker"} · ${serverHealth.latency_ms}ms — click to configure`
     : isPrivate
-      ? `Private GPU Server (${settings?.server_url || "configured"})`
+      ? `Private GPU Server (${settings?.server_url || "configured"}) — click to configure`
       : "Cloud API mode (click Settings to switch to Private GPU Server)";
 
   return (
@@ -122,9 +167,9 @@ export const TopBar = memo(function TopBar({
       <div className="topbar-left">
         <span className="brand" title="OneTrueDutchie v1.0">
           <span className="brand-dot" />
-          OneTrueDutchie
+          <span className="brand-name">OneTrueDutchie</span>
         </span>
-        {meeting ? (
+        {meetingId && meetingTitle !== null ? (
           editingTitle !== null ? (
             <input
               className="title-input"
@@ -132,7 +177,8 @@ export const TopBar = memo(function TopBar({
               autoFocus
               onChange={(e) => setEditingTitle(e.target.value)}
               onBlur={() => {
-                if (editingTitle.trim()) onRenameMeeting(editingTitle.trim());
+                const next = editingTitle.trim();
+                if (next && next !== meetingTitle) onRenameMeeting(next);
                 setEditingTitle(null);
               }}
               onKeyDown={(e) => {
@@ -143,14 +189,14 @@ export const TopBar = memo(function TopBar({
           ) : (
             <span
               className="title"
-              onClick={() => running && setEditingTitle(meeting.title)}
-              title={running ? "Click to rename meeting" : ""}
+              onClick={() => setEditingTitle(meetingTitle)}
+              title="Click to rename meeting"
             >
-              <span className="title-text">{meeting.title}</span>
+              <span className="title-text">{meetingTitle}</span>
               {running && !paused && <span className="rec-dot" title="Recording live" />}
-              {running && (
+              {running && meetingStartedAt && (
                 <ElapsedClock
-                  startedAt={meeting.started_at}
+                  startedAt={meetingStartedAt}
                   running={running}
                   paused={paused}
                 />
@@ -167,30 +213,12 @@ export const TopBar = memo(function TopBar({
         {running && <AudioMeter active={running && !paused} />}
 
         <button
-          className={`privacy-pill ${isPrivate ? "private" : "cloud"}`}
+          className={`privacy-pill ${isPrivate ? (isWaking ? "waking" : "private") : "cloud"}`}
           onClick={onOpenSettings}
           title={serverTitle}
         >
-          <span
-            className={`status-dot ${
-              running
-                ? `dg-status-${dgStatus}`
-                : serverHealth?.ok
-                  ? "dg-status-connected"
-                  : isPrivate
-                    ? "dg-status-idle"
-                    : "dg-status-cloud"
-            }`}
-          />
-          <span>
-            {isPrivate
-              ? serverHealth?.ok
-                ? isSleeping
-                  ? "Private GPU · Idle"
-                  : `Private GPU · ${serverHealth.latency_ms}ms`
-                : "Private GPU"
-              : "Cloud API"}
-          </span>
+          <span className={`status-dot ${statusDotClass}`} />
+          <span>{pillLabel}</span>
         </button>
 
         {!isPrivate &&
@@ -206,7 +234,7 @@ export const TopBar = memo(function TopBar({
 
         {!ready && (
           <button className="warn" onClick={onOpenSettings}>
-            ⚠ Configure server
+            ⚠ Configure
           </button>
         )}
 
@@ -312,10 +340,14 @@ export const TopBar = memo(function TopBar({
           <button
             className="primary"
             onClick={onStart}
-            disabled={!ready}
-            title={ready ? "Start live meeting (⌘⇧R)" : "Configure Private GPU Server or API keys first"}
+            disabled={!ready || starting}
+            title={
+              ready
+                ? "Start live meeting (⌘⇧R)"
+                : "Configure Private GPU Server or API keys first"
+            }
           >
-            ● Start
+            {starting ? "Starting…" : "● Start"}
           </button>
         )}
 

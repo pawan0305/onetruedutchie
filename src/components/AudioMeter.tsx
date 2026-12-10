@@ -23,32 +23,45 @@ export const AudioMeter = memo(function AudioMeter({ active, micOnly = false }: 
       return;
     }
 
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
     let raf = 0;
     let latestMic = 0;
     let latestSys = 0;
 
     const paint = () => {
       raf = 0;
+      if (cancelled) return;
       const m = Math.min(1, Math.sqrt(Math.max(0, latestMic)) * 1.45);
       const s = Math.min(1, Math.sqrt(Math.max(0, latestSys)) * 1.45);
       if (micBarRef.current) micBarRef.current.style.transform = `scaleX(${m.toFixed(3)})`;
       if (sysBarRef.current) sysBarRef.current.style.transform = `scaleX(${s.toFixed(3)})`;
     };
 
-    const unlistenP = on("audio:level", (lvl) => {
+    on("audio:level", (lvl) => {
+      if (cancelled) return;
       latestMic = lvl.mic;
       latestSys = lvl.sys;
       if (!raf) raf = window.requestAnimationFrame(paint);
-    });
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
 
     return () => {
+      cancelled = true;
       if (raf) window.cancelAnimationFrame(raf);
-      unlistenP.then((fn) => fn()).catch(() => {});
+      if (unlisten) unlisten();
     };
   }, [active]);
 
   return (
-    <div className={`vu-meters${micOnly ? " vu-single" : ""}`} title="Live audio input levels (Mic / System)">
+    <div
+      className={`vu-meters${micOnly ? " vu-single" : ""}`}
+      title="Live audio input levels (Mic / System)"
+    >
       <div className="vu-row">
         <span className="vu-label">M</span>
         <div className="vu-track">

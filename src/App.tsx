@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, on } from "./lib/tauri";
+import { langShort } from "./lib/lang";
 import type {
+  ChatMessage,
   DgStatus,
   Meeting,
   MeetingCost,
@@ -19,6 +21,15 @@ import { SettingsModal } from "./components/SettingsModal";
 import { SpeakersModal } from "./components/SpeakersModal";
 import { HistoryDrawer } from "./components/HistoryDrawer";
 import { Splitter } from "./components/Splitter";
+
+const EMPTY_SEGMENTS: Segment[] = [];
+const EMPTY_CHAT: ChatMessage[] = [];
+
+const DEFAULT_WIDTHS = {
+  transcript: 640,
+  summary: 360,
+  chat: 340,
+} as const;
 
 function usePersistedNumber(
   key: string,
@@ -74,41 +85,32 @@ function usePersistedBool(
   return [value, set];
 }
 
-function langShort(name: string | undefined, fallback: string): string {
-  if (!name) return fallback;
-  const map: Record<string, string> = {
-    multi: "AUTO",
-    auto: "AUTO",
-    nl: "NL",
-    "nl-BE": "NL",
-    en: "EN",
-    de: "DE",
-    fr: "FR",
-    es: "ES",
-    English: "EN",
-    Dutch: "NL",
-    German: "DE",
-    French: "FR",
-    Spanish: "ES",
-    Italian: "IT",
-    Portuguese: "PT",
-    Polish: "PL",
-    Russian: "RU",
-    Ukrainian: "UA",
-    Turkish: "TR",
-    Arabic: "AR",
-    Hindi: "HI",
-    Japanese: "JA",
-    Korean: "KO",
-  };
+function sameHealth(a: ServerHealth | null, b: ServerHealth | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
   return (
-    map[name] ||
-    name
-      .replace(/[^A-Za-z]/g, "")
-      .slice(0, 2)
-      .toUpperCase() ||
-    fallback
+    a.ok === b.ok &&
+    a.gpu_state === b.gpu_state &&
+    a.stt_loaded === b.stt_loaded &&
+    a.stt_loading === b.stt_loading &&
+    a.stt_preset === b.stt_preset &&
+    a.stt_model === b.stt_model &&
+    a.llm_loaded === b.llm_loaded &&
+    a.llm_model === b.llm_model &&
+    a.speakers_count === b.speakers_count &&
+    a.active_sessions === b.active_sessions &&
+    (a.gpu?.vram_used_mib ?? 0) === (b.gpu?.vram_used_mib ?? 0) &&
+    Math.abs((a.latency_ms ?? 0) - (b.latency_ms ?? 0)) < 12 &&
+    (a.available_stt_models?.length ?? 0) === (b.available_stt_models?.length ?? 0)
   );
+}
+
+/** Tail-first search — upserts & translations almost always hit the newest segments. */
+function findSegmentIndexFromEnd(segments: Segment[], id: string): number {
+  for (let i = segments.length - 1; i >= 0; i--) {
+    if (segments[i].id === id) return i;
+  }
+  return -1;
 }
 
 export function App() {
@@ -116,19 +118,22 @@ export function App() {
   const [serverHealth, setServerHealth] = useState<ServerHealth | null>(null);
   const [speakers, setSpeakers] = useState<SpeakerProfile[]>([]);
   const [meeting, setMeeting] = useState<Meeting | null>(null);
-  const [pending, setPending] = useState<Segment | null>(null);
   const [running, setRunning] = useState(false);
-  const [streamingChatId, setStreamingChatId] = useState<string | null>(null);
-  const [streamingChatText, setStreamingChatText] = useState("");
+  const [starting, setStarting] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showSpeakers, setShowSpeakers] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [history, setHistory] = useState<MeetingSummaryRow[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
   const [dgStatus, setDgStatus] = useState<DgStatus>("disconnected");
+  const [serverState, setServerState] = useState<string>("idle");
+  const [serverStatusDetail, setServerStatusDetail] = useState<string | null>(null);
+  const [lastSttMs, setLastSttMs] = useState<number | null>(null);
+  const [activeSttModel, setActiveSttModel] = useState<string>("");
   const [cost, setCost] = useState<MeetingCost | null>(null);
   const [paused, setPaused] = useState(false);
   const [searchTrigger, setSearchTrigger] = useState(0);
+  const [summaryErrorTick, setSummaryErrorTick] = useState(0);
 
   const [transcriptCollapsed, setTranscriptCollapsed] = usePersistedBool(
     "paneCollapsed.transcript",
@@ -151,13 +156,23 @@ export function App() {
   meetingRef.current = meeting;
   const runningRef = useRef(false);
   runningRef.current = running;
+  const startingRef = useRef(false);
+  startingRef.current = starting;
   const pausedRef = useRef(false);
   pausedRef.current = paused;
   const settingsRef = useRef<SettingsView | null>(null);
   settingsRef.current = settings;
+  const lastSttMsUpdateRef = useRef<number>(0);
 
   const pushError = useCallback((msg: string) => {
     setErrors((prev) => [...prev.slice(-3), msg]);
+  }, []);
+
+  const updateServerHealth = useCallback((next: ServerHealth | null) => {
+    setServerHealth((prev) => (sameHealth(prev, next) ? prev : next));
+    if (next?.stt_preset || next?.stt_model) {
+      setActiveSttModel(next.stt_preset || next.stt_model);
+    }
   }, []);
 
   const refreshSpeakers = useCallback(async () => {
@@ -176,6 +191,7 @@ export function App() {
         const s = await api.getSettings();
         setSettings(s);
         settingsRef.current = s;
+        if (s.stt_model) setActiveSttModel(s.stt_model);
         if (!s.ready_to_start) {
           setShowSettings(true);
         }
@@ -183,19 +199,21 @@ export function App() {
           api
             .checkServerHealth()
             .then((h) => {
-              setServerHealth(h);
+              updateServerHealth(h);
               api.listSpeakers().then(setSpeakers).catch(() => {});
             })
-            .catch(() => setServerHealth(null));
+            .catch(() => updateServerHealth(null));
         }
       } catch (err) {
         pushError(`load settings: ${err}`);
       }
       try {
-        const m = await api.currentMeeting();
+        const [m, isP] = await Promise.all([api.currentMeeting(), api.isPaused()]);
         if (m) {
           setMeeting(m);
           setRunning(true);
+          setPaused(!!isP);
+          setServerState("ready");
         }
       } catch (err) {
         pushError(`load current: ${err}`);
@@ -206,86 +224,173 @@ export function App() {
         pushError(`list meetings: ${err}`);
       }
     })();
-  }, [pushError]);
+  }, [pushError, updateServerHealth]);
 
-  // Periodic lightweight health probe when Private Server is configured.
+  // Periodic lightweight health probe — paused while document is hidden.
   useEffect(() => {
     if (!settings?.server_url) return;
     const probe = () => {
+      if (document.hidden) return;
       api
         .checkServerHealth()
-        .then(setServerHealth)
-        .catch(() => setServerHealth(null));
+        .then(updateServerHealth)
+        .catch(() => updateServerHealth(null));
     };
     const id = window.setInterval(probe, 30_000);
-    return () => window.clearInterval(id);
-  }, [settings?.server_url]);
+    const onVis = () => {
+      if (!document.hidden) probe();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [settings?.server_url, updateServerHealth]);
 
-  // Subscribe to backend events (notice: audio:level is NOT subscribed here —
-  // AudioMeter owns it directly so VU ticks never re-render App!).
+  // Subscribe to backend events.
+  // High-frequency streams (`audio:level`, `segment:pending`, `chat:delta`) are
+  // handled directly inside `AudioMeter`, `TranscriptPane`'s `LivePendingSection`,
+  // and `ChatPane` so they cause ZERO root `App` re-renders.
   useEffect(() => {
-    const unlisteners: Promise<() => void>[] = [];
-    unlisteners.push(
+    let cancelled = false;
+    const unlisteners: (() => void)[] = [];
+    const register = (p: Promise<() => void>) => {
+      p.then((fn) => {
+        if (cancelled) fn();
+        else unlisteners.push(fn);
+      }).catch(() => {});
+    };
+
+    register(
       on("meeting:started", (m) => {
         setMeeting(m);
         setRunning(true);
+        setStarting(false);
         setPaused(false);
-        setPending(null);
-        setStreamingChatId(null);
-        setStreamingChatText("");
         setCost(null);
+        setLastSttMs(null);
+        if (settingsRef.current?.stt_provider === "server") {
+          setServerState("waking");
+          setServerStatusDetail(null);
+        } else {
+          setServerState("ready");
+        }
       }),
+    );
+
+    register(
       on("meeting:stopped", (m) => {
         setMeeting(m);
         setRunning(false);
+        setStarting(false);
         setPaused(false);
-        setPending(null);
         setDgStatus("disconnected");
+        setServerState("idle");
+        setServerStatusDetail(null);
+        setLastSttMs(null);
         api.listMeetings().then(setHistory).catch(() => {});
+        if (settingsRef.current?.server_url) {
+          api.checkServerHealth().then(updateServerHealth).catch(() => {});
+        }
       }),
-      on("meeting:update", (m) => setMeeting(m)),
-      on("segment:pending", (seg) => setPending(seg)),
+    );
+
+    register(
+      on("meeting:update", (m) => {
+        setMeeting((prev) => (!prev || prev.id === m.id ? m : prev));
+      }),
+    );
+
+    register(
       on("segment:upsert", (seg) => {
-        setPending((cur) => (cur?.id === seg.id ? null : cur));
+        if (typeof seg.stt_ms === "number" && seg.stt_ms > 0) {
+          setLastSttMs(Math.round(seg.stt_ms));
+        }
+        setServerState((st) => (st === "waking" || st === "downloading" ? "ready" : st));
         setMeeting((prev) => {
           if (!prev) return prev;
-          const idx = prev.segments.findIndex((s) => s.id === seg.id);
-          const segments =
-            idx >= 0
-              ? prev.segments.map((s, i) => (i === idx ? seg : s))
-              : [...prev.segments, seg];
+          const idx = findSegmentIndexFromEnd(prev.segments, seg.id);
+          if (idx >= 0) {
+            const segments = prev.segments.slice();
+            segments[idx] = seg;
+            return { ...prev, segments };
+          }
+          return { ...prev, segments: [...prev.segments, seg] };
+        });
+      }),
+    );
+
+    register(
+      on("segment:translated", ({ id, english, error }) => {
+        if (error) pushError(error);
+        setMeeting((prev) => {
+          if (!prev) return prev;
+          const idx = findSegmentIndexFromEnd(prev.segments, id);
+          if (idx < 0) return prev;
+          const cur = prev.segments[idx];
+          const nextErr = !!error && !english;
+          if (cur.english === english && !!cur.translation_error === nextErr) {
+            return prev;
+          }
+          const segments = prev.segments.slice();
+          segments[idx] = { ...cur, english, translation_error: nextErr };
           return { ...prev, segments };
         });
       }),
-      on("segment:translated", ({ id, english, error }) => {
-        if (error) pushError(error);
-        setMeeting((prev) =>
-          prev
-            ? {
-                ...prev,
-                segments: prev.segments.map((s) =>
-                  s.id === id ? { ...s, english } : s,
-                ),
-              }
-            : prev,
-        );
-      }),
+    );
+
+    register(
       on("segment:retract", ({ id }) => {
-        setPending((cur) => (cur?.id === id ? null : cur));
-        setMeeting((prev) =>
-          prev
-            ? { ...prev, segments: prev.segments.filter((s) => s.id !== id) }
-            : prev,
-        );
+        setMeeting((prev) => {
+          if (!prev) return prev;
+          const idx = findSegmentIndexFromEnd(prev.segments, id);
+          if (idx < 0) return prev;
+          const segments = prev.segments.slice();
+          segments.splice(idx, 1);
+          return { ...prev, segments };
+        });
       }),
+    );
+
+    register(
+      on("segment:speaker_updated", (p) => {
+        const idSet = new Set(p.segment_ids);
+        setMeeting((prev) => {
+          if (!prev) return prev;
+          let changed = false;
+          const segments = prev.segments.map((s) => {
+            const matched =
+              idSet.size > 0
+                ? idSet.has(s.id)
+                : !!p.speaker_cluster_id &&
+                  s.speaker_cluster_id === p.speaker_cluster_id;
+            if (!matched) return s;
+            changed = true;
+            return {
+              ...s,
+              speaker: p.speaker,
+              speaker_profile_id: p.speaker_profile_id ?? s.speaker_profile_id,
+              speaker_cluster_id: p.speaker_cluster_id ?? s.speaker_cluster_id,
+              speaker_color: p.speaker_color ?? s.speaker_color,
+              speaker_confidence: p.speaker_confidence ?? s.speaker_confidence,
+              is_self: p.is_self,
+            };
+          });
+          return changed ? { ...prev, segments } : prev;
+        });
+      }),
+    );
+
+    register(
       on("summary:update", ({ summary, updated_at }) =>
         setMeeting((prev) =>
           prev ? { ...prev, summary, summary_updated_at: updated_at } : prev,
         ),
       ),
-      on("chat:user", ({ stream_id, question }) => {
-        setStreamingChatId(stream_id);
-        setStreamingChatText("");
+    );
+
+    register(
+      on("chat:user", ({ question }) => {
         setMeeting((prev) =>
           prev
             ? {
@@ -302,10 +407,11 @@ export function App() {
             : prev,
         );
       }),
-      on("chat:delta", ({ delta }) => {
-        setStreamingChatText((prev) => prev + delta);
-      }),
+    );
+
+    register(
       on("chat:done", ({ answer }) => {
+        if (!answer || !answer.trim()) return;
         setMeeting((prev) =>
           prev
             ? {
@@ -321,37 +427,146 @@ export function App() {
               }
             : prev,
         );
-        setStreamingChatId(null);
-        setStreamingChatText("");
       }),
-      on("chat:error", ({ error }) => {
-        pushError(`chat: ${error}`);
-        setStreamingChatId(null);
-        setStreamingChatText("");
-      }),
-      on("server:ready", () => {
-        setDgStatus("connected");
-        api.checkServerHealth().then(setServerHealth).catch(() => {});
-        refreshSpeakers();
-      }),
-      on("error", ({ message }) => pushError(message)),
-      on("dg:status", ({ status }) => setDgStatus(status)),
-      on("cost:update", (c) => setCost(c)),
-      on("meeting:paused", ({ paused }) => setPaused(paused)),
     );
 
+    register(
+      on("chat:error", ({ error }) => {
+        pushError(`chat: ${error}`);
+      }),
+    );
+
+    register(
+      on("server:ready", (payload) => {
+        setDgStatus("connected");
+        if (payload.stt_loaded !== false) {
+          setServerState("ready");
+          setServerStatusDetail(null);
+        }
+        if (payload.stt_preset || payload.stt_model) {
+          setActiveSttModel(payload.stt_preset || payload.stt_model);
+        }
+        api.checkServerHealth().then(updateServerHealth).catch(() => {});
+        refreshSpeakers();
+      }),
+    );
+
+    register(
+      on("server:status", (payload) => {
+        setServerState((prev) => {
+          // Don't prematurely clear waking/downloading on intermediate WS "connected" tick.
+          if (
+            payload.state === "connected" &&
+            (prev === "waking" || prev === "downloading")
+          ) {
+            return prev;
+          }
+          return payload.state === prev ? prev : payload.state;
+        });
+        if (payload.detail !== undefined) {
+          setServerStatusDetail(payload.detail ?? null);
+        } else if (payload.state === "ready") {
+          setServerStatusDetail(null);
+        }
+        if (payload.stt_preset || payload.stt_model) {
+          const nextModel = payload.stt_preset || payload.stt_model || "";
+          setActiveSttModel((prev) => (prev === nextModel ? prev : nextModel));
+        }
+        if (typeof payload.stt_ms === "number" && payload.stt_ms > 0) {
+          const now = Date.now();
+          if (now - lastSttMsUpdateRef.current >= 2000) {
+            lastSttMsUpdateRef.current = now;
+            const rounded = Math.round(payload.stt_ms);
+            setLastSttMs((prev) =>
+              prev !== null && Math.abs(prev - rounded) < 25 ? prev : rounded,
+            );
+          }
+        }
+        if (payload.state === "reconnecting") {
+          setDgStatus("reconnecting");
+        } else if (payload.state === "ready" || payload.state === "connected") {
+          setDgStatus("connected");
+        }
+      }),
+    );
+
+    register(
+      on("server:model", ({ preset, model }) => {
+        setActiveSttModel(preset || model);
+        setSettings((prev) => (prev ? { ...prev, stt_model: preset } : prev));
+        if (settingsRef.current?.server_url) {
+          api.checkServerHealth().then(updateServerHealth).catch(() => {});
+        }
+      }),
+    );
+
+    // Sync overlay toolbar changes (mode, font size, lock) back into main window state.
+    register(
+      on("overlay:mode", ({ mode }) => {
+        setSettings((prev) =>
+          prev && prev.overlay_mode !== mode ? { ...prev, overlay_mode: mode } : prev,
+        );
+      }),
+    );
+
+    register(
+      on("overlay:settings", ({ font_size, locked }) => {
+        setSettings((prev) => {
+          if (!prev) return prev;
+          const clamped = font_size
+            ? Math.max(12, Math.min(64, font_size))
+            : prev.overlay_font_size;
+          const nextLocked = typeof locked === "boolean" ? locked : prev.overlay_locked;
+          if (
+            prev.overlay_font_size === clamped &&
+            prev.overlay_locked === nextLocked
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            overlay_font_size: clamped,
+            overlay_locked: nextLocked,
+          };
+        });
+      }),
+    );
+
+    register(
+      on("error", ({ message }) => {
+        pushError(message);
+        if (message.toLowerCase().includes("summary")) {
+          setSummaryErrorTick((n) => n + 1);
+        }
+      }),
+    );
+
+    register(on("dg:status", ({ status }) => setDgStatus(status)));
+    register(on("cost:update", (c) => setCost(c)));
+    register(on("meeting:paused", ({ paused }) => setPaused(paused)));
+
     return () => {
-      unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {}));
+      cancelled = true;
+      unlisteners.forEach((fn) => fn());
     };
-  }, [pushError, refreshSpeakers]);
+  }, [pushError, refreshSpeakers, updateServerHealth]);
 
   const start = useCallback(async () => {
+    if (runningRef.current || startingRef.current) return;
+    setStarting(true);
+    if (settingsRef.current?.stt_provider === "server") {
+      setServerState("waking");
+      setServerStatusDetail(null);
+    }
     try {
       const m = await api.startMeeting();
-      setMeeting(m);
+      setMeeting((prev) => (prev?.id === m.id ? prev : m));
       setRunning(true);
     } catch (err) {
+      setServerState("idle");
       pushError(`start: ${err}`);
+    } finally {
+      setStarting(false);
     }
   }, [pushError]);
 
@@ -403,7 +618,7 @@ export function App() {
       } else if (e.shiftKey && key === "r") {
         e.preventDefault();
         if (runningRef.current) stop();
-        else if (settingsRef.current?.ready_to_start) start();
+        else if (settingsRef.current?.ready_to_start && !startingRef.current) start();
       } else if (e.shiftKey && key === "p" && runningRef.current) {
         e.preventDefault();
         togglePause();
@@ -422,6 +637,7 @@ export function App() {
         await api.askQuestion(q, meetingRef.current?.id);
       } catch (err) {
         pushError(`ask: ${err}`);
+        throw err;
       }
     },
     [pushError],
@@ -429,8 +645,16 @@ export function App() {
 
   const renameMeeting = useCallback(
     async (title: string) => {
+      const cur = meetingRef.current;
+      if (!cur) return;
       try {
-        await api.setMeetingTitle(title);
+        if (runningRef.current) {
+          await api.setMeetingTitle(title);
+        } else {
+          await api.renameMeeting(cur.id, title);
+          setMeeting((prev) => (prev && prev.id === cur.id ? { ...prev, title } : prev));
+          api.listMeetings().then(setHistory).catch(() => {});
+        }
       } catch (err) {
         pushError(`rename: ${err}`);
       }
@@ -443,16 +667,20 @@ export function App() {
       await api.regenerateSummary(meetingRef.current?.id);
     } catch (err) {
       pushError(`summary: ${err}`);
+      throw err;
     }
   }, [pushError]);
 
   const openMeeting = useCallback(
     async (id: string) => {
+      if (runningRef.current) {
+        pushError("Stop the active recording before opening a past meeting.");
+        return;
+      }
       try {
         const m = await api.loadMeeting(id);
         setMeeting(m);
         setRunning(false);
-        setPending(null);
         setShowHistory(false);
       } catch (err) {
         pushError(`load: ${err}`);
@@ -507,26 +735,263 @@ export function App() {
     }
   }, [pushError]);
 
+  // Stable modal/pane callbacks so React.memo holds across all child panes.
+  const openSettings = useCallback(() => setShowSettings(true), []);
+  const closeSettings = useCallback(() => setShowSettings(false), []);
+  const openSpeakers = useCallback(() => setShowSpeakers(true), []);
+  const closeSpeakers = useCallback(() => setShowSpeakers(false), []);
+  const openHistory = useCallback(() => setShowHistory(true), []);
+  const closeHistory = useCallback(() => setShowHistory(false), []);
+
+  const collapseTranscript = useCallback(
+    () => setTranscriptCollapsed(true),
+    [setTranscriptCollapsed],
+  );
+  const expandTranscript = useCallback(
+    () => setTranscriptCollapsed(false),
+    [setTranscriptCollapsed],
+  );
+  const collapseSummary = useCallback(
+    () => setSummaryCollapsed(true),
+    [setSummaryCollapsed],
+  );
+  const expandSummary = useCallback(
+    () => setSummaryCollapsed(false),
+    [setSummaryCollapsed],
+  );
+  const collapseChat = useCallback(
+    () => setChatCollapsed(true),
+    [setChatCollapsed],
+  );
+  const expandChat = useCallback(
+    () => setChatCollapsed(false),
+    [setChatCollapsed],
+  );
+  const collapseNotes = useCallback(
+    () => setNotesCollapsed(true),
+    [setNotesCollapsed],
+  );
+  const expandNotes = useCallback(
+    () => setNotesCollapsed(false),
+    [setNotesCollapsed],
+  );
+
+  const handleSettingsChanged = useCallback(
+    (s: SettingsView) => {
+      setSettings(s);
+      if (s.stt_model) setActiveSttModel(s.stt_model);
+      if (s.server_url) refreshSpeakers();
+    },
+    [refreshSpeakers],
+  );
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      setHistory(await api.listMeetings());
+    } catch (err) {
+      pushError(`history: ${err}`);
+    }
+  }, [pushError]);
+
+  const deleteHistoryMeeting = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteMeeting(id);
+        setHistory(await api.listMeetings());
+        setMeeting((prev) => (prev?.id === id ? null : prev));
+      } catch (err) {
+        pushError(`delete: ${err}`);
+      }
+    },
+    [pushError],
+  );
+
+  const renameHistoryMeeting = useCallback(
+    async (id: string, title: string) => {
+      try {
+        await api.renameMeeting(id, title);
+        setHistory(await api.listMeetings());
+        setMeeting((prev) => (prev?.id === id ? { ...prev, title } : prev));
+      } catch (err) {
+        pushError(`rename: ${err}`);
+      }
+    },
+    [pushError],
+  );
+
+  const mergeHistoryMeetings = useCallback(
+    async (source: string, target: string) => {
+      try {
+        await api.mergeMeetings(source, target);
+        setHistory(await api.listMeetings());
+        const cur = meetingRef.current;
+        if (cur) {
+          if (cur.id === source) {
+            setMeeting(null);
+          } else if (cur.id === target) {
+            try {
+              setMeeting(await api.loadMeeting(target));
+            } catch (err) {
+              pushError(`reload: ${err}`);
+            }
+          }
+        }
+      } catch (err) {
+        pushError(`merge: ${err}`);
+      }
+    },
+    [pushError],
+  );
+
   const sourceLabel = langShort(settings?.source_language, "SRC");
   const targetLabel = langShort(settings?.target_language, "EN");
+  const resolvedModel =
+    activeSttModel ||
+    settings?.stt_model ||
+    serverHealth?.stt_preset ||
+    serverHealth?.stt_model ||
+    "";
+  const hasMeeting = meeting !== null;
+  const hasTranscriptText = useMemo(
+    () => (meeting?.segments ?? EMPTY_SEGMENTS).some((s) => s.is_final && s.dutch.trim().length > 0),
+    [meeting?.segments],
+  );
+
+  const panes = useMemo<PaneSpec[]>(
+    () => [
+      {
+        id: "transcript",
+        title: "Transcript",
+        collapsed: transcriptCollapsed,
+        onExpand: expandTranscript,
+        content: (
+          <TranscriptPane
+            segments={meeting?.segments ?? EMPTY_SEGMENTS}
+            running={running}
+            meetingId={meeting?.id}
+            showEnglish={settings?.translate ?? true}
+            sourceLabel={sourceLabel}
+            targetLabel={targetLabel}
+            knownSpeakers={speakers}
+            searchTrigger={searchTrigger}
+            serverState={serverState}
+            serverStatusDetail={serverStatusDetail}
+            activeModel={resolvedModel}
+            onSpeakerAssigned={refreshSpeakers}
+            onError={pushError}
+            onCollapse={collapseTranscript}
+          />
+        ),
+      },
+      {
+        id: "summary",
+        title: "Summary",
+        collapsed: summaryCollapsed,
+        onExpand: expandSummary,
+        content: (
+          <SummaryPane
+            meetingId={meeting?.id}
+            summary={meeting?.summary ?? null}
+            updatedAt={meeting?.summary_updated_at ?? null}
+            hasTranscript={hasTranscriptText}
+            errorTick={summaryErrorTick}
+            onRegenerate={hasMeeting ? regenerateSummary : undefined}
+            onCollapse={collapseSummary}
+          />
+        ),
+      },
+      {
+        id: "chat",
+        title: "Ask Meeting",
+        collapsed: chatCollapsed,
+        onExpand: expandChat,
+        content: (
+          <ChatPane
+            meetingId={meeting?.id}
+            history={meeting?.chat ?? EMPTY_CHAT}
+            disabled={!hasMeeting}
+            onAsk={ask}
+            onCollapse={collapseChat}
+          />
+        ),
+      },
+      {
+        id: "notes",
+        title: "Notes",
+        collapsed: notesCollapsed,
+        onExpand: expandNotes,
+        content: (
+          <NotesPane
+            meetingId={meeting?.id}
+            notes={meeting?.notes ?? ""}
+            disabled={!hasMeeting}
+            onError={pushError}
+            onCollapse={collapseNotes}
+          />
+        ),
+      },
+    ],
+    [
+      transcriptCollapsed,
+      expandTranscript,
+      collapseTranscript,
+      summaryCollapsed,
+      expandSummary,
+      collapseSummary,
+      chatCollapsed,
+      expandChat,
+      collapseChat,
+      notesCollapsed,
+      expandNotes,
+      collapseNotes,
+      meeting?.id,
+      meeting?.segments,
+      meeting?.summary,
+      meeting?.summary_updated_at,
+      meeting?.chat,
+      meeting?.notes,
+      hasMeeting,
+      hasTranscriptText,
+      summaryErrorTick,
+      running,
+      settings?.translate,
+      sourceLabel,
+      targetLabel,
+      speakers,
+      searchTrigger,
+      serverState,
+      serverStatusDetail,
+      resolvedModel,
+      refreshSpeakers,
+      pushError,
+      regenerateSummary,
+      ask,
+    ],
+  );
 
   return (
     <div className="app">
       <TopBar
-        meeting={meeting}
+        meetingId={meeting?.id ?? null}
+        meetingTitle={meeting?.title ?? null}
+        meetingStartedAt={meeting?.started_at ?? null}
         running={running}
+        starting={starting}
         paused={paused}
         settings={settings}
         dgStatus={dgStatus}
+        serverState={serverState}
+        activeModel={resolvedModel}
+        lastSttMs={lastSttMs}
         serverHealth={serverHealth}
         speakersCount={speakers.length}
         cost={cost ?? meeting?.cost ?? null}
         onStart={start}
         onStop={stop}
         onTogglePause={togglePause}
-        onOpenSettings={() => setShowSettings(true)}
-        onOpenSpeakers={() => setShowSpeakers(true)}
-        onOpenHistory={() => setShowHistory(true)}
+        onOpenSettings={openSettings}
+        onOpenSpeakers={openSpeakers}
+        onOpenHistory={openHistory}
         onRenameMeeting={renameMeeting}
         onToggleTranslate={toggleTranslate}
         onToggleAudioMode={toggleAudioMode}
@@ -535,77 +1000,7 @@ export function App() {
         onToggleOverlayLocked={toggleOverlayLocked}
       />
 
-      <ResizableMain
-        panes={[
-          {
-            id: "transcript",
-            title: "Transcript",
-            collapsed: transcriptCollapsed,
-            onToggle: () => setTranscriptCollapsed(!transcriptCollapsed),
-            content: (
-              <TranscriptPane
-                segments={meeting?.segments ?? []}
-                pending={pending}
-                running={running}
-                meetingId={meeting?.id}
-                showEnglish={settings?.translate ?? true}
-                sourceLabel={sourceLabel}
-                targetLabel={targetLabel}
-                knownSpeakers={speakers}
-                searchTrigger={searchTrigger}
-                onSpeakerAssigned={refreshSpeakers}
-                onError={pushError}
-                onCollapse={() => setTranscriptCollapsed(true)}
-              />
-            ),
-          },
-          {
-            id: "summary",
-            title: "Summary",
-            collapsed: summaryCollapsed,
-            onToggle: () => setSummaryCollapsed(!summaryCollapsed),
-            content: (
-              <SummaryPane
-                summary={meeting?.summary ?? null}
-                updatedAt={meeting?.summary_updated_at ?? null}
-                onRegenerate={meeting ? regenerateSummary : undefined}
-                onCollapse={() => setSummaryCollapsed(true)}
-              />
-            ),
-          },
-          {
-            id: "chat",
-            title: "Ask Meeting",
-            collapsed: chatCollapsed,
-            onToggle: () => setChatCollapsed(!chatCollapsed),
-            content: (
-              <ChatPane
-                history={meeting?.chat ?? []}
-                streamingId={streamingChatId}
-                streamingText={streamingChatText}
-                disabled={!meeting}
-                onAsk={ask}
-                onCollapse={() => setChatCollapsed(true)}
-              />
-            ),
-          },
-          {
-            id: "notes",
-            title: "Notes",
-            collapsed: notesCollapsed,
-            onToggle: () => setNotesCollapsed(!notesCollapsed),
-            content: (
-              <NotesPane
-                meetingId={meeting?.id}
-                notes={meeting?.notes ?? ""}
-                disabled={!meeting}
-                onError={pushError}
-                onCollapse={() => setNotesCollapsed(true)}
-              />
-            ),
-          },
-        ]}
-      />
+      <ResizableMain panes={panes} />
 
       {errors.length > 0 && (
         <div className="errors">
@@ -622,13 +1017,11 @@ export function App() {
         <SettingsModal
           settings={settings}
           serverHealth={serverHealth}
-          onSettingsChanged={(s) => {
-            setSettings(s);
-            if (s.server_url) refreshSpeakers();
-          }}
-          onServerHealthChanged={setServerHealth}
+          meetingRunning={running}
+          onSettingsChanged={handleSettingsChanged}
+          onServerHealthChanged={updateServerHealth}
           onError={pushError}
-          onClose={() => setShowSettings(false)}
+          onClose={closeSettings}
         />
       )}
 
@@ -639,57 +1032,20 @@ export function App() {
           speakers={speakers}
           onSpeakersChanged={setSpeakers}
           onError={pushError}
-          onClose={() => setShowSpeakers(false)}
+          onClose={closeSpeakers}
         />
       )}
 
       {showHistory && (
         <HistoryDrawer
           rows={history}
+          meetingRunning={running}
           onOpen={openMeeting}
-          onClose={() => setShowHistory(false)}
-          onRefresh={async () => {
-            try {
-              setHistory(await api.listMeetings());
-            } catch (err) {
-              pushError(`history: ${err}`);
-            }
-          }}
-          onDelete={async (id) => {
-            try {
-              await api.deleteMeeting(id);
-              setHistory(await api.listMeetings());
-            } catch (err) {
-              pushError(`delete: ${err}`);
-            }
-          }}
-          onRename={async (id, title) => {
-            try {
-              await api.renameMeeting(id, title);
-              setHistory(await api.listMeetings());
-            } catch (err) {
-              pushError(`rename: ${err}`);
-            }
-          }}
-          onMerge={async (source, target) => {
-            try {
-              await api.mergeMeetings(source, target);
-              setHistory(await api.listMeetings());
-              if (meeting) {
-                if (meeting.id === source) {
-                  setMeeting(null);
-                } else if (meeting.id === target) {
-                  try {
-                    setMeeting(await api.loadMeeting(target));
-                  } catch (err) {
-                    pushError(`reload: ${err}`);
-                  }
-                }
-              }
-            } catch (err) {
-              pushError(`merge: ${err}`);
-            }
-          }}
+          onClose={closeHistory}
+          onRefresh={refreshHistory}
+          onDelete={deleteHistoryMeeting}
+          onRename={renameHistoryMeeting}
+          onMerge={mergeHistoryMeetings}
           onError={pushError}
         />
       )}
@@ -697,7 +1053,7 @@ export function App() {
   );
 }
 
-function CollapsedStrip({
+const CollapsedStrip = memo(function CollapsedStrip({
   title,
   onExpand,
 }: {
@@ -713,20 +1069,36 @@ function CollapsedStrip({
       <span className="pane-collapsed-label">▶ {title}</span>
     </button>
   );
-}
+});
 
 interface PaneSpec {
   id: "transcript" | "summary" | "chat" | "notes";
   title: string;
   content: React.ReactNode;
   collapsed: boolean;
-  onToggle: () => void;
+  onExpand: () => void;
 }
 
-function ResizableMain({ panes }: { panes: PaneSpec[] }) {
-  const [transcriptW, setTranscriptW] = usePersistedNumber("paneW.transcript", 640);
-  const [summaryW, setSummaryW] = usePersistedNumber("paneW.summary", 360);
-  const [chatW, setChatW] = usePersistedNumber("paneW.chat", 340);
+const ResizableMain = memo(function ResizableMain({ panes }: { panes: PaneSpec[] }) {
+  const [transcriptW, setTranscriptW] = usePersistedNumber(
+    "paneW.transcript",
+    DEFAULT_WIDTHS.transcript,
+  );
+  const [summaryW, setSummaryW] = usePersistedNumber(
+    "paneW.summary",
+    DEFAULT_WIDTHS.summary,
+  );
+  const [chatW, setChatW] = usePersistedNumber("paneW.chat", DEFAULT_WIDTHS.chat);
+
+  const resetTranscriptW = useCallback(
+    () => setTranscriptW(DEFAULT_WIDTHS.transcript),
+    [setTranscriptW],
+  );
+  const resetSummaryW = useCallback(
+    () => setSummaryW(DEFAULT_WIDTHS.summary),
+    [setSummaryW],
+  );
+  const resetChatW = useCallback(() => setChatW(DEFAULT_WIDTHS.chat), [setChatW]);
 
   const widths: Record<PaneSpec["id"], number> = {
     transcript: transcriptW,
@@ -738,28 +1110,40 @@ function ResizableMain({ panes }: { panes: PaneSpec[] }) {
     transcript: setTranscriptW,
     summary: setSummaryW,
     chat: setChatW,
-    notes: () => {},
+    notes: useCallback(() => {}, []),
   };
-  const refs = {
-    transcript: useRef<HTMLDivElement>(null),
-    summary: useRef<HTMLDivElement>(null),
-    chat: useRef<HTMLDivElement>(null),
-    notes: useRef<HTMLDivElement>(null),
+  const resetWidth: Record<PaneSpec["id"], (() => void) | undefined> = {
+    transcript: resetTranscriptW,
+    summary: resetSummaryW,
+    chat: resetChatW,
+    notes: undefined,
   };
 
-  const lastExpandedIdx = (() => {
-    for (let i = panes.length - 1; i >= 0; i--) {
-      if (!panes[i].collapsed) return i;
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const summaryRef = useRef<HTMLDivElement>(null);
+  const chatRef = useRef<HTMLDivElement>(null);
+  const notesRef = useRef<HTMLDivElement>(null);
+  const refs = {
+    transcript: transcriptRef,
+    summary: summaryRef,
+    chat: chatRef,
+    notes: notesRef,
+  };
+
+  let lastExpandedIdx = -1;
+  for (let i = panes.length - 1; i >= 0; i--) {
+    if (!panes[i].collapsed) {
+      lastExpandedIdx = i;
+      break;
     }
-    return -1;
-  })();
+  }
 
   return (
     <div className="main">
       {panes.map((p, i) => {
         if (p.collapsed) {
           return (
-            <CollapsedStrip key={p.id} title={p.title} onExpand={p.onToggle} />
+            <CollapsedStrip key={p.id} title={p.title} onExpand={p.onExpand} />
           );
         }
         const isLast = i === lastExpandedIdx;
@@ -769,7 +1153,8 @@ function ResizableMain({ panes }: { panes: PaneSpec[] }) {
           <React.Fragment key={p.id}>
             {leftSplitter && (
               <Splitter
-                onResize={(w) => setWidth[leftSplitter.id]?.(w)}
+                onResize={setWidth[leftSplitter.id]}
+                onReset={resetWidth[leftSplitter.id]}
                 leftPaneRef={refs[leftSplitter.id]}
               />
             )}
@@ -777,9 +1162,7 @@ function ResizableMain({ panes }: { panes: PaneSpec[] }) {
               ref={refs[p.id]}
               className="pane-wrap"
               style={
-                isLast
-                  ? { flex: "1 1 0" }
-                  : { flex: `0 0 ${widths[p.id]}px` }
+                isLast ? { flex: "1 1 0" } : { flex: `0 0 ${widths[p.id]}px` }
               }
             >
               {p.content}
@@ -789,4 +1172,4 @@ function ResizableMain({ panes }: { panes: PaneSpec[] }) {
       })}
     </div>
   );
-}
+});

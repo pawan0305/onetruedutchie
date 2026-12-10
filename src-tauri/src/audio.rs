@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{anyhow, Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 const READ_CHUNK: usize = 4096;
 
 /// Spawn the Swift `audio-capture` sidecar.
-/// - `stereo == true` → 16 kHz 2-channel interleaved Int16 LE PCM ([mic, sys, ...])
-/// - `stereo == false` → 16 kHz mono Int16 LE PCM (mixed mic + sys)
+/// - `stereo == true` → 16 kHz 2-channel interleaved Int16 LE PCM ([mic, sys, ...], 4 bytes/frame)
+/// - `stereo == false` → 16 kHz mono Int16 LE PCM (mixed mic + sys, 2 bytes/frame)
 pub async fn start_capture(
     app: &AppHandle,
     cancel: CancellationToken,
@@ -48,29 +48,48 @@ pub async fn start_capture(
         .ok_or_else(|| anyhow!("no stderr from sidecar"))?;
     let stdin = child.stdin.take();
 
-    let (tx, rx) = mpsc::channel::<Bytes>(128);
+    // Tight bounded channel (~1.2s max) so capture never builds large stale audio lag.
+    let (tx, rx) = mpsc::channel::<Bytes>(32);
 
-    // Pipe stderr -> tracing & audio:level events.
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(rest) = line.strip_prefix("META:level ") {
-                emit_level(&app_for_meta, rest);
-            } else if let Some(rest) = line.strip_prefix("ERR ") {
-                tracing::warn!(target: "audio_sidecar", "{}", rest);
-            } else if let Some(rest) = line.strip_prefix("LOG ") {
-                tracing::info!(target: "audio_sidecar", "{}", rest);
-            } else {
-                tracing::info!(target: "audio_sidecar", "{}", line);
+    // Pipe stderr -> tracing & main-only throttled audio:level events.
+    {
+        let meta_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            let mut level_state = LevelThrottle::default();
+            loop {
+                tokio::select! {
+                    _ = meta_cancel.cancelled() => break,
+                    line = reader.next_line() => match line {
+                        Ok(Some(line)) => {
+                            if let Some(rest) = line.strip_prefix("META:level ") {
+                                level_state.maybe_emit(&app_for_meta, rest);
+                            } else if let Some(rest) = line.strip_prefix("ERR ") {
+                                tracing::warn!(target: "audio_sidecar", "{}", rest);
+                            } else if let Some(rest) = line.strip_prefix("LOG ") {
+                                tracing::info!(target: "audio_sidecar", "{}", rest);
+                            } else {
+                                tracing::info!(target: "audio_sidecar", "{}", line);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
             }
-        }
-    });
+            // Reset VU meter to zero when sidecar stops.
+            let _ = app_for_meta.emit_to("main", "audio:level", serde_json::json!({ "mic": 0.0, "sys": 0.0 }));
+        });
+    }
 
-    // Pipe stdout (raw PCM) -> mpsc channel.
+    // Pipe stdout (raw PCM) -> mpsc channel, enforcing exact sample/frame alignment
+    // (4 bytes/frame stereo, 2 bytes/frame mono) so partial OS pipe reads can never
+    // split an Int16 sample or swap mic/sys channels.
     {
         let cancel = cancel.clone();
+        let frame_align = if stereo { 4usize } else { 2usize };
         tokio::spawn(async move {
             let mut buf = vec![0u8; READ_CHUNK];
+            let mut carry = BytesMut::with_capacity(READ_CHUNK + frame_align);
             let mut stdout = stdout;
             loop {
                 tokio::select! {
@@ -78,8 +97,13 @@ pub async fn start_capture(
                     res = stdout.read(&mut buf) => match res {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
-                                break;
+                            carry.extend_from_slice(&buf[..n]);
+                            let aligned_len = (carry.len() / frame_align) * frame_align;
+                            if aligned_len > 0 {
+                                let chunk = carry.split_to(aligned_len).freeze();
+                                if tx.send(chunk).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         Err(err) => {
@@ -97,7 +121,7 @@ pub async fn start_capture(
     tokio::spawn(async move {
         cancel.cancelled().await;
         drop(stdin);
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = child.start_kill();
         let _ = child.wait().await;
     });
@@ -134,9 +158,10 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
 
     let meta_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
+        let mut level_state = LevelThrottle::default();
         while let Ok(Some(line)) = reader.next_line().await {
             if let Some(rest) = line.strip_prefix("META:level ") {
-                emit_level(&app_for_meta, rest);
+                level_state.maybe_emit(&app_for_meta, rest);
             } else if let Some(rest) = line.strip_prefix("ERR ") {
                 tracing::warn!(target: "audio_enroll", "{}", rest);
             }
@@ -153,11 +178,13 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
     let _ = child.start_kill();
     let _ = child.wait().await;
     meta_task.abort();
-    let _ = app.emit("audio:level", serde_json::json!({ "mic": 0.0, "sys": 0.0 }));
+    let _ = app.emit_to("main", "audio:level", serde_json::json!({ "mic": 0.0, "sys": 0.0 }));
 
     match read_res {
         Ok(Ok(_)) if !pcm.is_empty() => Ok(pcm),
-        Ok(Ok(_)) => Err(anyhow!("Microphone produced no audio. Check macOS Microphone permission.")),
+        Ok(Ok(_)) => Err(anyhow!(
+            "Microphone produced no audio. Check macOS Microphone permission."
+        )),
         Ok(Err(e)) => Err(anyhow!("Failed reading mic audio: {e}")),
         Err(_) => {
             if !pcm.is_empty() {
@@ -169,17 +196,43 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
     }
 }
 
-fn emit_level(app: &AppHandle, rest: &str) {
-    let mut mic: f32 = 0.0;
-    let mut sys: f32 = 0.0;
-    for kv in rest.split_whitespace() {
-        if let Some(v) = kv.strip_prefix("mic=") {
-            mic = v.parse().unwrap_or(0.0);
-        } else if let Some(v) = kv.strip_prefix("sys=") {
-            sys = v.parse().unwrap_or(0.0);
+#[derive(Default)]
+struct LevelThrottle {
+    last_mic: f32,
+    last_sys: f32,
+    sent_zero: bool,
+}
+
+impl LevelThrottle {
+    fn maybe_emit(&mut self, app: &AppHandle, rest: &str) {
+        let mut mic: f32 = 0.0;
+        let mut sys: f32 = 0.0;
+        for kv in rest.split_whitespace() {
+            if let Some(v) = kv.strip_prefix("mic=") {
+                mic = v.parse().unwrap_or(0.0);
+            } else if let Some(v) = kv.strip_prefix("sys=") {
+                sys = v.parse().unwrap_or(0.0);
+            }
         }
+        let is_silent = mic < 0.002 && sys < 0.002;
+        if is_silent {
+            if self.sent_zero {
+                return;
+            }
+            self.last_mic = 0.0;
+            self.last_sys = 0.0;
+            self.sent_zero = true;
+            let _ = app.emit_to("main", "audio:level", serde_json::json!({ "mic": 0.0, "sys": 0.0 }));
+            return;
+        }
+        if (mic - self.last_mic).abs() < 0.004 && (sys - self.last_sys).abs() < 0.004 && !self.sent_zero {
+            return;
+        }
+        self.last_mic = mic;
+        self.last_sys = sys;
+        self.sent_zero = false;
+        let _ = app.emit_to("main", "audio:level", serde_json::json!({ "mic": mic, "sys": sys }));
     }
-    let _ = app.emit("audio:level", serde_json::json!({ "mic": mic, "sys": sys }));
 }
 
 fn resolve_sidecar(app: &AppHandle) -> Result<PathBuf> {

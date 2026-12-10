@@ -95,6 +95,7 @@ final class RingBufferInt16 {
     private let capacity: Int
     private var lastSample: Int16 = 0
     private var primed: Bool = false
+    private var emptyTicks: Int = 0
 
     init(capacity: Int = 16_000) {
         self.capacity = capacity
@@ -112,10 +113,11 @@ final class RingBufferInt16 {
             tail = 0
             count = capacity
             primed = true
+            emptyTicks = 0
             return
         }
-        // Keep max backlog tight (~240ms = 3840 samples) to avoid clock-drift latency.
-        let maxLatency = 3840
+        // Keep max backlog tight (~160ms = 2560 samples) to minimize latency & clock drift.
+        let maxLatency = 2560
         let overflow = (count + frames) - maxLatency
         if overflow > 0 {
             let drop = min(overflow, count)
@@ -127,20 +129,28 @@ final class RingBufferInt16 {
             tail = (tail + 1) % capacity
         }
         count += frames
-        if count >= 640 {
+        emptyTicks = 0
+        // Prime cleanly at 320 frames (20ms) instead of 640 so jitter never causes 40ms silence holes.
+        if count >= 320 {
             primed = true
         }
     }
 
     /// Pop up to `frames` samples into `dest`. If slightly short (transient jitter),
     /// applies a smooth 32-sample fade-out from the last valid sample instead of an
-    /// abrupt zero step that creates audible clicks/pops in STT.
+    /// abrupt zero step that creates audible clicks/pops in STT. Only drops out of
+    /// primed state after 3 consecutive fully-empty ticks (real stream interruption).
     func pop(into dest: inout [Int16], frames: Int) -> Int {
         guard primed && count > 0 else {
             for i in 0..<frames { dest[i] = 0 }
             lastSample = 0
+            emptyTicks += 1
+            if emptyTicks >= 3 {
+                primed = false
+            }
             return 0
         }
+        emptyTicks = 0
         let n = min(count, frames)
         for i in 0..<n {
             dest[i] = storage[head]
@@ -162,8 +172,6 @@ final class RingBufferInt16 {
                 dest[j] = 0
             }
             lastSample = 0
-            // Re-prime slightly if completely drained so jitter settles smoothly.
-            if count == 0 { primed = false }
         }
         return n
     }
@@ -178,6 +186,8 @@ final class Sink {
     private let micHPF = HighPassFilter()
     private var timer: DispatchSourceTimer?
     private var bytesSinceLog: Int = 0
+    private var micPushesSinceLog: Int = 0
+    private var sysPushesSinceLog: Int = 0
     private var lastLog: Date = Date()
     private var ticksSinceMeta: Int = 0
     private var smoothMicRms: Double = 0
@@ -200,13 +210,15 @@ final class Sink {
         self.timer = t
     }
 
-    func append(int16: UnsafePointer<Int16>, frames: Int, source: String) {
+    func append(int16: UnsafePointer<Int16>, frames: Int, isMic: Bool) {
         guard frames > 0 else { return }
         lock.lock()
-        if source == "mic" {
+        if isMic {
             micRing.push(int16, frames: frames)
+            micPushesSinceLog += 1
         } else {
             sysRing.push(int16, frames: frames)
+            sysPushesSinceLog += 1
         }
         lock.unlock()
     }
@@ -219,6 +231,8 @@ final class Sink {
         var sysDepth = 0
         var shouldLog = false
         var bytesForLog = 0
+        var micPushes = 0
+        var sysPushes = 0
 
         lock.lock()
         micCount = micRing.pop(into: &micScratch, frames: frames)
@@ -229,10 +243,14 @@ final class Sink {
         let outBytes = (stereoOutput && micOnlySecs == nil) ? (frames * 4) : (frames * 2)
         bytesSinceLog += outBytes
         let now = Date()
-        if now.timeIntervalSince(lastLog) >= 5.0 {
+        if now.timeIntervalSince(lastLog) >= 10.0 {
             shouldLog = true
             bytesForLog = bytesSinceLog
+            micPushes = micPushesSinceLog
+            sysPushes = sysPushesSinceLog
             bytesSinceLog = 0
+            micPushesSinceLog = 0
+            sysPushesSinceLog = 0
             lastLog = now
         }
         lock.unlock()
@@ -285,7 +303,7 @@ final class Sink {
         }
 
         if shouldLog {
-            logLine("stream (\(stereoOutput ? "stereo" : "mono")): \(bytesForLog) B/5s (backlog mic=\(micDepth) sys=\(sysDepth))")
+            logLine("stream (\(stereoOutput ? "stereo" : "mono")): \(bytesForLog) B/10s (cb mic=\(micPushes) sys=\(sysPushes) backlog mic=\(micDepth) sys=\(sysDepth))")
         }
     }
 }
@@ -300,35 +318,59 @@ func rms(_ samples: [Int16], count: Int) -> Double {
     return (acc / Double(count)).squareRoot()
 }
 
-// ---------- conversion helpers ----------
-func makeConverter(from: AVAudioFormat, to: AVAudioFormat) -> AVAudioConverter? {
-    let conv = AVAudioConverter(from: from, to: to)
-    conv?.sampleRateConverterQuality = .max
-    return conv
-}
+// ---------- reusable zero-allocation converter ----------
+final class StreamConverter {
+    private var converter: AVAudioConverter?
+    private var outBuffer: AVAudioPCMBuffer?
+    private var outCapacity: AVAudioFrameCount = 0
+    private let isMic: Bool
 
-func convertAndEmit(_ input: AVAudioPCMBuffer, converter: AVAudioConverter, source: String) {
-    guard input.frameLength > 0 else { return }
-    let ratio = mono16kFormat.sampleRate / input.format.sampleRate
-    let cap = AVAudioFrameCount(Double(input.frameLength) * ratio + 1024)
-    guard let out = AVAudioPCMBuffer(pcmFormat: mono16kFormat, frameCapacity: cap) else { return }
-    var fed = false
-    var error: NSError?
-    let status = converter.convert(to: out, error: &error) { _, statusPtr in
-        if fed {
-            statusPtr.pointee = .noDataNow
-            return nil
+    init(isMic: Bool) {
+        self.isMic = isMic
+    }
+
+    func reset() {
+        converter = nil
+    }
+
+    func convertAndEmit(_ input: AVAudioPCMBuffer) {
+        guard input.frameLength > 0 else { return }
+
+        // Rebuild converter whenever ANY format property changes (sampleRate, channelCount, commonFormat).
+        if converter == nil || !(converter!.inputFormat.isEqual(input.format)) {
+            let conv = AVAudioConverter(from: input.format, to: mono16kFormat)
+            conv?.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+            converter = conv
         }
-        fed = true
-        statusPtr.pointee = .haveData
-        return input
-    }
-    if status == .error {
-        if let error = error { errLine("convert error (\(source)): \(error)") }
-        return
-    }
-    if out.frameLength > 0, let p = out.int16ChannelData?[0] {
-        Sink.shared.append(int16: p, frames: Int(out.frameLength), source: source)
+        guard let conv = converter else { return }
+
+        let ratio = mono16kFormat.sampleRate / input.format.sampleRate
+        let needed = AVAudioFrameCount(Double(input.frameLength) * ratio + 512)
+        if outBuffer == nil || needed > outCapacity {
+            let newCap = max(needed, 2048)
+            outBuffer = AVAudioPCMBuffer(pcmFormat: mono16kFormat, frameCapacity: newCap)
+            outCapacity = newCap
+        }
+        guard let out = outBuffer else { return }
+        out.frameLength = 0
+
+        var fed = false
+        var error: NSError?
+        let status = conv.convert(to: out, error: &error) { _, statusPtr in
+            if fed {
+                statusPtr.pointee = .noDataNow
+                return nil
+            }
+            fed = true
+            statusPtr.pointee = .haveData
+            return input
+        }
+        if status == .error {
+            return
+        }
+        if out.frameLength > 0, let p = out.int16ChannelData?[0] {
+            Sink.shared.append(int16: p, frames: Int(out.frameLength), isMic: isMic)
+        }
     }
 }
 
@@ -354,7 +396,6 @@ func withPCMBuffer<R>(of sb: CMSampleBuffer, body: (AVAudioPCMBuffer?) -> R) -> 
         blockBufferOut: nil
     )
     guard status == noErr, sizeNeeded > 0 else {
-        errLine("CMSampleBuffer ABL sizeNeededOut failed: \(status)")
         return body(nil)
     }
 
@@ -374,7 +415,6 @@ func withPCMBuffer<R>(of sb: CMSampleBuffer, body: (AVAudioPCMBuffer?) -> R) -> 
         blockBufferOut: &blockBuffer
     )
     guard status == noErr, blockBuffer != nil else {
-        errLine("CMSampleBuffer ABL fetch failed: \(status)")
         return body(nil)
     }
 
@@ -384,17 +424,25 @@ func withPCMBuffer<R>(of sb: CMSampleBuffer, body: (AVAudioPCMBuffer?) -> R) -> 
     return result
 }
 
-// ---------- system audio (ScreenCaptureKit) ----------
+// ---------- system audio (ScreenCaptureKit with automatic error recovery) ----------
 final class SystemAudioCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     private var stream: SCStream?
-    private var converter: AVAudioConverter?
-    private var lastFormatRate: Double = 0
+    private let converter = StreamConverter(isMic: false)
+    private let noopVideo = NoopVideoSink()
     private let q = DispatchQueue(label: "sc.audio", qos: .userInteractive)
-    private let videoQ = DispatchQueue(label: "sc.video.noop")
-    private var sampleCount: Int = 0
-    private var lastLog: Date = Date()
+    private let videoQ = DispatchQueue(label: "sc.video.noop", qos: .background)
+    private let controlQ = DispatchQueue(label: "sc.control")
+    private var stopped = false
+    private var restartTask: Task<Void, Never>?
+    private var restartAttempts = 0
 
     func start() async throws {
+        stopped = false
+        restartAttempts = 0
+        try await startStreamOnce()
+    }
+
+    private func startStreamOnce() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: false
         )
@@ -412,22 +460,27 @@ final class SystemAudioCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         cfg.excludesCurrentProcessAudio = true
         cfg.sampleRate = 48_000
         cfg.channelCount = 1
-        cfg.width = 100
-        cfg.height = 100
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        cfg.queueDepth = 6
+        // Minimal 2x2 @ 0.1 FPS dummy video sink satisfies SCStream requirements with near-zero GPU cost.
+        cfg.width = 2
+        cfg.height = 2
+        cfg.minimumFrameInterval = CMTime(value: 10, timescale: 1)
+        cfg.queueDepth = 3
         cfg.showsCursor = false
 
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: q)
-        try s.addStreamOutput(NoopVideoSink(), type: .screen, sampleHandlerQueue: videoQ)
+        try s.addStreamOutput(noopVideo, type: .screen, sampleHandlerQueue: videoQ)
         try await s.startCapture()
         self.stream = s
         logLine("system-audio: capture started (48kHz -> 16kHz)")
     }
 
     func stop() async {
+        stopped = true
+        restartTask?.cancel()
+        restartTask = nil
         if let s = stream {
+            stream = nil
             try? await s.stopCapture()
         }
     }
@@ -435,25 +488,46 @@ final class SystemAudioCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer,
                 of type: SCStreamOutputType) {
         guard type == .audio, sb.isValid else { return }
-        sampleCount += 1
-        let now = Date()
-        if now.timeIntervalSince(lastLog) > 10.0 {
-            lastLog = now
-            logLine("sys audio: received \(sampleCount) sample buffers")
-        }
         withPCMBuffer(of: sb) { pcm in
             guard let pcm = pcm else { return }
-            if converter == nil || pcm.format.sampleRate != lastFormatRate {
-                converter = makeConverter(from: pcm.format, to: mono16kFormat)
-                lastFormatRate = pcm.format.sampleRate
-            }
-            guard let conv = converter else { return }
-            convertAndEmit(pcm, converter: conv, source: "sys")
+            converter.convertAndEmit(pcm)
         }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         errLine("system-audio stopped: \(error)")
+        controlQ.async { [weak self] in
+            guard let self = self, !self.stopped else { return }
+            self.restartTask?.cancel()
+            self.restartTask = Task { [weak self] in
+                await self?.recoverLoop()
+            }
+        }
+    }
+
+    private func recoverLoop() async {
+        let delays: [UInt64] = [500, 1_000, 2_000, 4_000, 8_000, 12_000]
+        for (idx, delayMs) in delays.enumerated() {
+            if stopped || Task.isCancelled { return }
+            logLine("system-audio: attempting recovery #\(idx + 1) in \(delayMs)ms")
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            if stopped || Task.isCancelled { return }
+            if let old = stream {
+                stream = nil
+                try? await old.stopCapture()
+            }
+            converter.reset()
+            do {
+                try await startStreamOnce()
+                restartAttempts = 0
+                logLine("system-audio: recovered cleanly after interruption")
+                return
+            } catch {
+                restartAttempts = idx + 1
+                errLine("system-audio recovery #\(idx + 1) failed: \(error)")
+            }
+        }
+        errLine("system-audio: recovery exhausted after \(delays.count) attempts")
     }
 }
 
@@ -462,14 +536,13 @@ final class NoopVideoSink: NSObject, SCStreamOutput {
                 of type: SCStreamOutputType) {}
 }
 
-// ---------- microphone (AVAudioEngine with automatic route-change recovery) ----------
+// ---------- microphone (AVAudioEngine with debounced route-change recovery) ----------
 final class MicCapture {
     private var engine = AVAudioEngine()
-    private var converter: AVAudioConverter?
-    private var tapCallCount: Int = 0
-    private var lastTapLog: Date = Date()
+    private let converter = StreamConverter(isMic: true)
     private var configObserver: NSObjectProtocol?
     private let restartQueue = DispatchQueue(label: "mic.restart")
+    private var pendingRestart: DispatchWorkItem?
     private var stopped = false
 
     func start() throws {
@@ -491,18 +564,12 @@ final class MicCapture {
             throw NSError(domain: "Mic", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "no input device"])
         }
-        converter = makeConverter(from: inFormat, to: mono16kFormat)
+        converter.reset()
         logLine("mic: installing tap sr=\(inFormat.sampleRate) ch=\(inFormat.channelCount)")
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
-            guard let self = self, let conv = self.converter else { return }
-            self.tapCallCount += 1
-            let now = Date()
-            if now.timeIntervalSince(self.lastTapLog) > 10.0 {
-                self.lastTapLog = now
-                logLine("mic tap count=\(self.tapCallCount) frames=\(buffer.frameLength)")
-            }
-            convertAndEmit(buffer, converter: conv, source: "mic")
+            guard let self = self else { return }
+            self.converter.convertAndEmit(buffer)
         }
         engine.prepare()
         try engine.start()
@@ -510,23 +577,33 @@ final class MicCapture {
     }
 
     private func handleRouteChange() {
-        restartQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        restartQueue.async { [weak self] in
             guard let self = self, !self.stopped else { return }
-            logLine("mic: audio route changed, reinitializing engine")
-            self.engine.inputNode.removeTap(onBus: 0)
-            self.engine.stop()
-            self.engine = AVAudioEngine()
-            do {
-                try self.installAndStart()
-                logLine("mic: recovered after audio route change")
-            } catch {
-                errLine("mic: route recovery failed: \(error)")
+            self.pendingRestart?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.stopped else { return }
+                logLine("mic: audio route changed, reinitializing engine")
+                self.engine.inputNode.removeTap(onBus: 0)
+                self.engine.stop()
+                self.engine = AVAudioEngine()
+                do {
+                    try self.installAndStart()
+                    logLine("mic: recovered after audio route change")
+                } catch {
+                    errLine("mic: route recovery failed: \(error)")
+                }
             }
+            self.pendingRestart = item
+            self.restartQueue.asyncAfter(deadline: .now() + 0.35, execute: item)
         }
     }
 
     func stop() {
         stopped = true
+        restartQueue.sync {
+            pendingRestart?.cancel()
+            pendingRestart = nil
+        }
         if let obs = configObserver {
             NotificationCenter.default.removeObserver(obs)
             configObserver = nil
