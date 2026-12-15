@@ -62,7 +62,7 @@ class LocalTranslator:
         self._sem = asyncio.Semaphore(max(1, cfg.llm_concurrency))
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
-            timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=30.0),
+            timeout=httpx.Timeout(connect=10.0, read=25.0, write=15.0, pool=20.0),
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
         )
 
@@ -119,12 +119,32 @@ class LocalTranslator:
         }
 
         t0 = time.perf_counter()
-        async with self._sem:
-            self.llama.touch()
-            resp = await self._client.post("/chat/completions", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            self.llama.touch()
+        data = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                async with self._sem:
+                    self.llama.touch()
+                    resp = await self._client.post("/chat/completions", json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    self.llama.touch()
+                break
+            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                last_exc = exc
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                retryable = status is None or status >= 500
+                if attempt == 0 and retryable:
+                    logger.warning(
+                        "Local LLM translation failed (%s: %s); auto-restarting llama-server and retrying once",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    await self.llama.restart(reason=f"{type(exc).__name__}")
+                    continue
+                raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+        if data is None:
+            raise RuntimeError(f"LLM translation failed: {last_exc!r}")
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         choices = data.get("choices") or []

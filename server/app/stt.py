@@ -230,7 +230,7 @@ def _transcribe_whisper_single_pass(
     beam_size: int,
     best_of: int,
     patience: float,
-    temperature: float,
+    temperature: float | List[float] | Tuple[float, ...],
     condition_on_previous_text: bool,
     word_timestamps: bool,
     without_timestamps: bool,
@@ -274,6 +274,7 @@ def _transcribe_whisper_single_pass(
                 task="transcribe",
                 language=det_lang,
             )
+            temps = list(temperature) if isinstance(temperature, (list, tuple)) else [float(temperature)]
             options = TranscriptionOptions(
                 beam_size=beam_size,
                 best_of=best_of,
@@ -286,7 +287,7 @@ def _transcribe_whisper_single_pass(
                 compression_ratio_threshold=compression_ratio_threshold,
                 condition_on_previous_text=condition_on_previous_text,
                 prompt_reset_on_temperature=0.5,
-                temperatures=[temperature],
+                temperatures=temps,
                 initial_prompt=initial_prompt,
                 prefix=None,
                 suppress_blank=True,
@@ -422,8 +423,9 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                 )
             else:
                 need_wt = bool(req.get("need_word_timestamps", False)) and allow_wt
-                # Avoid temperature=[0.0, 0.2] / best_of=5 spikes and condition_on_previous_text loops
-                # on short VAD-segmented utterances — dramatically cuts latency and eliminates CUDA OOM!
+                # Keep best_of=1 (no OOM spikes), with single fast 0.2 temperature fallback only
+                # when temp=0.0 hits high compression_ratio (>2.5) or very low logprob (<-1.3).
+                # Avoid hallucination_silence_threshold (drops real fast speech on DTW jitter).
                 final_beam = 1 if (need_wt and beam_size > 2) else beam_size
                 segments_iter, info = _transcribe_whisper_single_pass(
                     model,
@@ -432,23 +434,25 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                     beam_size=final_beam,
                     best_of=1,
                     patience=1.0,
-                    temperature=0.0,
+                    temperature=(0.0, 0.2),
                     condition_on_previous_text=False,
                     word_timestamps=need_wt,
                     without_timestamps=not need_wt,
                     initial_prompt=initial_prompt,
                     hotwords=hotwords,
-                    no_speech_threshold=0.60,
-                    compression_ratio_threshold=2.2,
-                    log_prob_threshold=-1.0,
-                    hallucination_silence_threshold=1.5 if need_wt else None,
+                    no_speech_threshold=0.75,
+                    compression_ratio_threshold=2.5,
+                    log_prob_threshold=-1.3,
+                    hallucination_silence_threshold=None,
                 )
                 texts = []
                 words = []
                 for seg in segments_iter:
-                    if seg.no_speech_prob > 0.72:
+                    # Silero VAD v5 already verified speech; only discard high-confidence silence
+                    # so fast/quiet/accented speech is never silently dropped.
+                    if seg.no_speech_prob > 0.88:
                         continue
-                    if seg.avg_logprob < -1.15 and seg.no_speech_prob > 0.40:
+                    if seg.avg_logprob < -1.45 and seg.no_speech_prob > 0.65:
                         continue
                     t = seg.text.strip()
                     if not t or is_hallucination(t):

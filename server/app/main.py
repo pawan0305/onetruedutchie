@@ -104,13 +104,20 @@ async def gpu_idle_watchdog() -> None:
         now = time.monotonic()
 
         if runtime.active_sessions:
-            # Allow open but completely silent/abandoned WS sessions to sleep after idle_limit
-            # of zero speech activity (re-wakes transparently if speech resumes!).
+            # While a live meeting is actively streaming audio, keep models warm across normal
+            # quiet periods (default 15 min) so quiet screen-shares never trigger 3-5s mid-meeting
+            # cold-wake stalls! Still auto-unloads abandoned/forgotten sessions back to 0 MiB VRAM.
+            active_limit = max(idle_limit, runtime.cfg.active_session_idle_unload_s)
+            latest_audio = max(
+                (p.last_audio_at for p in runtime.active_sessions.values()),
+                default=0.0,
+            )
             latest_speech = max(
                 (p.last_speech_at for p in runtime.active_sessions.values()),
                 default=0.0,
             )
-            if (now - latest_speech) < idle_limit:
+            audio_alive = (now - latest_audio) < idle_limit
+            if audio_alive and (now - latest_speech) < active_limit:
                 continue
 
         if runtime.whisper.is_loaded and (now - runtime.whisper.last_used) >= idle_limit:
@@ -142,7 +149,7 @@ async def lifespan(_app: FastAPI):
         await runtime.translator.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.2.1", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -191,6 +198,12 @@ def query_gpu_stats() -> dict:
     except Exception:
         pass
     return {"name": "CPU/Unknown", "vram_used_mib": 0, "vram_total_mib": 0, "utilization_pct": 0, "temp_c": 0}
+
+
+@app.get("/healthz")
+async def healthz():
+    """Lightweight container liveness probe (non-waking, 0 MiB VRAM)."""
+    return {"ok": True}
 
 
 @app.get("/v1/health", dependencies=[Depends(require_auth)])
@@ -486,21 +499,47 @@ async def proxy_chat_completions(request: Request):
     target_url = f"{runtime.cfg.llm_base_url.rstrip('/')}/chat/completions"
 
     if not is_stream:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
-            r = await client.post(target_url, json=body)
-            runtime.llama.touch()
-            return JSONResponse(status_code=r.status_code, content=r.json())
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=30.0)) as client:
+                    r = await client.post(target_url, json=body)
+                    if r.status_code >= 500 and attempt == 0:
+                        await runtime.llama.restart(reason=f"HTTP {r.status_code}")
+                        continue
+                    runtime.llama.touch()
+                    return JSONResponse(status_code=r.status_code, content=r.json())
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt == 0:
+                    logger.warning("Chat proxy failed (%s); restarting local LLM", type(exc).__name__)
+                    await runtime.llama.restart(reason=type(exc).__name__)
+                    continue
+                raise HTTPException(status_code=502, detail=f"Local LLM error ({type(exc).__name__}): {exc}")
 
     async def sse_gen():
-        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
-            async with client.stream("POST", target_url, json=body) as r:
-                if r.status_code >= 400:
-                    err_text = await r.aread()
-                    yield f"data: {json.dumps({'error': err_text.decode('utf-8', 'ignore')})}\n\n"
-                    return
-                async for chunk in r.aiter_bytes():
-                    runtime.llama.touch()
-                    yield chunk
+        for attempt in range(2):
+            emitted = False
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=30.0)) as client:
+                    async with client.stream("POST", target_url, json=body) as r:
+                        if r.status_code >= 500 and attempt == 0:
+                            await runtime.llama.restart(reason=f"SSE HTTP {r.status_code}")
+                            continue
+                        if r.status_code >= 400:
+                            err_text = await r.aread()
+                            yield f"data: {json.dumps({'error': err_text.decode('utf-8', 'ignore')})}\n\n"
+                            return
+                        async for chunk in r.aiter_bytes():
+                            emitted = True
+                            runtime.llama.touch()
+                            yield chunk
+                        return
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt == 0 and not emitted:
+                    logger.warning("Streaming chat proxy failed (%s); restarting local LLM", type(exc).__name__)
+                    await runtime.llama.restart(reason=type(exc).__name__)
+                    continue
+                yield f"data: {json.dumps({'error': f'Local LLM error ({type(exc).__name__}): {exc}'})}\n\n"
+                return
 
     return StreamingResponse(sse_gen(), media_type="text/event-stream")
 

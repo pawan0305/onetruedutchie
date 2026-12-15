@@ -36,5 +36,8 @@ COPY app ./app
 
 EXPOSE 18765
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:18765/healthz || exit 1
+
 ENTRYPOINT []
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "18765", "--ws-max-size", "16777216"]

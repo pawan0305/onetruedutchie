@@ -1639,10 +1639,12 @@ async fn run_meeting_private_server(
                 };
 
                 let mut a_rx = bcast_audio.subscribe();
-                // Tight ~0.8s queue (20 x 40ms frames): drop on congestion so live captions stay real-time.
-                let (a_tx, a_mpsc_rx) = mpsc::channel::<bytes::Bytes>(20);
+                // 5.0s buffer (125 x 40ms frames): absorbs Wi-Fi/Tailscale jitter and cold-wake
+                // bursts without dropping rapid speech, while capping worst-case lag at 5s.
+                let (a_tx, a_mpsc_rx) = mpsc::channel::<bytes::Bytes>(125);
                 let adapter_cancel = cancel_ws.clone();
                 let audio_fwd = tokio::spawn(async move {
+                    let mut dropped_frames: u64 = 0;
                     loop {
                         tokio::select! {
                             _ = adapter_cancel.cancelled() => break,
@@ -1651,12 +1653,18 @@ async fn run_meeting_private_server(
                                     match a_tx.try_send(b) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(_)) => {
-                                            // Drop oldest backlog pressure instead of lagging behind real-time.
+                                            dropped_frames += 1;
+                                            if dropped_frames == 1 || dropped_frames % 25 == 0 {
+                                                tracing::warn!(dropped_frames, "private server audio queue full; dropping frame");
+                                            }
                                         }
                                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                    tracing::warn!(skipped, "audio broadcast lagged behind private server sender");
+                                    continue;
+                                }
                                 Err(_) => break,
                             }
                         }

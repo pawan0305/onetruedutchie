@@ -84,31 +84,77 @@ def longest_common_word_prefix(prev_text: str, curr_text: str) -> str:
     return " ".join(out)
 
 
-def find_sentence_split(words: List[WordTiming], total_dur_s: float) -> Optional[int]:
-    """Find the best word index (exclusive) to end a forced-split utterance cleanly on a sentence/clause boundary.
+def find_sentence_split(
+    words: List[WordTiming],
+    total_dur_s: float,
+    allow_word_fallback: bool = True,
+) -> Optional[int]:
+    """Find the best word index (exclusive) to end a forced-split utterance cleanly on a sentence/clause/word boundary.
 
     Returns split index `k` such that `words[:k]` is emitted now and `words[k:]` is carried
-    forward as the start of the next utterance. Returns None if no clean boundary exists.
+    forward as the start of the next utterance. When `allow_word_fallback` is True (forced cuts),
+    falls back to the last clean word ending >= 0.50s before the hard cut so rapid uninterrupted
+    speech is NEVER sliced mid-word or loses clipped syllables at the boundary.
     """
-    if len(words) < 6 or total_dur_s < 3.5:
+    if len(words) < 5 or total_dur_s < 3.0:
         return None
 
-    # Prefer strong sentence punctuation (. ? ! ;) leaving at least 1.6s emitted and 0.45s tail.
+    # 1. Prefer strong sentence punctuation (. ? ! ;) leaving >= 1.6s emitted and 0.55..3.5s tail.
     for i in range(len(words) - 2, 1, -1):
         w = words[i].word.strip()
         if not w:
             continue
-        if w[-1] in ".?!;" and words[i].end >= 1.6 and (total_dur_s - words[i].end) >= 0.65:
+        tail_s = total_dur_s - words[i].end
+        if w[-1] in ".?!;" and words[i].end >= 1.6 and 0.55 <= tail_s <= 3.5:
             return i + 1
 
-    # Next prefer a comma or natural inter-word pause (>= 140 ms) in the second half.
+    # 2. Next prefer a comma or natural inter-word pause (>= 120 ms) in the second half.
     for i in range(len(words) - 2, max(2, len(words) // 2 - 1), -1):
         w = words[i].word.strip()
         gap = words[i + 1].start - words[i].end
-        if ((w and w[-1] in ",:") or gap >= 0.14) and words[i].end >= 2.2 and (total_dur_s - words[i].end) >= 0.65:
+        tail_s = total_dur_s - words[i].end
+        if ((w and w[-1] in ",:") or gap >= 0.12) and words[i].end >= 2.0 and 0.55 <= tail_s <= 3.5:
             return i + 1
 
+    # 3. Forced-cut safety fallback: step back ~0.55-1.5s to a clean complete word boundary
+    #    so the raw hard-cut edge (where a word is mid-phoneme) is re-transcribed cleanly
+    #    with full context in the next chunk instead of clipping/hallucinating the cut word!
+    if allow_word_fallback:
+        for i in range(len(words) - 2, max(2, len(words) // 2), -1):
+            tail_s = total_dur_s - words[i].end
+            if words[i].end >= 2.5 and 0.50 <= tail_s <= 2.2:
+                return i + 1
+
     return None
+
+
+def strip_leading_overlap(prev_text: str, curr_text: str, max_overlap_words: int = 5) -> str:
+    """If carried audio overlap caused 1..5 boundary words to repeat at the start of `curr_text`,
+    trim those exact duplicated leading words cleanly while preserving punctuation."""
+    if not prev_text or not curr_text:
+        return curr_text
+    prev_raw = prev_text.split()
+    curr_raw = curr_text.split()
+    if len(prev_raw) < 2 or len(curr_raw) < 2:
+        return curr_text
+
+    def _norm(w: str) -> str:
+        return re.sub(r"[^\w]+", "", w.lower())
+
+    prev_norm = [_norm(w) for w in prev_raw[-max_overlap_words:]]
+    curr_norm = [_norm(w) for w in curr_raw[:max_overlap_words]]
+    best_k = 0
+    limit = min(len(prev_norm), len(curr_norm))
+    for k in range(limit, 0, -1):
+        if prev_norm[-k:] == curr_norm[:k] and any(prev_norm[-k:]):
+            # Require >= 2 matching words OR a single long content word (>= 5 chars) to avoid
+            # accidentally trimming legitimate short repeated words like "en" / "ja".
+            if k >= 2 or len(prev_norm[-1]) >= 5:
+                best_k = k
+                break
+    if best_k > 0 and best_k < len(curr_raw):
+        return " ".join(curr_raw[best_k:]).strip()
+    return curr_text
 
 
 class ChannelTracker:
@@ -152,6 +198,11 @@ class ChannelTracker:
 
     def set_carry_prefix(self, started_at: datetime, tail_audio: np.ndarray) -> None:
         if tail_audio.size >= 1600:  # >= 100ms
+            max_carry = int(3.5 * SAMPLE_RATE)
+            if tail_audio.size > max_carry:
+                dropped_s = (tail_audio.size - max_carry) / SAMPLE_RATE
+                started_at = started_at + timedelta(seconds=dropped_s)
+                tail_audio = tail_audio[-max_carry:]
             self.carry_prefix = (started_at, tail_audio.copy())
 
     def consume_carry_prefix(self) -> Optional[Tuple[datetime, np.ndarray]]:
@@ -223,6 +274,7 @@ class ChannelTracker:
                 hard_cap = total_frames >= hard_max_frames
 
                 if natural_pause or soft_pause or hard_cap:
+                    is_forced = hard_cap and not natural_pause and not soft_pause
                     if self.speech_frames >= min_speech_frames and self.segment_id and self.started_at:
                         trim_tail = max(0, self.silence_frames - 4) if (natural_pause or soft_pause) else 0
                         keep = (
@@ -236,11 +288,21 @@ class ChannelTracker:
                                     segment_id=self.segment_id,
                                     started_at=self.started_at,
                                     audio=np.concatenate(keep),
-                                    forced_cut=hard_cap and not natural_pause and not soft_pause,
+                                    forced_cut=is_forced,
                                 )
                             )
                     self.pre_roll.clear()
-                    self.reset_utterance()
+                    if is_forced and prob >= thresh_off:
+                        # Speaker is still mid-sentence on hard_cap: roll IMMEDIATELY into the
+                        # next utterance with 0 ms dropped frames and 0 ms VAD re-onset delay!
+                        self.reset_utterance()
+                        self.in_speech = True
+                        self.segment_id = str(uuid.uuid4())
+                        self.started_at = datetime.now(timezone.utc)
+                        self.speech_frames = 1
+                        self.last_interim_at = time.monotonic()
+                    else:
+                        self.reset_utterance()
 
         interim_snap: Optional[tuple[str, np.ndarray]] = None
         if self.in_speech and not self.interim_in_flight and self.segment_id:
@@ -574,12 +636,15 @@ class StreamingPipeline:
                     res, precomputed_emb = await asyncio.gather(whisper_task, embed_task)
                     if not res.text:
                         return
-                    split_idx = find_sentence_split(res.words, dur_s) if allow_wt else None
+                    split_idx = find_sentence_split(res.words, dur_s, allow_word_fallback=True) if allow_wt else None
                     if split_idx is not None:
                         emit_words = res.words[:split_idx]
                         tail_words = res.words[split_idx:]
                         emit_text = "".join(w.word for w in emit_words).strip()
-                        cut_t = max(1.2, min(dur_s - 0.3, tail_words[0].start - 0.04))
+                        # Keep a generous 100ms pre-word safety margin so DTW timestamp jitter
+                        # never clips the onset of tail_words[0]; strip_leading_overlap removes
+                        # any boundary word if it repeats.
+                        cut_t = max(1.2, min(dur_s - 0.35, tail_words[0].start - 0.10))
                         cut_sample = int(cut_t * SAMPLE_RATE)
                         ch.set_carry_prefix(
                             started_at + timedelta(seconds=cut_sample / SAMPLE_RATE),
@@ -595,6 +660,7 @@ class StreamingPipeline:
                                 res.language,
                                 res.elapsed_ms,
                                 precomputed_emb=precomputed_emb if cut_t >= dur_s * 0.65 else None,
+                                had_carry=carry is not None,
                             )
                         return
                     await self._emit_final_segment(
@@ -606,6 +672,7 @@ class StreamingPipeline:
                         res.language,
                         res.elapsed_ms,
                         precomputed_emb=precomputed_emb,
+                        had_carry=carry is not None,
                     )
                     return
 
@@ -668,6 +735,7 @@ class StreamingPipeline:
                         res.language,
                         res.elapsed_ms,
                         precomputed_emb=merged_emb,
+                        had_carry=carry is not None,
                     )
                     return
 
@@ -699,6 +767,7 @@ class StreamingPipeline:
                     res.language,
                     res.elapsed_ms,
                     precomputed_emb=precomputed_emb,
+                    had_carry=carry is not None,
                 )
             except asyncio.CancelledError:
                 pass
@@ -717,9 +786,16 @@ class StreamingPipeline:
         language: str,
         stt_ms: int,
         precomputed_emb: Optional[Tuple[Optional[np.ndarray], float]] = None,
+        had_carry: bool = False,
     ) -> None:
         if self._closed:
             return
+
+        ch = self.channels[ch_name]
+        if had_carry and ch.prev_final_text:
+            text = strip_leading_overlap(ch.prev_final_text, text)
+            if not text:
+                return
 
         # Cross-channel echo bleed safety net (Layer 2: semantic/text dedup + Layer 3: voiceprint match).
         if ch_name == "mic" and self.scfg.audio_mode == "call":
@@ -841,13 +917,14 @@ class StreamingPipeline:
         except asyncio.CancelledError:
             pass
         except Exception as exc:
-            logger.warning("Translation error for %s: %s", seg_id, exc)
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.warning("Translation error for %s: %s", seg_id, err_msg)
             if not self._closed:
                 await self.send_json(
                     {
                         "type": "translated",
                         "segment_id": seg_id,
                         "translation": None,
-                        "error": str(exc),
+                        "error": err_msg,
                     }
                 )

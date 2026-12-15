@@ -110,23 +110,25 @@ class EchoBleedSuppressor:
         ratio = mic_rms / sys_peak
 
         # Suppress when:
-        # 1. Envelope correlates with system audio (corr >= 0.28) and mic isn't overwhelmingly louder
+        # 1. Strong envelope correlation with system audio (corr >= 0.40) and mic isn't much louder
         #    than speaker playback (true near-field barge-in breaks envelope correlation).
-        # 2. Or mic level is modest (< 0.95x sys peak) while system audio is playing and corr >= 0.16.
-        # 3. Or sys VAD is actively speaking and mic is softer (< 0.55x sys peak) with corr >= 0.12.
-        # 4. Or weak background bleed (< 0.35x sys peak) while speakers are active.
+        # 2. Or clear correlation (corr >= 0.28) with softer mic (< 0.72x sys peak).
+        # 3. Or sys VAD actively speaking with correlated quiet mic (corr >= 0.22 and ratio < 0.50).
+        # 4. Or very weak background bleed (< 0.16x sys peak) while speakers are loud.
+        # (Tightened against false-positive 31-lag noise so rapid barge-in on mic is never dropped;
+        # Layer 2 semantic text dedup & Layer 3 voiceprint match catch any residual bleed.)
         is_bleed = (
-            (max_corr >= 0.28 and ratio < 2.2)
-            or (max_corr >= 0.16 and ratio < 0.95)
-            or (sys_vad_active and max_corr >= 0.12 and ratio < 0.60)
-            or (ratio < 0.35 and sys_peak > 0.012)
+            (max_corr >= 0.40 and ratio < 1.8)
+            or (max_corr >= 0.28 and ratio < 0.72)
+            or (sys_vad_active and max_corr >= 0.22 and ratio < 0.50)
+            or (ratio < 0.16 and sys_peak > 0.025)
         )
 
         if is_bleed:
-            self._hangover_ms = 280.0
+            self._hangover_ms = 180.0
             self.bleed_active = True
             return np.zeros_like(mic)
-        if self._hangover_ms > 0.0 and ratio < 1.15:
+        if self._hangover_ms > 0.0 and ratio < 0.95:
             self._hangover_ms = max(0.0, self._hangover_ms - chunk_ms)
             self.bleed_active = True
             return np.zeros_like(mic)

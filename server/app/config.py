@@ -199,6 +199,8 @@ class ServerConfig:
 
     # On-demand GPU lifecycle: auto-unload STT + LLM after N seconds idle -> 0 MiB VRAM!
     gpu_idle_unload_s: int = int(os.environ.get("GPU_IDLE_UNLOAD_S", "180"))
+    # Longer safety idle timeout while an active meeting WebSocket is streaming audio (default 15 min)
+    active_session_idle_unload_s: int = int(os.environ.get("ACTIVE_SESSION_IDLE_UNLOAD_S", "900"))
 
     # STT preset & defaults (isolated child worker -> 0 MiB VRAM & 0 MB model RAM when sleeping)
     stt_preset: str = _initial_preset_id()
@@ -223,9 +225,9 @@ class ServerConfig:
     # Streaming VAD & snappy sentence-boundary segmentation
     vad_threshold: float = float(os.environ.get("VAD_THRESHOLD", "0.45"))
     vad_min_silence_ms: int = int(os.environ.get("VAD_MIN_SILENCE_MS", "450"))
-    vad_min_speech_ms: int = int(os.environ.get("VAD_MIN_SPEECH_MS", "250"))
+    vad_min_speech_ms: int = int(os.environ.get("VAD_MIN_SPEECH_MS", "160"))
     vad_soft_utterance_s: float = float(os.environ.get("VAD_SOFT_UTTERANCE_S", "3.8"))
-    vad_max_utterance_s: float = float(os.environ.get("VAD_MAX_UTTERANCE_S", "6.5"))
+    vad_max_utterance_s: float = float(os.environ.get("VAD_MAX_UTTERANCE_S", "7.5"))
     interim_interval_ms: int = int(os.environ.get("INTERIM_INTERVAL_MS", "350"))
 
     # Speaker fingerprinting (WeSpeaker ONNX on CPU, 0 MiB VRAM)

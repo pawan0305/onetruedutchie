@@ -8,12 +8,14 @@ Supports dynamic `n_gpu_layers` matched to the active STT preset's VRAM budget s
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 import os
 import signal
 import subprocess
+import threading
 import time
-from typing import Callable, Optional, Tuple
+from typing import Callable, Deque, Optional, Tuple
 
 import httpx
 
@@ -38,6 +40,35 @@ class ManagedLlamaServer:
         self._starting = False
         self._ready = False
         self._active_ngl: Optional[int] = None
+        self._stderr_tail: Deque[str] = deque(maxlen=80)
+        self._stderr_thread: Optional[threading.Thread] = None
+
+    def _start_stderr_drain(self, pipe) -> None:
+        """Continuously drain llama-server stderr in a daemon thread so the 64 KiB
+        Linux pipe buffer NEVER fills up and deadlocks llama-server mid-meeting!"""
+        self._stderr_tail.clear()
+
+        def _drain() -> None:
+            try:
+                for raw in iter(pipe.readline, b""):
+                    line = raw.decode("utf-8", "ignore").rstrip()
+                    if line:
+                        self._stderr_tail.append(line)
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_drain, name="llama-stderr-drain", daemon=True)
+        t.start()
+        self._stderr_thread = t
+
+    def recent_stderr(self, max_chars: int = 600) -> str:
+        joined = "\n".join(self._stderr_tail)
+        return joined[-max_chars:] if len(joined) > max_chars else joined
 
     @property
     def is_running(self) -> bool:
@@ -141,14 +172,15 @@ class ManagedLlamaServer:
                     stderr=subprocess.PIPE,
                     start_new_session=True,
                 )
+                if self._proc.stderr is not None:
+                    self._start_stderr_drain(self._proc.stderr)
                 health_url = f"http://127.0.0.1:{self.cfg.llm_port}/health"
                 async with httpx.AsyncClient(timeout=2.0) as client:
                     deadline = time.monotonic() + 45.0
                     while time.monotonic() < deadline:
                         if self._proc.poll() is not None:
-                            err_tail = ""
-                            if self._proc.stderr:
-                                err_tail = self._proc.stderr.read().decode("utf-8", "ignore")[-600:]
+                            await asyncio.sleep(0.05)
+                            err_tail = self.recent_stderr(600)
                             self._proc = None
                             self._active_ngl = None
                             raise RuntimeError(f"llama-server exited early: {err_tail}")
@@ -209,6 +241,18 @@ class ManagedLlamaServer:
             logger.info("Unloading local GPU LLM (idle sleep -> 0 MiB VRAM)")
             await self._kill_proc_locked()
             return True
+
+    async def restart(self, reason: str = "recovery") -> None:
+        """Force-kill a hung or crashed llama-server and cleanly respawn it."""
+        async with self._lock:
+            if self.is_running:
+                logger.warning(
+                    "Restarting local GPU LLM (%s). Recent stderr: %s",
+                    reason,
+                    self.recent_stderr(300) or "<empty>",
+                )
+                await self._kill_proc_locked()
+        await self.ensure_running()
 
     async def status(self) -> Tuple[bool, str]:
         """Non-waking status probe (does NOT load the GPU!)."""
