@@ -3,21 +3,29 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AssignSpeakerResult,
   AudioLevel,
+  AutoTitleResult,
+  CallDetectedPayload,
   DgStatusPayload,
   Meeting,
   MeetingCost,
+  MeetingSearchHit,
   MeetingSummaryRow,
   OverlayHydratePayload,
   Segment,
   SegmentSpeakerUpdatedPayload,
+  SegmentUpdatedPayload,
   ServerHealth,
   ServerModelPayload,
   ServerReadyPayload,
   ServerStatusPayload,
   SettingsView,
+  SilenceAlertPayload,
   SpeakerProfile,
   SttModelsResponse,
   SttModelSwitchResult,
+  SummarizeResult,
+  SummaryTemplateId,
+  TrayActionPayload,
 } from "./types";
 
 export const api = {
@@ -75,6 +83,21 @@ export const api = {
     }),
   saveOverlayGeometry: (x: number, y: number, w: number, h: number) =>
     invoke<void>("save_overlay_geometry", { x, y, w, h }),
+  setCopilotSettings: (cfg: {
+    autoTitle: boolean;
+    autoSummarize: boolean;
+    allowedLanguages: string[];
+    silenceAlertMins: number;
+    callDetectEnabled: boolean;
+  }) =>
+    invoke<SettingsView>("set_copilot_settings", {
+      autoTitle: cfg.autoTitle,
+      autoSummarize: cfg.autoSummarize,
+      allowedLanguages: cfg.allowedLanguages,
+      silenceAlertMins: cfg.silenceAlertMins,
+      callDetectEnabled: cfg.callDetectEnabled,
+    }),
+  dismissCallAlert: () => invoke<void>("dismiss_call_alert"),
 
   // Persistent speaker voiceprints
   listSpeakers: () => invoke<SpeakerProfile[]>("list_speakers"),
@@ -124,6 +147,10 @@ export const api = {
     invoke<SpeakerProfile>("merge_speaker_profiles", { sourceId, targetId }),
   deleteSpeakerProfile: (speakerId: string) =>
     invoke<void>("delete_speaker_profile", { speakerId }),
+  reidentifyMeetingSpeakers: (id?: string) =>
+    invoke<Meeting>("reidentify_meeting_speakers", { id }),
+  enrollSelfFromMeeting: (id?: string, name?: string) =>
+    invoke<SpeakerProfile>("enroll_self_from_meeting", { id, name }),
 
   // Meetings
   setMeetingNotes: (id: string | undefined, notes: string) =>
@@ -154,6 +181,33 @@ export const api = {
     invoke<string>("export_meeting_json", { id }),
   regenerateSummary: (id?: string) =>
     invoke<void>("regenerate_summary", { id }),
+  summarize: (id?: string, template?: SummaryTemplateId | string) =>
+    invoke<SummarizeResult>("summarize", { id, template }),
+  updateSummaryText: (id: string | undefined, summary: string) =>
+    invoke<void>("update_summary_text", { id, summary }),
+  autoTitleMeeting: (id?: string) =>
+    invoke<AutoTitleResult>("auto_title_meeting", { id }),
+  searchMeetings: (query: string, speaker?: string) =>
+    invoke<MeetingSearchHit[]>("search_meetings", {
+      query,
+      speaker: speaker || undefined,
+    }),
+  toggleSegmentBookmark: (meetingId: string | undefined, segmentId: string) =>
+    invoke<boolean>("toggle_segment_bookmark", { meetingId, segmentId }),
+  editSegmentText: (params: {
+    meetingId?: string;
+    segmentId: string;
+    dutch: string;
+    english?: string;
+    addKeyword?: string;
+  }) =>
+    invoke<Segment>("edit_segment_text", {
+      meetingId: params.meetingId,
+      segmentId: params.segmentId,
+      dutch: params.dutch,
+      english: params.english,
+      addKeyword: params.addKeyword,
+    }),
   askQuestion: (question: string, meetingId?: string) =>
     invoke<{ stream_id: string }>("ask_question", {
       question,
@@ -170,7 +224,16 @@ export type EventHandlers = {
   "segment:translated": { id: string; english: string | null; error?: string };
   "segment:retract": { id: string };
   "segment:speaker_updated": SegmentSpeakerUpdatedPayload;
-  "summary:update": { summary: string; updated_at: string };
+  "segment:updated": SegmentUpdatedPayload;
+  "summary:update": {
+    meeting_id?: string;
+    summary: string;
+    updated_at: string;
+    template?: string | null;
+  };
+  "meeting:silence_alert": SilenceAlertPayload;
+  "call:detected": CallDetectedPayload;
+  "tray:action": TrayActionPayload;
   "chat:user": { stream_id: string; question: string };
   "chat:delta": { stream_id: string; delta: string };
   "chat:done": { stream_id: string; answer: string };

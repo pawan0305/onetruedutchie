@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/tauri";
-import { LANG_OPTIONS, SOURCE_LANG_OPTIONS } from "../lib/lang";
+import {
+  ALLOWED_LANG_CHIPS,
+  LANG_OPTIONS,
+  SOURCE_LANG_OPTIONS,
+} from "../lib/lang";
 import {
   DEFAULT_STT_MODELS,
   DEFAULT_STT_PRESET_ID,
@@ -26,6 +30,14 @@ interface Props {
 }
 
 type Tab = "privacy" | "languages" | "cloud";
+
+const SILENCE_OPTIONS: { mins: number; label: string }[] = [
+  { mins: 0, label: "Off" },
+  { mins: 5, label: "5m" },
+  { mins: 10, label: "10m" },
+  { mins: 15, label: "15m" },
+  { mins: 20, label: "20m" },
+];
 
 export function SettingsModal({
   settings,
@@ -53,12 +65,26 @@ export function SettingsModal({
   const [modelsResp, setModelsResp] = useState<SttModelsResponse | null>(null);
   const [switchingModelId, setSwitchingModelId] = useState<string | null>(null);
 
-  // Language & vocab state
+  // Language, copilot & vocab state
   const [sourceLang, setSourceLang] = useState(settings?.source_language || "multi");
   const [targetLang, setTargetLang] = useState(settings?.target_language || "English");
   const [customTargetMode, setCustomTargetMode] = useState(
     () => !LANG_OPTIONS.includes(settings?.target_language || "English"),
   );
+  const [allowedLanguages, setAllowedLanguages] = useState<string[]>(
+    settings?.allowed_languages ?? ["nl", "en"],
+  );
+  const [autoTitle, setAutoTitle] = useState<boolean>(settings?.auto_title ?? true);
+  const [autoSummarize, setAutoSummarize] = useState<boolean>(
+    settings?.auto_summarize ?? true,
+  );
+  const [callDetectEnabled, setCallDetectEnabled] = useState<boolean>(
+    settings?.call_detect_enabled ?? true,
+  );
+  const [silenceAlertMins, setSilenceAlertMins] = useState<number>(
+    settings?.silence_alert_mins ?? 10,
+  );
+  const [savingCopilot, setSavingCopilot] = useState(false);
   const [vocabText, setVocabText] = useState((settings?.keywords ?? []).join("\n"));
   const [savingVocab, setSavingVocab] = useState(false);
 
@@ -94,7 +120,31 @@ export function SettingsModal({
     if (LANG_OPTIONS.includes(settings.target_language || "English")) {
       setCustomTargetMode(false);
     }
-  }, [settings?.audio_mode, settings?.source_language, settings?.target_language]);
+    if (Array.isArray(settings.allowed_languages)) {
+      setAllowedLanguages(settings.allowed_languages);
+    }
+    if (typeof settings.auto_title === "boolean") {
+      setAutoTitle(settings.auto_title);
+    }
+    if (typeof settings.auto_summarize === "boolean") {
+      setAutoSummarize(settings.auto_summarize);
+    }
+    if (typeof settings.call_detect_enabled === "boolean") {
+      setCallDetectEnabled(settings.call_detect_enabled);
+    }
+    if (typeof settings.silence_alert_mins === "number") {
+      setSilenceAlertMins(settings.silence_alert_mins);
+    }
+  }, [
+    settings?.audio_mode,
+    settings?.source_language,
+    settings?.target_language,
+    settings?.allowed_languages,
+    settings?.auto_title,
+    settings?.auto_summarize,
+    settings?.call_detect_enabled,
+    settings?.silence_alert_mins,
+  ]);
 
   // Always refresh live server health + available STT models when opening Settings.
   useEffect(() => {
@@ -295,6 +345,54 @@ export function SettingsModal({
     }
   };
 
+  const persistCopilot = async (next: {
+    autoTitle: boolean;
+    autoSummarize: boolean;
+    allowedLanguages: string[];
+    silenceAlertMins: number;
+    callDetectEnabled: boolean;
+  }) => {
+    setAutoTitle(next.autoTitle);
+    setAutoSummarize(next.autoSummarize);
+    setAllowedLanguages(next.allowedLanguages);
+    setSilenceAlertMins(next.silenceAlertMins);
+    setCallDetectEnabled(next.callDetectEnabled);
+    setSavingCopilot(true);
+    try {
+      const updated = await api.setCopilotSettings(next);
+      onSettingsChanged(updated);
+      flash("✓ Copilot & language settings saved");
+    } catch (err) {
+      onError(`copilot settings: ${err}`);
+    } finally {
+      setSavingCopilot(false);
+    }
+  };
+
+  const toggleAllowedLanguage = (code: string) => {
+    const exists = allowedLanguages.includes(code);
+    const nextLangs = exists
+      ? allowedLanguages.filter((c) => c !== code)
+      : [...allowedLanguages, code];
+    persistCopilot({
+      autoTitle,
+      autoSummarize,
+      allowedLanguages: nextLangs,
+      silenceAlertMins,
+      callDetectEnabled,
+    });
+  };
+
+  const clearAllowedLanguages = () => {
+    persistCopilot({
+      autoTitle,
+      autoSummarize,
+      allowedLanguages: [],
+      silenceAlertMins,
+      callDetectEnabled,
+    });
+  };
+
   const saveVocab = async () => {
     setSavingVocab(true);
     try {
@@ -377,7 +475,7 @@ export function SettingsModal({
             className={`tab-btn${tab === "languages" ? " active" : ""}`}
             onClick={() => setTab("languages")}
           >
-            🌐 Languages &amp; Overlay
+            ✨ Copilot &amp; Languages
           </button>
           <button
             className={`tab-btn${tab === "cloud" ? " active" : ""}`}
@@ -683,6 +781,176 @@ export function SettingsModal({
                   Dutch + English calls.
                 </small>
               </label>
+
+              {sourceLang === "multi" && (
+                <div className="copilot-section">
+                  <div className="copilot-section-head">
+                    <span className="copilot-label">
+                      Allowed Languages (Auto-Detect Filter)
+                    </span>
+                    <span className="muted small">
+                      {allowedLanguages.length === 0
+                        ? "All languages unrestricted"
+                        : `Restricted to ${allowedLanguages
+                            .map((c) => c.toUpperCase())
+                            .join(" + ")}`}
+                    </span>
+                  </div>
+                  <div className="lang-chip-grid">
+                    {ALLOWED_LANG_CHIPS.map((chip) => {
+                      const active = allowedLanguages.includes(chip.code);
+                      return (
+                        <button
+                          key={chip.code}
+                          type="button"
+                          className={`lang-chip${active ? " active" : ""}`}
+                          disabled={savingCopilot}
+                          onClick={() => toggleAllowedLanguage(chip.code)}
+                        >
+                          <span className="lang-chip-code">{chip.short}</span>
+                          <span>{chip.label}</span>
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className={`lang-chip clear-chip${
+                        allowedLanguages.length === 0 ? " active" : ""
+                      }`}
+                      disabled={savingCopilot}
+                      onClick={clearAllowedLanguages}
+                      title="Allow auto-detection across all supported languages"
+                    >
+                      All
+                    </button>
+                  </div>
+                  <small className="copilot-help">
+                    Prevents phantom language detections (e.g. Russian or Japanese)
+                    on short clips while auto-detecting bilingual meetings. Applies
+                    live to active sessions!
+                  </small>
+                </div>
+              )}
+
+              <div className="copilot-card">
+                <div className="copilot-card-title">Meeting Copilot</div>
+
+                <div className="copilot-row">
+                  <div className="copilot-row-text">
+                    <div className="copilot-row-label">Auto-Title &amp; Auto-Tags</div>
+                    <div className="muted small">
+                      Automatically generate a concise meeting title and topic tags
+                      using your LLM.
+                    </div>
+                  </div>
+                  <label className="toggle-switch">
+                    <input
+                      type="checkbox"
+                      checked={autoTitle}
+                      disabled={savingCopilot}
+                      onChange={(e) =>
+                        persistCopilot({
+                          autoTitle: e.target.checked,
+                          autoSummarize,
+                          allowedLanguages,
+                          silenceAlertMins,
+                          callDetectEnabled,
+                        })
+                      }
+                    />
+                    <span className="toggle-slider" />
+                  </label>
+                </div>
+
+                <div className="copilot-row">
+                  <div className="copilot-row-text">
+                    <div className="copilot-row-label">Auto-Summarize on Stop</div>
+                    <div className="muted small">
+                      Generate a meeting summary right when you stop recording while
+                      the GPU is still warm.
+                    </div>
+                  </div>
+                  <label className="toggle-switch">
+                    <input
+                      type="checkbox"
+                      checked={autoSummarize}
+                      disabled={savingCopilot}
+                      onChange={(e) =>
+                        persistCopilot({
+                          autoTitle,
+                          autoSummarize: e.target.checked,
+                          allowedLanguages,
+                          silenceAlertMins,
+                          callDetectEnabled,
+                        })
+                      }
+                    />
+                    <span className="toggle-slider" />
+                  </label>
+                </div>
+
+                <div className="copilot-row">
+                  <div className="copilot-row-text">
+                    <div className="copilot-row-label">Active Call Detection</div>
+                    <div className="muted small">
+                      Detect when another app uses your microphone and show a 1-click
+                      Start Recording prompt.
+                    </div>
+                  </div>
+                  <label className="toggle-switch">
+                    <input
+                      type="checkbox"
+                      checked={callDetectEnabled}
+                      disabled={savingCopilot}
+                      onChange={(e) =>
+                        persistCopilot({
+                          autoTitle,
+                          autoSummarize,
+                          allowedLanguages,
+                          silenceAlertMins,
+                          callDetectEnabled: e.target.checked,
+                        })
+                      }
+                    />
+                    <span className="toggle-slider" />
+                  </label>
+                </div>
+
+                <div className="copilot-row">
+                  <div className="copilot-row-text">
+                    <div className="copilot-row-label">Silence Guard</div>
+                    <div className="muted small">
+                      Prompt to pause or stop if no speech is detected during a live
+                      recording.
+                    </div>
+                  </div>
+                  <div className="silence-pills" role="radiogroup" aria-label="Silence Guard">
+                    {SILENCE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.mins}
+                        type="button"
+                        role="radio"
+                        aria-checked={silenceAlertMins === opt.mins}
+                        className={`silence-pill${
+                          silenceAlertMins === opt.mins ? " active" : ""
+                        }`}
+                        disabled={savingCopilot}
+                        onClick={() =>
+                          persistCopilot({
+                            autoTitle,
+                            autoSummarize,
+                            allowedLanguages,
+                            silenceAlertMins: opt.mins,
+                            callDetectEnabled,
+                          })
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
 
               <label>
                 <span>Target language (translation, summary, chat)</span>

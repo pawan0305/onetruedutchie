@@ -13,6 +13,8 @@ interface Props {
   meetingId: string | null;
   meetingTitle: string | null;
   meetingStartedAt: string | null;
+  hasTranscript: boolean;
+  autoTitling: boolean;
   running: boolean;
   starting: boolean;
   paused: boolean;
@@ -31,6 +33,7 @@ interface Props {
   onOpenSpeakers: () => void;
   onOpenHistory: () => void;
   onRenameMeeting: (title: string) => void;
+  onAutoTitle: () => void;
   onToggleTranslate: (enabled: boolean) => void;
   onToggleAudioMode: () => void;
   onCycleOverlay: () => void;
@@ -85,6 +88,8 @@ export const TopBar = memo(function TopBar({
   meetingId,
   meetingTitle,
   meetingStartedAt,
+  hasTranscript,
+  autoTitling,
   running,
   starting,
   paused,
@@ -103,6 +108,7 @@ export const TopBar = memo(function TopBar({
   onOpenSpeakers,
   onOpenHistory,
   onRenameMeeting,
+  onAutoTitle,
   onToggleTranslate,
   onToggleAudioMode,
   onCycleOverlay,
@@ -165,7 +171,7 @@ export const TopBar = memo(function TopBar({
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <span className="brand" title="OneTrueDutchie v1.0">
+        <span className="brand" title="OneTrueDutchie v1.3">
           <span className="brand-dot" />
           <span className="brand-name">OneTrueDutchie</span>
         </span>
@@ -187,22 +193,35 @@ export const TopBar = memo(function TopBar({
               }}
             />
           ) : (
-            <span
-              className="title"
-              onClick={() => setEditingTitle(meetingTitle)}
-              title="Click to rename meeting"
-            >
-              <span className="title-text">{meetingTitle}</span>
-              {running && !paused && <span className="rec-dot" title="Recording live" />}
-              {running && meetingStartedAt && (
-                <ElapsedClock
-                  startedAt={meetingStartedAt}
-                  running={running}
-                  paused={paused}
-                />
+            <div className="title-cluster">
+              <span
+                className="title"
+                onClick={() => setEditingTitle(meetingTitle)}
+                title="Click to rename meeting"
+              >
+                <span className="title-text">{meetingTitle}</span>
+                {running && !paused && <span className="rec-dot" title="Recording live" />}
+                {running && meetingStartedAt && (
+                  <ElapsedClock
+                    startedAt={meetingStartedAt}
+                    running={running}
+                    paused={paused}
+                  />
+                )}
+                {running && paused && <span className="paused-badge">PAUSED</span>}
+              </span>
+              {hasTranscript && (
+                <button
+                  className={`title-auto-btn${autoTitling ? " busy" : ""}`}
+                  onClick={onAutoTitle}
+                  disabled={autoTitling}
+                  title="Auto-generate meeting title & tags from transcript"
+                  aria-label="Auto-generate meeting title and tags"
+                >
+                  {autoTitling ? "…" : "✨"}
+                </button>
               )}
-              {running && paused && <span className="paused-badge">PAUSED</span>}
-            </span>
+            </div>
           )
         ) : (
           <span className="title muted">Ready</span>

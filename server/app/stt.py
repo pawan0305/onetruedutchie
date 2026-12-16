@@ -29,6 +29,7 @@ from .config import (
     SttPreset,
     get_stt_preset,
     is_preset_cached,
+    normalize_allowed_languages,
     resolve_stt_preset_id,
 )
 
@@ -193,33 +194,64 @@ def _detect_text_language(
     text: str,
     requested_lang: Optional[str],
     prev_lang: Optional[str],
+    allowed_languages: Optional[List[str]] = None,
 ) -> Tuple[str, float]:
     if requested_lang:
         return requested_lang, 1.0
+
+    allowed = normalize_allowed_languages(allowed_languages)
+    if len(allowed) == 1:
+        return allowed[0], 1.0
+
+    allowed_set = set(allowed)
+    safe_prev = prev_lang if (prev_lang and (not allowed_set or prev_lang in allowed_set)) else None
+    fallback_lang = safe_prev or (allowed[0] if allowed else "en")
+
     cleaned = text.strip()
     if not cleaned:
-        return prev_lang or "en", 0.0
+        return fallback_lang, 0.0
 
     word_count = len(re.findall(r"\w+", cleaned))
     if detector is None:
-        return prev_lang or "nl", 0.5
+        return safe_prev or (allowed[0] if allowed else "nl"), 0.5
 
     try:
         vals = detector.compute_language_confidence_values(cleaned)
         if not vals:
-            return prev_lang or "en", 0.0
+            return fallback_lang, 0.0
+
+        if allowed_set:
+            filtered = [
+                (v.language.iso_code_639_1.name.lower(), float(v.value))
+                for v in vals
+                if v.language.iso_code_639_1.name.lower() in allowed_set
+            ]
+            if not filtered:
+                return fallback_lang, 0.0
+            filtered.sort(key=lambda x: x[1], reverse=True)
+            top_code, top_conf = filtered[0]
+            allowed_total = sum(p for _, p in filtered)
+            rel_conf = (top_conf / allowed_total) if allowed_total > 1e-9 else 0.0
+
+            # Very short 1-2 word interjections ("okay", "ja", "hm") are ambiguous across Germanic langs.
+            if word_count <= 2 and rel_conf < 0.60 and safe_prev:
+                return safe_prev, 0.60
+            if top_conf < 0.05 and rel_conf < 0.65 and safe_prev:
+                return safe_prev, 0.55
+            return top_code, top_conf
+
         top = vals[0]
         top_code = top.language.iso_code_639_1.name.lower()
         top_conf = float(top.value)
 
         # Very short 1-2 word interjections ("okay", "ja", "hm") are ambiguous across Germanic langs.
-        if word_count <= 2 and top_conf < 0.55 and prev_lang:
-            return prev_lang, 0.60
-        if top_conf < 0.35 and prev_lang:
-            return prev_lang, 0.55
+        if word_count <= 2 and top_conf < 0.55 and safe_prev:
+            return safe_prev, 0.60
+        if top_conf < 0.35 and safe_prev:
+            return safe_prev, 0.55
         return top_code, top_conf
     except Exception:
-        return prev_lang or "en", 0.0
+        return fallback_lang, 0.0
 
 
 def _transcribe_whisper_single_pass(
@@ -240,6 +272,7 @@ def _transcribe_whisper_single_pass(
     compression_ratio_threshold: float,
     log_prob_threshold: Optional[float] = -1.0,
     hallucination_silence_threshold: Optional[float] = None,
+    allowed_languages: Optional[List[str]] = None,
 ):
     """Run Whisper with single-pass encoder reuse when auto-detecting language.
 
@@ -249,6 +282,10 @@ def _transcribe_whisper_single_pass(
     encode ONCE, run `model.detect_language(encoder_output)` in ~1 ms, and pass that exact
     `encoder_output` straight into `generate_segments()`.
     """
+    allowed = normalize_allowed_languages(allowed_languages)
+    if language is None and len(allowed) == 1:
+        language = allowed[0]
+
     if language is None and model.model.is_multilingual and audio.size <= 30 * 16000:
         try:
             from faster_whisper.tokenizer import Tokenizer
@@ -266,7 +303,17 @@ def _transcribe_whisper_single_pass(
 
             results = model.model.detect_language(encoder_output)[0]
             all_probs = [(tok[2:-2], float(prob)) for (tok, prob) in results]
-            det_lang, det_prob = all_probs[0]
+            if allowed:
+                allowed_set = set(allowed)
+                filtered = [(code, prob) for (code, prob) in all_probs if code in allowed_set]
+                if filtered:
+                    filtered.sort(key=lambda x: x[1], reverse=True)
+                    det_lang, det_prob = filtered[0]
+                    all_probs = filtered
+                else:
+                    det_lang, det_prob = allowed[0], 0.0
+            else:
+                det_lang, det_prob = all_probs[0]
 
             tokenizer = Tokenizer(
                 model.hf_tokenizer,
@@ -318,9 +365,40 @@ def _transcribe_whisper_single_pass(
         except Exception as exc:
             logger.warning("Single-pass Whisper fast-path fallback: %s", exc)
 
+    fallback_lang = language
+    if fallback_lang is None and allowed:
+        if len(allowed) == 1:
+            fallback_lang = allowed[0]
+        elif model.model.is_multilingual:
+            try:
+                det_res = model.detect_language(audio)
+                raw_probs = det_res[2] if isinstance(det_res, tuple) and len(det_res) >= 3 else []
+                allowed_set = set(allowed)
+                best_code = None
+                best_p = -1.0
+                for tok, p in raw_probs:
+                    code = (
+                        tok[2:-2]
+                        if isinstance(tok, str) and tok.startswith("<|") and tok.endswith("|>")
+                        else str(tok)
+                    )
+                    if code in allowed_set and float(p) > best_p:
+                        best_p = float(p)
+                        best_code = code
+                fallback_lang = best_code or allowed[0]
+            except Exception as exc:
+                logger.warning(
+                    "Fallback allowed-language detect failed (%s); defaulting to %s",
+                    exc,
+                    allowed[0],
+                )
+                fallback_lang = allowed[0]
+        else:
+            fallback_lang = allowed[0]
+
     return model.transcribe(
         audio,
-        language=language,
+        language=fallback_lang,
         beam_size=beam_size,
         best_of=best_of,
         patience=patience,
@@ -379,12 +457,17 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
             cmd = req["cmd"]
             audio = req["audio"]
             lang = normalize_whisper_language(req.get("source_language"))
+            allowed_langs = normalize_allowed_languages(req.get("allowed_languages"))
+            if lang is None and len(allowed_langs) == 1:
+                lang = allowed_langs[0]
             initial_prompt, hotwords = _build_prompt(req.get("keywords") or [], req.get("prev_context"))
 
             if cmd == "interim":
                 # Reuse cached high-confidence language hint on follow-up interims of the same utterance.
                 if lang is None and req.get("lang_hint"):
-                    lang = normalize_whisper_language(req.get("lang_hint"))
+                    hint = normalize_whisper_language(req.get("lang_hint"))
+                    if hint and (not allowed_langs or hint in allowed_langs):
+                        lang = hint
                 segments_iter, info = _transcribe_whisper_single_pass(
                     model,
                     audio,
@@ -400,6 +483,7 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                     hotwords=hotwords,
                     no_speech_threshold=0.65,
                     compression_ratio_threshold=2.2,
+                    allowed_languages=allowed_langs,
                 )
                 texts = []
                 for seg in segments_iter:
@@ -411,11 +495,14 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                 full = " ".join(t for t in texts if t).strip()
                 if is_hallucination(full):
                     full = ""
+                out_lang = info.language or (lang or (allowed_langs[0] if allowed_langs else "nl"))
+                if lang is None and allowed_langs and out_lang not in allowed_langs:
+                    out_lang = allowed_langs[0]
                 conn.send(
                     {
                         "ok": True,
                         "text": full,
-                        "language": info.language or (lang or "nl"),
+                        "language": out_lang,
                         "language_probability": float(info.language_probability or 0.0),
                         "words": [],
                         "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
@@ -444,6 +531,7 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                     compression_ratio_threshold=2.5,
                     log_prob_threshold=-1.3,
                     hallucination_silence_threshold=None,
+                    allowed_languages=allowed_langs,
                 )
                 texts = []
                 words = []
@@ -465,11 +553,14 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                 if is_hallucination(full):
                     full = ""
                     words = []
+                out_lang = info.language or (lang or (allowed_langs[0] if allowed_langs else "nl"))
+                if lang is None and allowed_langs and out_lang not in allowed_langs:
+                    out_lang = allowed_langs[0]
                 conn.send(
                     {
                         "ok": True,
                         "text": full,
-                        "language": info.language or (lang or "nl"),
+                        "language": out_lang,
                         "language_probability": float(info.language_probability or 0.0),
                         "words": words,
                         "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
@@ -548,6 +639,7 @@ def _onnx_asr_worker_loop(conn, spec: dict) -> None:
             audio_dur_s = float(audio.size) / 16000.0
             req_lang = normalize_whisper_language(req.get("source_language"))
             prev_lang = normalize_whisper_language(req.get("lang_hint"))
+            allowed_langs = normalize_allowed_languages(req.get("allowed_languages"))
             need_wt = bool(req.get("need_word_timestamps", False)) and cmd != "interim"
 
             words: List[Tuple[str, float, float, float]] = []
@@ -568,7 +660,9 @@ def _onnx_asr_worker_loop(conn, spec: dict) -> None:
                 full = ""
                 words = []
 
-            det_lang, det_prob = _detect_text_language(detector, full, req_lang, prev_lang)
+            det_lang, det_prob = _detect_text_language(
+                detector, full, req_lang, prev_lang, allowed_langs
+            )
             conn.send(
                 {
                     "ok": True,
@@ -910,6 +1004,7 @@ class SttEngine:
         prev_context: Optional[str] = None,
         lang_hint: Optional[str] = None,
         should_abort: Optional[Callable[[], bool]] = None,
+        allowed_languages: Optional[List[str]] = None,
     ) -> Optional[TranscriptionResult]:
         """Run a low-priority interim transcription; yields to finals and aborts if stale."""
         with self._cond:
@@ -930,6 +1025,7 @@ class SttEngine:
                     "keywords": keywords,
                     "prev_context": prev_context,
                     "lang_hint": lang_hint,
+                    "allowed_languages": normalize_allowed_languages(allowed_languages),
                 }
             )
         finally:
@@ -945,6 +1041,7 @@ class SttEngine:
         prev_context: Optional[str] = None,
         need_word_timestamps: bool = False,
         lang_hint: Optional[str] = None,
+        allowed_languages: Optional[List[str]] = None,
     ) -> TranscriptionResult:
         """Run a high-priority final transcription (preempts waiting interims)."""
         with self._cond:
@@ -966,6 +1063,7 @@ class SttEngine:
                     "prev_context": prev_context,
                     "need_word_timestamps": need_word_timestamps,
                     "lang_hint": lang_hint,
+                    "allowed_languages": normalize_allowed_languages(allowed_languages),
                 }
             )
         finally:

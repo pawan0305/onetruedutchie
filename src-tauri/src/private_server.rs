@@ -1,5 +1,6 @@
 //! Client for the self-hosted private GPU server (WebSocket STT + Speaker Fingerprinting + REST).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ pub struct PrivateServerConfig {
     pub target_language: String,
     pub translate: bool,
     pub keywords: Vec<String>,
+    /// Allowed ISO-639-1 language codes for auto-LID (empty = unrestricted).
+    pub allowed_languages: Vec<String>,
     /// Optional curated STT preset ID (e.g. "parakeet-v3" | "whisper-turbo" | "whisper-large-v3").
     pub stt_model: String,
 }
@@ -181,6 +184,40 @@ pub struct AssignedSpeakerDescriptor {
     pub is_self: bool,
     #[serde(default)]
     pub sample_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReidentifySegmentUpdate {
+    pub speaker: String,
+    #[serde(default)]
+    pub speaker_profile_id: Option<String>,
+    #[serde(default)]
+    pub speaker_cluster_id: Option<String>,
+    #[serde(default)]
+    pub speaker_color: Option<String>,
+    #[serde(default)]
+    pub speaker_confidence: Option<f32>,
+    #[serde(default)]
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReidentifyResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub matched_segments: usize,
+    #[serde(default)]
+    pub updates: HashMap<String, ReidentifySegmentUpdate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollFromSessionResponse {
+    pub speaker: SpeakerProfile,
+    #[serde(default)]
+    pub learned_samples: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +399,7 @@ pub async fn run_ws(
     init_obj.insert("target_language".into(), json!(cfg.target_language));
     init_obj.insert("translate".into(), json!(cfg.translate));
     init_obj.insert("keywords".into(), json!(cfg.keywords));
+    init_obj.insert("allowed_languages".into(), json!(cfg.allowed_languages));
     if !cfg.stt_model.trim().is_empty() {
         init_obj.insert("stt_model".into(), json!(cfg.stt_model.trim()));
     }
@@ -415,6 +453,7 @@ pub async fn run_ws(
                         audio_mode,
                         keywords,
                         stt_model,
+                        allowed_languages,
                     }) => {
                         let mut obj = serde_json::Map::new();
                         obj.insert("type".into(), json!("update_config"));
@@ -423,6 +462,9 @@ pub async fn run_ws(
                         if let Some(v) = source_language { obj.insert("source_language".into(), json!(v)); }
                         if let Some(v) = audio_mode { obj.insert("audio_mode".into(), json!(v)); }
                         if let Some(v) = keywords { obj.insert("keywords".into(), json!(v)); }
+                        if let Some(v) = allowed_languages {
+                            obj.insert("allowed_languages".into(), json!(v));
+                        }
                         if let Some(v) = stt_model {
                             if !v.trim().is_empty() {
                                 obj.insert("stt_model".into(), json!(v.trim()));
@@ -796,4 +838,70 @@ pub async fn delete_speaker(base_url: &str, token: &str, speaker_id: &str) -> Re
         return Err(anyhow!("delete speaker failed: {body}"));
     }
     Ok(())
+}
+
+pub async fn reidentify_session(
+    base_url: &str,
+    token: &str,
+    session_id: &str,
+    audio_mode: Option<&str>,
+) -> Result<ReidentifyResponse> {
+    let url = format!(
+        "{}/v1/speakers/reidentify",
+        base_url.trim().trim_end_matches('/')
+    );
+    let mut body = serde_json::Map::new();
+    body.insert("session_id".into(), json!(session_id));
+    if let Some(mode) = audio_mode.filter(|m| !m.trim().is_empty()) {
+        body.insert("audio_mode".into(), json!(mode));
+    }
+    let resp = with_auth(http_client().post(&url), token)
+        .json(&serde_json::Value::Object(body))
+        .send()
+        .await
+        .context("reidentify_session send")?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("reidentify failed HTTP {st}: {text}"));
+    }
+    resp.json().await.context("decode reidentify_session")
+}
+
+pub async fn enroll_from_session(
+    base_url: &str,
+    token: &str,
+    session_id: &str,
+    channel: Option<&str>,
+    cluster_id: Option<&str>,
+    name: Option<&str>,
+    is_self: bool,
+) -> Result<EnrollFromSessionResponse> {
+    let url = format!(
+        "{}/v1/speakers/enroll_from_session",
+        base_url.trim().trim_end_matches('/')
+    );
+    let mut body = serde_json::Map::new();
+    body.insert("session_id".into(), json!(session_id));
+    body.insert("is_self".into(), json!(is_self));
+    if let Some(ch) = channel.filter(|s| !s.trim().is_empty()) {
+        body.insert("channel".into(), json!(ch));
+    }
+    if let Some(cid) = cluster_id.filter(|s| !s.trim().is_empty()) {
+        body.insert("cluster_id".into(), json!(cid));
+    }
+    if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+        body.insert("name".into(), json!(n));
+    }
+    let resp = with_auth(http_client().post(&url), token)
+        .json(&serde_json::Value::Object(body))
+        .send()
+        .await
+        .context("enroll_from_session send")?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("enroll_from_session failed HTTP {st}: {text}"));
+    }
+    resp.json().await.context("decode enroll_from_session")
 }

@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,19 +17,34 @@ use uuid::Uuid;
 use crate::anthropic::ChatStreamEvent;
 use crate::audio;
 use crate::deepgram::{self, DeepgramConfig, DeepgramEvent};
-use crate::llm::LlmClient;
+use crate::llm::{self, LlmClient};
 use crate::macos_window;
 use crate::private_server::{
-    self, AssignSpeakerPayload, PrivateServerConfig, ServerEvent, ServerHealth, SpeakerProfile,
-    SttModelsResponse,
+    self, AssignSpeakerPayload, PrivateServerConfig, ReidentifySegmentUpdate, ServerEvent,
+    ServerHealth, SpeakerProfile, SttModelsResponse,
 };
 use crate::settings::{self, SettingsView};
 use crate::state::{AppState, ChatMessage, LiveSessionControl, Meeting, MeetingHandle, Segment};
-use crate::storage::{self, MeetingSummaryRow};
+use crate::storage::{self, MeetingSearchHit, MeetingSummaryRow};
+use crate::tray;
 
 #[derive(Serialize)]
 pub struct AskHandle {
     pub stream_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoTitleResult {
+    pub id: Uuid,
+    pub title: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SummaryResult {
+    pub summary: String,
+    pub updated_at: DateTime<Utc>,
+    pub template: String,
 }
 
 #[derive(Serialize)]
@@ -106,12 +121,64 @@ pub async fn set_server_config(
                     audio_mode: Some(mode),
                     keywords: None,
                     stt_model: None,
+                    allowed_languages: None,
                 });
             }
         }
     }
 
     settings::settings_view().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_copilot_settings(
+    auto_title: bool,
+    auto_summarize: bool,
+    allowed_languages: Vec<String>,
+    silence_alert_mins: u32,
+    call_detect_enabled: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SettingsView, String> {
+    tokio::task::spawn_blocking(move || {
+        settings::set_copilot_settings(
+            auto_title,
+            auto_summarize,
+            allowed_languages,
+            silence_alert_mins,
+            call_detect_enabled,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let resolved_langs = settings::read_allowed_languages();
+    if let Some(h) = state.current() {
+        if let Some(tx) = &h.control_tx {
+            let _ = tx.send(LiveSessionControl::UpdateConfig {
+                translate: None,
+                target_language: None,
+                source_language: None,
+                audio_mode: None,
+                keywords: None,
+                stt_model: None,
+                allowed_languages: Some(resolved_langs),
+            });
+        }
+    }
+    if !call_detect_enabled {
+        state.clear_call_detected();
+        tray::sync_tray(&state.app_handle);
+    }
+
+    settings::settings_view().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn dismiss_call_alert(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.dismiss_call_alert();
+    tray::sync_tray(&state.app_handle);
+    Ok(())
 }
 
 #[tauri::command]
@@ -187,6 +254,7 @@ pub async fn set_stt_model(
                 audio_mode: None,
                 keywords: None,
                 stt_model: Some(saved_preset.clone()),
+                allowed_languages: None,
             });
         }
     }
@@ -223,6 +291,27 @@ pub async fn unload_server_gpu() -> Result<ServerHealth, String> {
         .map_err(|e| e.to_string())
 }
 
+pub async fn unload_server_gpu_from_tray(state: Arc<AppState>) {
+    let (url, tok) = match settings::require_server() {
+        Ok(v) => v,
+        Err(err) => {
+            state.emit_main("error", json!({ "message": err.to_string() }));
+            return;
+        }
+    };
+    match private_server::unload_gpu(&url, &tok).await {
+        Ok(()) => {
+            state.emit_live("server:status", json!({ "state": "sleeping" }));
+        }
+        Err(err) => {
+            state.emit_main(
+                "error",
+                json!({ "message": format!("Free GPU failed: {err}") }),
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn set_translate_enabled(
     enabled: bool,
@@ -241,17 +330,17 @@ pub async fn set_translate_enabled(
                 audio_mode: None,
                 keywords: None,
                 stt_model: None,
+                allowed_languages: None,
             });
         }
     }
     settings::settings_view().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn set_overlay_mode(
+pub async fn set_overlay_mode_internal(
     mode: String,
-    state: State<'_, Arc<AppState>>,
-    app: AppHandle,
+    state: &Arc<AppState>,
+    app: &AppHandle,
 ) -> Result<SettingsView, String> {
     let mode_for_disk = mode.clone();
     tokio::task::spawn_blocking(move || settings::set_overlay_mode(&mode_for_disk))
@@ -264,17 +353,27 @@ pub async fn set_overlay_mode(
             macos_window::hide_overlay(&win);
         } else {
             let locked = settings::read_overlay_locked();
-            macos_window::show_overlay_non_activating(&app, &win, locked);
+            macos_window::show_overlay_non_activating(app, &win, locked);
         }
     }
 
     state.emit_both("overlay:mode", json!({ "mode": mode }));
+    tray::sync_tray(app);
 
     let view = settings::settings_view().map_err(|e| e.to_string())?;
     if mode != "off" {
-        emit_overlay_hydrate(&state, &view);
+        emit_overlay_hydrate(state, &view);
     }
     Ok(view)
+}
+
+#[tauri::command]
+pub async fn set_overlay_mode(
+    mode: String,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<SettingsView, String> {
+    set_overlay_mode_internal(mode, state.inner(), &app).await
 }
 
 fn emit_overlay_hydrate(state: &Arc<AppState>, view: &SettingsView) {
@@ -327,6 +426,7 @@ pub async fn set_vocab(
                 audio_mode: None,
                 keywords: Some(settings::read_keywords()),
                 stt_model: None,
+                allowed_languages: None,
             });
         }
     }
@@ -375,6 +475,7 @@ pub async fn set_source_language(
                 audio_mode: None,
                 keywords: None,
                 stt_model: None,
+                allowed_languages: None,
             });
         }
     }
@@ -400,6 +501,7 @@ pub async fn set_target_language(
                 audio_mode: None,
                 keywords: None,
                 stt_model: None,
+                allowed_languages: None,
             });
         }
     }
@@ -492,11 +594,14 @@ pub async fn enroll_voice_sample(
     seconds: Option<f32>,
     target_profile_id: Option<String>,
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<SpeakerProfile, String> {
     let (url, token) = settings::require_server().map_err(|e| e.to_string())?;
+    let _enroll_guard = state.inner().begin_mic_enroll();
     let pcm = audio::capture_mic_sample(&app, seconds.unwrap_or(5.0))
         .await
         .map_err(|e| e.to_string())?;
+    drop(_enroll_guard);
     let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
     private_server::enroll_speaker(
         &url,
@@ -741,6 +846,386 @@ pub async fn delete_speaker_profile(speaker_id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Apply retroactive server speaker re-identification updates and propagate speaker labels
+/// to adjacent short utterances (without their own embedding) on the same channel within 7s.
+fn apply_reidentify_updates(
+    segments: &mut [Segment],
+    updates: &HashMap<String, ReidentifySegmentUpdate>,
+) -> usize {
+    let n = segments.len();
+    let mut directly_updated = vec![false; n];
+    let mut updated_count = 0usize;
+
+    for (idx, seg) in segments.iter_mut().enumerate() {
+        let key = seg.id.to_string();
+        if let Some(upd) = updates.get(&key) {
+            seg.speaker = Some(upd.speaker.clone());
+            seg.speaker_profile_id = upd.speaker_profile_id.clone();
+            if let Some(cid) = &upd.speaker_cluster_id {
+                seg.speaker_cluster_id = Some(cid.clone());
+            }
+            if let Some(col) = &upd.speaker_color {
+                seg.speaker_color = Some(col.clone());
+            }
+            if let Some(conf) = upd.speaker_confidence {
+                seg.speaker_confidence = Some(conf);
+            }
+            seg.is_self = upd.is_self;
+            directly_updated[idx] = true;
+            updated_count += 1;
+        }
+    }
+
+    if updated_count == 0 {
+        return 0;
+    }
+
+    // 7-second short-utterance inheritance on the same audio channel.
+    const INHERIT_WINDOW_MS: i64 = 7_000;
+    let mut inherited: Vec<(
+        usize,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<f32>,
+        bool,
+    )> = Vec::new();
+
+    for i in 0..n {
+        if directly_updated[i] || !segments[i].is_final {
+            continue;
+        }
+        let target_ts = segments[i].started_at;
+        let target_ch = segments[i].channel.as_deref();
+
+        let mut best: Option<(i64, usize)> = None;
+        for j in 0..n {
+            if !directly_updated[j] {
+                continue;
+            }
+            if segments[j].channel.as_deref() != target_ch {
+                continue;
+            }
+            let diff_ms = (target_ts - segments[j].started_at).num_milliseconds().abs();
+            if diff_ms <= INHERIT_WINDOW_MS {
+                match best {
+                    None => best = Some((diff_ms, j)),
+                    Some((best_ms, best_j)) => {
+                        // Prefer strictly closer neighbor; on ties prefer preceding segment.
+                        if diff_ms < best_ms || (diff_ms == best_ms && j < i && best_j > i) {
+                            best = Some((diff_ms, j));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_, donor_idx)) = best {
+            let donor = &segments[donor_idx];
+            inherited.push((
+                i,
+                donor.speaker.clone(),
+                donor.speaker_profile_id.clone(),
+                donor.speaker_cluster_id.clone(),
+                donor.speaker_color.clone(),
+                donor.speaker_confidence,
+                donor.is_self,
+            ));
+        }
+    }
+
+    for (idx, speaker, profile_id, cluster_id, color, conf, is_self) in inherited {
+        let seg = &mut segments[idx];
+        seg.speaker = speaker;
+        seg.speaker_profile_id = profile_id;
+        seg.speaker_cluster_id = cluster_id;
+        seg.speaker_color = color;
+        seg.speaker_confidence = conf;
+        seg.is_self = is_self;
+        updated_count += 1;
+    }
+
+    updated_count
+}
+
+#[tauri::command]
+pub async fn reidentify_meeting_speakers(
+    id: Option<Uuid>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Meeting, String> {
+    let (url, token) = settings::require_server().map_err(|e| e.to_string())?;
+    let audio_mode = settings::read_audio_mode();
+
+    let live_handle = state.current().filter(|h| match id {
+        None => true,
+        Some(want) => h.meeting.read().id == want,
+    });
+
+    let meeting_id = if let Some(h) = &live_handle {
+        h.meeting.read().id
+    } else if let Some(mid) = id {
+        mid
+    } else {
+        return Err("no meeting selected".into());
+    };
+
+    let resp = private_server::reidentify_session(
+        &url,
+        &token,
+        &meeting_id.to_string(),
+        Some(&audio_mode),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Re-check if live meeting is still active & matching.
+    if let Some(h) = state.current().filter(|h| h.meeting.read().id == meeting_id) {
+        let snap = {
+            let mut m = h.meeting.write();
+            apply_reidentify_updates(&mut m.segments, &resp.updates);
+            m.clone()
+        };
+        h.mark_dirty();
+        state.emit_main("meeting:update", snap.clone());
+        return Ok(snap);
+    }
+
+    let dir = state.meetings_dir();
+    let updates = resp.updates;
+    let updated = tokio::task::spawn_blocking(move || -> anyhow::Result<Meeting> {
+        let mut m = storage::load_meeting(&dir, meeting_id)?;
+        apply_reidentify_updates(&mut m.segments, &updates);
+        storage::save_meeting(&dir, &m)?;
+        Ok(m)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    state.emit_main("meeting:update", updated.clone());
+    Ok(updated)
+}
+
+/// Decide whether to enroll self from the dedicated `"mic"` channel or from an explicit
+/// `is_self` cluster (essential for Room mode where every participant is recorded on `"mic"`).
+fn select_self_enroll_target(segments: &[Segment]) -> (Option<&'static str>, Option<String>) {
+    if segments
+        .iter()
+        .any(|s| s.is_final && s.is_self && s.speaker_cluster_id.as_deref() == Some("mic_self"))
+    {
+        return (Some("mic"), None);
+    }
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for seg in segments.iter().filter(|s| s.is_final && s.is_self) {
+        if let Some(cid) = seg
+            .speaker_cluster_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(entry) = counts.iter_mut().find(|(id, _)| id == cid) {
+                entry.1 += 1;
+            } else {
+                counts.push((cid.to_string(), 1));
+            }
+        }
+    }
+    if let Some((best_cid, _)) = counts.into_iter().max_by_key(|(_, c)| *c) {
+        return (None, Some(best_cid));
+    }
+    (Some("mic"), None)
+}
+
+#[tauri::command]
+pub async fn enroll_self_from_meeting(
+    id: Option<Uuid>,
+    name: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SpeakerProfile, String> {
+    let (url, token) = settings::require_server().map_err(|e| e.to_string())?;
+    let meeting = load_meeting_for_export(id, &state).await?;
+
+    let (channel, self_cluster_id) = select_self_enroll_target(&meeting.segments);
+
+    let resolved_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some("You"));
+
+    let resp = private_server::enroll_from_session(
+        &url,
+        &token,
+        &meeting.id.to_string(),
+        channel,
+        self_cluster_id.as_deref(),
+        resolved_name,
+        true,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(resp.speaker)
+}
+
+#[tauri::command]
+pub async fn toggle_segment_bookmark(
+    meeting_id: Option<Uuid>,
+    segment_id: Uuid,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let live_handle = state.current().filter(|h| match meeting_id {
+        None => true,
+        Some(want) => h.meeting.read().id == want,
+    });
+
+    if let Some(handle) = live_handle {
+        let (mid, updated_seg) = {
+            let mut m = handle.meeting.write();
+            let mid = m.id;
+            let seg = m
+                .segments
+                .iter_mut()
+                .rev()
+                .find(|s| s.id == segment_id)
+                .ok_or_else(|| "segment not found".to_string())?;
+            seg.bookmarked = !seg.bookmarked;
+            (mid, seg.clone())
+        };
+        handle.mark_dirty();
+        let bookmarked = updated_seg.bookmarked;
+        state.emit_main(
+            "segment:updated",
+            json!({ "meeting_id": mid, "segment": updated_seg }),
+        );
+        return Ok(bookmarked);
+    }
+
+    let Some(mid) = meeting_id else {
+        return Err("no meeting selected".into());
+    };
+    let dir = state.meetings_dir();
+    let updated_seg = tokio::task::spawn_blocking(move || -> anyhow::Result<Segment> {
+        let mut m = storage::load_meeting(&dir, mid)?;
+        let seg = m
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .ok_or_else(|| anyhow::anyhow!("segment not found"))?;
+        seg.bookmarked = !seg.bookmarked;
+        let cloned = seg.clone();
+        storage::save_meeting(&dir, &m)?;
+        Ok(cloned)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let bookmarked = updated_seg.bookmarked;
+    state.emit_main(
+        "segment:updated",
+        json!({ "meeting_id": mid, "segment": updated_seg }),
+    );
+    Ok(bookmarked)
+}
+
+#[tauri::command]
+pub async fn edit_segment_text(
+    meeting_id: Option<Uuid>,
+    segment_id: Uuid,
+    dutch: String,
+    english: Option<String>,
+    add_keyword: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Segment, String> {
+    let clean_dutch = dutch.trim().to_string();
+    if clean_dutch.is_empty() {
+        return Err("segment text cannot be empty".into());
+    }
+    let clean_english = english.map(|e| e.trim().to_string());
+
+    let live_handle = state.current().filter(|h| match meeting_id {
+        None => true,
+        Some(want) => h.meeting.read().id == want,
+    });
+
+    let (resolved_mid, updated_seg) = if let Some(handle) = live_handle {
+        let res = {
+            let mut m = handle.meeting.write();
+            let mid = m.id;
+            let seg = m
+                .segments
+                .iter_mut()
+                .rev()
+                .find(|s| s.id == segment_id)
+                .ok_or_else(|| "segment not found".to_string())?;
+            seg.dutch = clean_dutch;
+            if let Some(en) = clean_english {
+                seg.english = if en.is_empty() { None } else { Some(en) };
+            }
+            (mid, seg.clone())
+        };
+        handle.mark_dirty();
+        res
+    } else {
+        let Some(mid) = meeting_id else {
+            return Err("no meeting selected".into());
+        };
+        let dir = state.meetings_dir();
+        let seg = tokio::task::spawn_blocking(move || -> anyhow::Result<Segment> {
+            let mut m = storage::load_meeting(&dir, mid)?;
+            let seg = m
+                .segments
+                .iter_mut()
+                .find(|s| s.id == segment_id)
+                .ok_or_else(|| anyhow::anyhow!("segment not found"))?;
+            seg.dutch = clean_dutch;
+            if let Some(en) = clean_english {
+                seg.english = if en.is_empty() { None } else { Some(en) };
+            }
+            let cloned = seg.clone();
+            storage::save_meeting(&dir, &m)?;
+            Ok(cloned)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        (mid, seg)
+    };
+
+    if let Some(kw) = add_keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let updated_keywords = tokio::task::spawn_blocking(move || settings::add_keyword(&kw))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if let Some(h) = state.current() {
+            if let Some(tx) = &h.control_tx {
+                let _ = tx.send(LiveSessionControl::UpdateConfig {
+                    translate: None,
+                    target_language: None,
+                    source_language: None,
+                    audio_mode: None,
+                    keywords: Some(updated_keywords),
+                    stt_model: None,
+                    allowed_languages: None,
+                });
+            }
+        }
+    }
+
+    state.emit_main(
+        "segment:updated",
+        json!({ "meeting_id": resolved_mid, "segment": updated_seg }),
+    );
+    Ok(updated_seg)
+}
+
 // ------- meeting notes & tags -------
 
 #[tauri::command]
@@ -816,10 +1301,9 @@ pub async fn set_meeting_tags(
 
 // ------- meetings -------
 
-#[tauri::command]
-pub async fn start_meeting(
+pub async fn start_meeting_internal(
     title: Option<String>,
-    state: State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
 ) -> Result<Meeting, String> {
     if state.current().is_some() {
         return Err("a meeting is already running".into());
@@ -845,6 +1329,7 @@ pub async fn start_meeting(
         meeting: Arc::new(RwLock::new(meeting.clone())),
         cancel: cancel.clone(),
         paused: Arc::new(AtomicBool::new(false)),
+        pause_epoch: Arc::new(AtomicU64::new(0)),
         dirty: Arc::new(AtomicBool::new(true)),
         finished: Arc::new(Notify::new()),
         is_finished: Arc::new(AtomicBool::new(false)),
@@ -855,6 +1340,7 @@ pub async fn start_meeting(
         },
     });
     state.set_current(handle.clone());
+    tray::sync_tray(&state.app_handle);
 
     // Emit `meeting:started` BEFORE `server:status: waking` so Overlay resets cleanly first.
     state.emit_live("meeting:started", meeting.clone());
@@ -870,7 +1356,7 @@ pub async fn start_meeting(
         );
     }
 
-    let app_state = state.inner().clone();
+    let app_state = state.clone();
     tokio::spawn(async move {
         let res = if stt_provider == "server" {
             run_meeting_private_server(
@@ -899,6 +1385,7 @@ pub async fn start_meeting(
             app_state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
             app_state.clear_current();
             handle.signal_finished();
+            tray::sync_tray(&app_state.app_handle);
         }
     });
 
@@ -906,7 +1393,14 @@ pub async fn start_meeting(
 }
 
 #[tauri::command]
-pub async fn stop_meeting(state: State<'_, Arc<AppState>>) -> Result<Meeting, String> {
+pub async fn start_meeting(
+    title: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Meeting, String> {
+    start_meeting_internal(title, state.inner().clone()).await
+}
+
+pub async fn stop_meeting_internal(state: Arc<AppState>) -> Result<Meeting, String> {
     let Some(handle) = state.current() else {
         return Err("no meeting in progress".into());
     };
@@ -926,12 +1420,16 @@ pub async fn stop_meeting(state: State<'_, Arc<AppState>>) -> Result<Meeting, St
 }
 
 #[tauri::command]
+pub async fn stop_meeting(state: State<'_, Arc<AppState>>) -> Result<Meeting, String> {
+    stop_meeting_internal(state.inner().clone()).await
+}
+
+#[tauri::command]
 pub async fn current_meeting(state: State<'_, Arc<AppState>>) -> Result<Option<Meeting>, String> {
     Ok(state.current().map(|h| h.meeting.read().clone()))
 }
 
-#[tauri::command]
-pub async fn set_paused(paused: bool, state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+pub fn set_paused_internal(paused: bool, state: &Arc<AppState>) -> Result<bool, String> {
     let Some(handle) = state.current() else {
         return Err("no meeting in progress".into());
     };
@@ -942,8 +1440,15 @@ pub async fn set_paused(paused: bool, state: State<'_, Arc<AppState>>) -> Result
         state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
     }
     handle.paused.store(paused, Ordering::Relaxed);
+    handle.pause_epoch.fetch_add(1, Ordering::AcqRel);
     state.emit_live("meeting:paused", json!({ "paused": paused }));
+    tray::sync_tray(&state.app_handle);
     Ok(paused)
+}
+
+#[tauri::command]
+pub async fn set_paused(paused: bool, state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    set_paused_internal(paused, state.inner())
 }
 
 #[tauri::command]
@@ -965,6 +1470,7 @@ pub async fn set_meeting_title(
     {
         let mut m = handle.meeting.write();
         m.title = title;
+        m.title_edited = true;
     }
     handle.mark_dirty();
     let snapshot = handle.meeting.read().clone();
@@ -981,6 +1487,22 @@ pub async fn list_meetings(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn search_meetings(
+    query: String,
+    speaker: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<MeetingSearchHit>, String> {
+    let dir = state.meetings_dir();
+    let live_snap = state.current().map(|h| h.meeting.read().clone());
+    tokio::task::spawn_blocking(move || {
+        storage::search_meetings(&dir, &query, speaker.as_deref(), live_snap.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1202,7 +1724,11 @@ pub async fn rename_meeting(
 ) -> Result<(), String> {
     if let Some(handle) = state.current() {
         if handle.meeting.read().id == id {
-            handle.meeting.write().title = title.clone();
+            {
+                let mut m = handle.meeting.write();
+                m.title = title.clone();
+                m.title_edited = true;
+            }
             handle.mark_dirty();
             let snap = handle.meeting.read().clone();
             state.emit_main("meeting:update", snap);
@@ -1213,6 +1739,7 @@ pub async fn rename_meeting(
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let mut m = storage::load_meeting(&dir, id)?;
         m.title = title;
+        m.title_edited = true;
         storage::save_meeting(&dir, &m)
     })
     .await
@@ -1287,96 +1814,292 @@ pub async fn merge_meetings(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn regenerate_summary(
+fn merge_tags(existing: &mut Vec<String>, generated: &[String]) {
+    for tag in generated {
+        let clean = tag.trim().to_ascii_lowercase();
+        if !clean.is_empty() && !existing.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
+            existing.push(clean);
+        }
+    }
+}
+
+async fn run_auto_title(
+    state: Arc<AppState>,
     id: Option<Uuid>,
-    state: State<'_, Arc<AppState>>,
-) -> Result<(), String> {
+    force_overwrite: bool,
+) -> Result<AutoTitleResult, String> {
     let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
     let llm = LlmClient::from_settings(an_key, settings::read_target_language());
-    let app_state = state.inner().clone();
 
     let live_handle = state.current().filter(|h| match id {
         None => true,
         Some(want) => h.meeting.read().id == want,
     });
 
-    if let Some(handle) = live_handle {
-        let transcript = handle.meeting.read().source_text();
-        if transcript.trim().is_empty() {
-            return Ok(());
+    let (target_id, transcript) = if let Some(handle) = live_handle {
+        let m = handle.meeting.read();
+        if !force_overwrite && m.title_edited {
+            return Ok(AutoTitleResult {
+                id: m.id,
+                title: m.title.clone(),
+                tags: m.tags.clone(),
+            });
         }
-        let meeting = handle.meeting.clone();
-        let dirty = handle.dirty.clone();
-        tokio::spawn(async move {
-            match summarize_chunked(&llm, &transcript).await {
-                Ok((s, usage)) => {
-                    let now = Utc::now();
-                    {
-                        let mut m = meeting.write();
-                        m.summary = Some(s.clone());
-                        m.summary_updated_at = Some(now);
-                        m.cost.anthropic_input_tokens +=
-                            usage.input_tokens + usage.cache_creation_input_tokens;
-                        m.cost.anthropic_output_tokens += usage.output_tokens;
-                        m.cost.anthropic_cache_read_tokens += usage.cache_read_input_tokens;
-                    }
-                    dirty.store(true, Ordering::Release);
-                    emit_cost(&app_state, &meeting);
-                    app_state.emit_main("summary:update", json!({ "summary": s, "updated_at": now }));
-                }
-                Err(err) => {
-                    app_state.emit_main(
-                        "error",
-                        json!({ "message": format!("summary failed: {err}") }),
-                    );
-                }
-            }
-        });
-        return Ok(());
+        (m.id, m.source_text())
+    } else {
+        let Some(mid) = id else {
+            return Err("no meeting selected".into());
+        };
+        let dir = state.meetings_dir();
+        let m = tokio::task::spawn_blocking(move || storage::load_meeting(&dir, mid))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if !force_overwrite && m.title_edited {
+            return Ok(AutoTitleResult {
+                id: m.id,
+                title: m.title,
+                tags: m.tags,
+            });
+        }
+        (m.id, m.source_text())
+    };
+
+    if transcript.trim().is_empty() {
+        return Err("transcript is empty".into());
     }
 
-    let Some(meeting_id) = id else {
-        return Err("no meeting".into());
-    };
+    let (gen_title, gen_tags) = llm
+        .generate_title_and_tags(&transcript)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Re-check live state after async LLM call so a stop or manual edit during generation is respected.
+    if let Some(handle) = state.current().filter(|h| h.meeting.read().id == target_id) {
+        let (final_title, final_tags, snap) = {
+            let mut m = handle.meeting.write();
+            if force_overwrite || !m.title_edited {
+                m.title = gen_title;
+            }
+            merge_tags(&mut m.tags, &gen_tags);
+            (m.title.clone(), m.tags.clone(), m.clone())
+        };
+        handle.mark_dirty();
+        state.emit_main("meeting:update", snap);
+        return Ok(AutoTitleResult {
+            id: target_id,
+            title: final_title,
+            tags: final_tags,
+        });
+    }
+
     let dir = state.meetings_dir();
-    tokio::spawn(async move {
-        let load_dir = dir.clone();
-        let m = match tokio::task::spawn_blocking(move || storage::load_meeting(&load_dir, meeting_id))
+    let updated = tokio::task::spawn_blocking(move || -> anyhow::Result<Meeting> {
+        let mut m = storage::load_meeting(&dir, target_id)?;
+        if force_overwrite || !m.title_edited {
+            m.title = gen_title;
+        }
+        merge_tags(&mut m.tags, &gen_tags);
+        storage::save_meeting(&dir, &m)?;
+        Ok(m)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let result = AutoTitleResult {
+        id: updated.id,
+        title: updated.title.clone(),
+        tags: updated.tags.clone(),
+    };
+    state.emit_main("meeting:update", updated);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn auto_title_meeting(
+    id: Option<Uuid>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AutoTitleResult, String> {
+    run_auto_title(state.inner().clone(), id, true).await
+}
+
+async fn run_summarize(
+    state: Arc<AppState>,
+    id: Option<Uuid>,
+    template: Option<String>,
+    skip_if_exists: bool,
+) -> Result<SummaryResult, String> {
+    let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
+    let llm = LlmClient::from_settings(an_key, settings::read_target_language());
+    let template_id = llm::normalize_summary_template(template.as_deref()).to_string();
+
+    let live_handle = state.current().filter(|h| match id {
+        None => true,
+        Some(want) => h.meeting.read().id == want,
+    });
+
+    let (target_id, transcript, bookmarks, notes) = if let Some(handle) = live_handle {
+        let m = handle.meeting.read();
+        if skip_if_exists {
+            if let Some(existing) = &m.summary {
+                return Ok(SummaryResult {
+                    summary: existing.clone(),
+                    updated_at: m.summary_updated_at.unwrap_or_else(Utc::now),
+                    template: m
+                        .summary_template
+                        .clone()
+                        .unwrap_or_else(|| template_id.clone()),
+                });
+            }
+        }
+        (m.id, m.source_text(), m.bookmarked_text(), m.notes.clone())
+    } else {
+        let Some(mid) = id else {
+            return Err("no meeting".into());
+        };
+        let dir = state.meetings_dir();
+        let m = tokio::task::spawn_blocking(move || storage::load_meeting(&dir, mid))
             .await
-        {
-            Ok(Ok(m)) => m,
-            other => {
-                app_state.emit_main(
-                    "error",
-                    json!({ "message": format!("load failed: {other:?}") }),
-                );
-                return;
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if skip_if_exists {
+            if let Some(existing) = m.summary {
+                return Ok(SummaryResult {
+                    summary: existing,
+                    updated_at: m.summary_updated_at.unwrap_or_else(Utc::now),
+                    template: m
+                        .summary_template
+                        .unwrap_or_else(|| template_id.clone()),
+                });
+            }
+        }
+        (m.id, m.source_text(), m.bookmarked_text(), m.notes.clone())
+    };
+
+    if transcript.trim().is_empty() {
+        return Err("transcript is empty".into());
+    }
+
+    let (summary_text, usage) =
+        summarize_chunked(&llm, &transcript, &template_id, &bookmarks, &notes)
+            .await
+            .map_err(|e| e.to_string())?;
+    let now = Utc::now();
+
+    if let Some(handle) = state.current().filter(|h| h.meeting.read().id == target_id) {
+        let skipped = {
+            let mut m = handle.meeting.write();
+            if skip_if_exists && m.summary.is_some() {
+                Some(SummaryResult {
+                    summary: m.summary.clone().unwrap_or_default(),
+                    updated_at: m.summary_updated_at.unwrap_or(now),
+                    template: m
+                        .summary_template
+                        .clone()
+                        .unwrap_or_else(|| template_id.clone()),
+                })
+            } else {
+                m.summary = Some(summary_text.clone());
+                m.summary_updated_at = Some(now);
+                m.summary_template = Some(template_id.clone());
+                m.cost.anthropic_input_tokens +=
+                    usage.input_tokens + usage.cache_creation_input_tokens;
+                m.cost.anthropic_output_tokens += usage.output_tokens;
+                m.cost.anthropic_cache_read_tokens += usage.cache_read_input_tokens;
+                None
             }
         };
-        let transcript = m.source_text();
-        if transcript.trim().is_empty() {
-            return;
+        if let Some(existing) = skipped {
+            return Ok(existing);
         }
-        match summarize_chunked(&llm, &transcript).await {
-            Ok((s, usage)) => {
-                let now = Utc::now();
-                let mut updated = m.clone();
-                updated.summary = Some(s.clone());
-                updated.summary_updated_at = Some(now);
-                updated.cost.anthropic_input_tokens +=
-                    usage.input_tokens + usage.cache_creation_input_tokens;
-                updated.cost.anthropic_output_tokens += usage.output_tokens;
-                updated.cost.anthropic_cache_read_tokens += usage.cache_read_input_tokens;
-                let save_dir = dir.clone();
-                let to_save = updated.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || storage::save_meeting(&save_dir, &to_save))
-                        .await;
-                app_state.emit_main("summary:update", json!({ "summary": s, "updated_at": now }));
-                app_state.emit_main("meeting:update", updated);
+        handle.mark_dirty();
+        emit_cost(&state, &handle.meeting);
+        state.emit_main(
+            "summary:update",
+            json!({
+                "meeting_id": target_id,
+                "summary": summary_text,
+                "updated_at": now,
+                "template": template_id,
+            }),
+        );
+        return Ok(SummaryResult {
+            summary: summary_text,
+            updated_at: now,
+            template: template_id,
+        });
+    }
+
+    let dir = state.meetings_dir();
+    let s_for_save = summary_text.clone();
+    let t_for_save = template_id.clone();
+    let save_outcome = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(bool, Meeting)> {
+            let mut m = storage::load_meeting(&dir, target_id)?;
+            if skip_if_exists && m.summary.is_some() {
+                return Ok((false, m));
             }
-            Err(err) => {
+            m.summary = Some(s_for_save);
+            m.summary_updated_at = Some(now);
+            m.summary_template = Some(t_for_save);
+            m.cost.anthropic_input_tokens += usage.input_tokens + usage.cache_creation_input_tokens;
+            m.cost.anthropic_output_tokens += usage.output_tokens;
+            m.cost.anthropic_cache_read_tokens += usage.cache_read_input_tokens;
+            storage::save_meeting(&dir, &m)?;
+            Ok((true, m))
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let (wrote, updated) = save_outcome;
+    if !wrote {
+        return Ok(SummaryResult {
+            summary: updated.summary.unwrap_or_default(),
+            updated_at: updated.summary_updated_at.unwrap_or(now),
+            template: updated.summary_template.unwrap_or(template_id),
+        });
+    }
+
+    state.emit_main(
+        "summary:update",
+        json!({
+            "meeting_id": target_id,
+            "summary": summary_text,
+            "updated_at": now,
+            "template": template_id,
+        }),
+    );
+    state.emit_main("meeting:update", updated);
+
+    Ok(SummaryResult {
+        summary: summary_text,
+        updated_at: now,
+        template: template_id,
+    })
+}
+
+#[tauri::command]
+pub async fn summarize(
+    id: Option<Uuid>,
+    template: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SummaryResult, String> {
+    run_summarize(state.inner().clone(), id, template, false).await
+}
+
+#[tauri::command]
+pub async fn regenerate_summary(
+    id: Option<Uuid>,
+    template: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let app_state = state.inner().clone();
+    tokio::spawn(async move {
+        if let Err(err) = run_summarize(app_state.clone(), id, template, false).await {
+            if err != "transcript is empty" {
                 app_state.emit_main(
                     "error",
                     json!({ "message": format!("summary failed: {err}") }),
@@ -1384,6 +2107,70 @@ pub async fn regenerate_summary(
             }
         }
     });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn update_summary_text(
+    id: Option<Uuid>,
+    summary: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.current() {
+        let live_id = handle.meeting.read().id;
+        if id.map(|i| i == live_id).unwrap_or(true) {
+            let (updated_at, template) = {
+                let mut m = handle.meeting.write();
+                m.summary = Some(summary.clone());
+                let at = *m.summary_updated_at.get_or_insert_with(Utc::now);
+                let tpl = m
+                    .summary_template
+                    .clone()
+                    .unwrap_or_else(|| "executive".to_string());
+                (at, tpl)
+            };
+            handle.mark_dirty();
+            state.emit_main(
+                "summary:update",
+                json!({
+                    "meeting_id": live_id,
+                    "summary": summary,
+                    "updated_at": updated_at,
+                    "template": template,
+                }),
+            );
+            return Ok(());
+        }
+    }
+    let Some(meeting_id) = id else {
+        return Err("no meeting".into());
+    };
+    let dir = state.meetings_dir();
+    let updated = tokio::task::spawn_blocking(move || -> anyhow::Result<Meeting> {
+        let mut m = storage::load_meeting(&dir, meeting_id)?;
+        m.summary = Some(summary);
+        if m.summary_updated_at.is_none() {
+            m.summary_updated_at = Some(Utc::now());
+        }
+        storage::save_meeting(&dir, &m)?;
+        Ok(m)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    if let Some(sum) = &updated.summary {
+        state.emit_main(
+            "summary:update",
+            json!({
+                "meeting_id": updated.id,
+                "summary": sum,
+                "updated_at": updated.summary_updated_at.unwrap_or_else(Utc::now),
+                "template": updated.summary_template.clone().unwrap_or_else(|| "executive".to_string()),
+            }),
+        );
+    }
+    state.emit_main("meeting:update", updated);
     Ok(())
 }
 
@@ -1635,6 +2422,7 @@ async fn run_meeting_private_server(
                     target_language: settings::read_target_language(),
                     translate: server_does_translation && settings::read_translate_enabled(),
                     keywords: settings::read_keywords(),
+                    allowed_languages: settings::read_allowed_languages(),
                     stt_model: settings::read_stt_model(),
                 };
 
@@ -1749,13 +2537,18 @@ async fn run_meeting_private_server(
     let mut save_timer = tokio::time::interval(Duration::from_secs(15));
     save_timer.tick().await;
     let mut stt_ready_emitted = false;
+    let mut last_speech_at = Instant::now();
+    let mut silence_alert_sent = false;
+    let mut was_paused = false;
+    let mut last_pause_epoch = handle.pause_epoch.load(Ordering::Acquire);
+    let mut auto_titled_live = false;
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             evt = srv_rx.recv() => {
                 let Some(evt) = evt else { break };
-                handle_server_event(
+                let (saw_speech, added_final) = handle_server_event(
                     evt,
                     &state,
                     &meeting,
@@ -1764,6 +2557,13 @@ async fn run_meeting_private_server(
                     &mut stt_ready_emitted,
                 )
                 .await;
+                if saw_speech {
+                    last_speech_at = Instant::now();
+                    silence_alert_sent = false;
+                }
+                if added_final && !auto_titled_live {
+                    maybe_trigger_live_auto_title(&state, &meeting, &mut auto_titled_live);
+                }
             }
             _ = save_timer.tick() => {
                 if dirty.swap(false, Ordering::AcqRel) {
@@ -1775,6 +2575,15 @@ async fn run_meeting_private_server(
                         }
                     });
                 }
+                check_silence_guard(
+                    &state,
+                    handle.paused.load(Ordering::Relaxed),
+                    handle.pause_epoch.load(Ordering::Acquire),
+                    &mut last_pause_epoch,
+                    &mut last_speech_at,
+                    &mut silence_alert_sent,
+                    &mut was_paused,
+                );
             }
         }
     }
@@ -1788,10 +2597,12 @@ async fn run_meeting_private_server(
     let dir = state.meetings_dir();
     let save_snap = snap.clone();
     let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir, &save_snap)).await;
-    state.emit_live("meeting:stopped", snap);
+    state.emit_live("meeting:stopped", snap.clone());
     state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
     state.clear_current();
     handle.signal_finished();
+    tray::sync_tray(&state.app_handle);
+    spawn_post_stop_copilot(state.clone(), snap);
     Ok(())
 }
 
@@ -1802,7 +2613,9 @@ async fn handle_server_event(
     dirty: &Arc<AtomicBool>,
     external_llm: &Option<Arc<LlmClient>>,
     stt_ready_emitted: &mut bool,
-) {
+) -> (bool, bool) {
+    let mut saw_speech = false;
+    let mut added_final = false;
     match evt {
         ServerEvent::Ready {
             stt_preset,
@@ -1904,6 +2717,9 @@ async fn handle_server_event(
             is_self,
             stt_ms,
         } => {
+            if !text.trim().is_empty() {
+                saw_speech = true;
+            }
             let id = Uuid::parse_str(&segment_id).unwrap_or_else(|_| Uuid::new_v4());
             let seg = Segment {
                 id,
@@ -1924,6 +2740,7 @@ async fn handle_server_event(
                 } else {
                     Some(stable_text)
                 },
+                bookmarked: false,
                 is_final: false,
             };
             state.emit_live("segment:pending", seg);
@@ -1952,8 +2769,10 @@ async fn handle_server_event(
             stt_ms,
         } => {
             if text.trim().is_empty() {
-                return;
+                return (saw_speech, added_final);
             }
+            saw_speech = true;
+            added_final = true;
             let id = Uuid::parse_str(&segment_id).unwrap_or_else(|_| Uuid::new_v4());
             let ts = DateTime::parse_from_rfc3339(&started_at)
                 .map(|d| d.with_timezone(&Utc))
@@ -1985,6 +2804,7 @@ async fn handle_server_event(
                 language,
                 is_self,
                 stable_text: None,
+                bookmarked: false,
                 is_final: true,
             };
             {
@@ -2112,6 +2932,7 @@ async fn handle_server_event(
             tracing::info!("private server session closed");
         }
     }
+    (saw_speech, added_final)
 }
 
 // ------- meeting orchestrator: Deepgram cloud fallback -------
@@ -2238,13 +3059,26 @@ async fn run_meeting_deepgram(
     let mut pending_id: Option<(Uuid, DateTime<Utc>, String)> = None;
     let mut save_timer = tokio::time::interval(Duration::from_secs(15));
     save_timer.tick().await;
+    let mut last_speech_at = Instant::now();
+    let mut silence_alert_sent = false;
+    let mut was_paused = false;
+    let mut last_pause_epoch = handle.pause_epoch.load(Ordering::Acquire);
+    let mut auto_titled_live = false;
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             evt = dg_rx.recv() => {
                 let Some(evt) = evt else { break };
-                handle_dg_event(evt, &mut pending_id, &state, &meeting, &dirty, &llm).await;
+                let (saw_speech, added_final) =
+                    handle_dg_event(evt, &mut pending_id, &state, &meeting, &dirty, &llm).await;
+                if saw_speech {
+                    last_speech_at = Instant::now();
+                    silence_alert_sent = false;
+                }
+                if added_final && !auto_titled_live {
+                    maybe_trigger_live_auto_title(&state, &meeting, &mut auto_titled_live);
+                }
             }
             _ = save_timer.tick() => {
                 if dirty.swap(false, Ordering::AcqRel) {
@@ -2256,6 +3090,15 @@ async fn run_meeting_deepgram(
                         }
                     });
                 }
+                check_silence_guard(
+                    &state,
+                    handle.paused.load(Ordering::Relaxed),
+                    handle.pause_epoch.load(Ordering::Acquire),
+                    &mut last_pause_epoch,
+                    &mut last_speech_at,
+                    &mut silence_alert_sent,
+                    &mut was_paused,
+                );
             }
         }
     }
@@ -2268,10 +3111,12 @@ async fn run_meeting_deepgram(
     let dir = state.meetings_dir();
     let save_snap = snap.clone();
     let _ = tokio::task::spawn_blocking(move || storage::save_meeting(&dir, &save_snap)).await;
-    state.emit_live("meeting:stopped", snap);
+    state.emit_live("meeting:stopped", snap.clone());
     state.emit_main("audio:level", json!({ "mic": 0.0, "sys": 0.0 }));
     state.clear_current();
     handle.signal_finished();
+    tray::sync_tray(&state.app_handle);
+    spawn_post_stop_copilot(state.clone(), snap);
     Ok(())
 }
 
@@ -2307,7 +3152,9 @@ async fn handle_dg_event(
     meeting: &Arc<RwLock<Meeting>>,
     dirty: &Arc<AtomicBool>,
     llm: &Arc<LlmClient>,
-) {
+) -> (bool, bool) {
+    let mut saw_speech = false;
+    let mut added_final = false;
     match evt {
         DeepgramEvent::Stats { bytes_since_last } => {
             let seconds = bytes_since_last as f64 / 32_000.0;
@@ -2337,8 +3184,9 @@ async fn handle_dg_event(
         }
         DeepgramEvent::Interim { text, .. } => {
             if text.trim().is_empty() {
-                return;
+                return (saw_speech, added_final);
             }
+            saw_speech = true;
             let (id, started_at, last_text) =
                 pending.get_or_insert_with(|| (Uuid::new_v4(), Utc::now(), String::new()));
             *last_text = text.clone();
@@ -2357,6 +3205,7 @@ async fn handle_dg_event(
                 language: None,
                 is_self: false,
                 stable_text: None,
+                bookmarked: false,
                 is_final: false,
             };
             state.emit_live("segment:pending", seg);
@@ -2367,8 +3216,10 @@ async fn handle_dg_event(
                 .take()
                 .unwrap_or_else(|| (Uuid::new_v4(), Utc::now(), String::new()));
             if trimmed.is_empty() {
-                return;
+                return (saw_speech, added_final);
             }
+            saw_speech = true;
+            added_final = true;
             let translate_on = settings::read_translate_enabled();
             let target = settings::read_target_language();
             let skip_translate = !translate_on || lang_matches_target(&language, &target);
@@ -2388,6 +3239,7 @@ async fn handle_dg_event(
                 language,
                 is_self: false,
                 stable_text: None,
+                bookmarked: false,
                 is_final: true,
             };
             {
@@ -2410,6 +3262,8 @@ async fn handle_dg_event(
             if let Some((id, started_at, text)) = pending.take() {
                 let trimmed = text.trim().to_string();
                 if !trimmed.is_empty() {
+                    saw_speech = true;
+                    added_final = true;
                     let translate_on = settings::read_translate_enabled();
                     let done = Segment {
                         id,
@@ -2426,6 +3280,7 @@ async fn handle_dg_event(
                         language: None,
                         is_self: false,
                         stable_text: None,
+                        bookmarked: false,
                         is_final: true,
                     };
                     {
@@ -2453,6 +3308,7 @@ async fn handle_dg_event(
             tracing::info!("deepgram session closed");
         }
     }
+    (saw_speech, added_final)
 }
 
 fn spawn_translate(
@@ -2500,10 +3356,15 @@ fn spawn_translate(
 async fn summarize_chunked(
     llm: &LlmClient,
     transcript: &str,
+    template: &str,
+    bookmarks: &str,
+    notes: &str,
 ) -> Result<(String, crate::anthropic::Usage)> {
     const MAX_SINGLE_CHARS: usize = 18_000;
     if transcript.len() <= MAX_SINGLE_CHARS {
-        return llm.summarize(transcript).await;
+        return llm
+            .summarize_with_template(transcript, template, bookmarks, notes)
+            .await;
     }
     let mut chunks: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -2521,18 +3382,120 @@ async fn summarize_chunked(
     let mut total_usage = crate::anthropic::Usage::default();
     let mut partials: Vec<String> = Vec::new();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let (part, u) = llm.summarize(chunk).await?;
+        let (part, u) = llm
+            .summarize_with_template(chunk, "executive", "", "")
+            .await?;
         total_usage.input_tokens += u.input_tokens + u.cache_creation_input_tokens;
         total_usage.output_tokens += u.output_tokens;
         total_usage.cache_read_input_tokens += u.cache_read_input_tokens;
         partials.push(format!("Part {}:\n{}", idx + 1, part.trim()));
     }
     let combined = partials.join("\n\n");
-    let (final_sum, u) = llm.summarize(&combined).await?;
+    let (final_sum, u) = llm
+        .summarize_with_template(&combined, template, bookmarks, notes)
+        .await?;
     total_usage.input_tokens += u.input_tokens + u.cache_creation_input_tokens;
     total_usage.output_tokens += u.output_tokens;
     total_usage.cache_read_input_tokens += u.cache_read_input_tokens;
     Ok((final_sum, total_usage))
+}
+
+fn check_silence_guard(
+    state: &Arc<AppState>,
+    paused: bool,
+    pause_epoch: u64,
+    last_pause_epoch: &mut u64,
+    last_speech_at: &mut Instant,
+    silence_alert_sent: &mut bool,
+    was_paused: &mut bool,
+) {
+    if pause_epoch != *last_pause_epoch {
+        *last_pause_epoch = pause_epoch;
+        *last_speech_at = Instant::now();
+        *silence_alert_sent = false;
+        *was_paused = paused;
+        return;
+    }
+    if paused {
+        *last_speech_at = Instant::now();
+        *was_paused = true;
+        return;
+    }
+    if *was_paused {
+        *last_speech_at = Instant::now();
+        *was_paused = false;
+        *silence_alert_sent = false;
+        return;
+    }
+    let threshold_mins = settings::read_silence_alert_mins();
+    if threshold_mins == 0 || *silence_alert_sent {
+        return;
+    }
+    let silent_secs = last_speech_at.elapsed().as_secs();
+    if silent_secs >= (threshold_mins as u64) * 60 {
+        *silence_alert_sent = true;
+        state.emit_main("meeting:silence_alert", json!({ "silent_secs": silent_secs }));
+    }
+}
+
+fn maybe_trigger_live_auto_title(
+    state: &Arc<AppState>,
+    meeting: &Arc<RwLock<Meeting>>,
+    auto_titled_live: &mut bool,
+) {
+    if *auto_titled_live || !settings::read_auto_title() {
+        return;
+    }
+    let maybe_id = {
+        let m = meeting.read();
+        let final_count = m.segments.iter().filter(|s| s.is_final).count();
+        if final_count >= 15 && !m.title_edited && is_default_title(&m.title) {
+            Some(m.id)
+        } else {
+            None
+        }
+    };
+    if let Some(mid) = maybe_id {
+        *auto_titled_live = true;
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_auto_title(st, Some(mid), false).await {
+                tracing::warn!(%err, "live auto-title failed");
+            }
+        });
+    }
+}
+
+/// Non-blocking post-stop copilot pipeline: runs auto-title and optional auto-summarize
+/// immediately after stopping while the local GPU is still warm.
+fn spawn_post_stop_copilot(state: Arc<AppState>, snap: Meeting) {
+    let final_count = snap.segments.iter().filter(|s| s.is_final).count();
+    if final_count < 4 {
+        return;
+    }
+    let want_title =
+        settings::read_auto_title() && !snap.title_edited && is_default_title(&snap.title);
+    let want_summary = settings::read_auto_summarize() && snap.summary.is_none();
+    if !want_title && !want_summary {
+        return;
+    }
+    if settings::require_llm_credentials().is_err() {
+        return;
+    }
+
+    let meeting_id = snap.id;
+    tokio::spawn(async move {
+        if want_title {
+            if let Err(err) = run_auto_title(state.clone(), Some(meeting_id), false).await {
+                tracing::warn!(%err, "post-stop auto-title failed");
+            }
+        }
+        if want_summary {
+            if let Err(err) = run_summarize(state.clone(), Some(meeting_id), None, true).await {
+                tracing::warn!(%err, "post-stop auto-summarize failed");
+            }
+        }
+    });
 }
 
 fn emit_cost(state: &Arc<AppState>, meeting: &Arc<RwLock<Meeting>>) {
@@ -2542,4 +3505,106 @@ fn emit_cost(state: &Arc<AppState>, meeting: &Arc<RwLock<Meeting>>) {
 
 fn default_title() -> String {
     Utc::now().format("Meeting · %Y-%m-%d %H:%M").to_string()
+}
+
+fn is_default_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t.starts_with("Meeting · ")
+        || t.starts_with("Meeting - ")
+        || t == "Untitled Meeting"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    fn seg(ts: DateTime<Utc>, channel: &str, text: &str) -> Segment {
+        Segment {
+            id: Uuid::new_v4(),
+            started_at: ts,
+            dutch: text.into(),
+            english: None,
+            speaker: Some("Speaker 1".into()),
+            speaker_id: None,
+            speaker_profile_id: None,
+            speaker_cluster_id: Some("c0".into()),
+            speaker_color: Some("#888888".into()),
+            speaker_confidence: None,
+            channel: Some(channel.into()),
+            language: Some("nl".into()),
+            is_self: false,
+            stable_text: None,
+            bookmarked: false,
+            is_final: true,
+        }
+    }
+
+    #[test]
+    fn reidentify_propagates_within_7s_on_same_channel_only() {
+        let t0 = Utc::now();
+        let s0 = seg(t0, "sys", "Long utterance by Klaas");
+        let s1 = seg(t0 + ChronoDuration::seconds(5), "sys", "Ja klopt");
+        let s2 = seg(t0 + ChronoDuration::seconds(5), "mic", "Okay");
+        let s3 = seg(t0 + ChronoDuration::seconds(15), "sys", "Later short");
+
+        let mut segs = vec![s0.clone(), s1, s2, s3];
+        let mut updates = HashMap::new();
+        updates.insert(
+            s0.id.to_string(),
+            ReidentifySegmentUpdate {
+                speaker: "Klaas".into(),
+                speaker_profile_id: Some("prof-1".into()),
+                speaker_cluster_id: Some("c1".into()),
+                speaker_color: Some("#22c55e".into()),
+                speaker_confidence: Some(0.91),
+                is_self: false,
+            },
+        );
+
+        let updated = apply_reidentify_updates(&mut segs, &updates);
+        assert_eq!(updated, 2);
+        assert_eq!(segs[0].speaker.as_deref(), Some("Klaas"));
+        // Within 7s on same "sys" channel -> inherits Klaas.
+        assert_eq!(segs[1].speaker.as_deref(), Some("Klaas"));
+        assert_eq!(segs[1].speaker_profile_id.as_deref(), Some("prof-1"));
+        // Different channel "mic" -> does NOT inherit.
+        assert_eq!(segs[2].speaker.as_deref(), Some("Speaker 1"));
+        // > 7s away (15s) -> does NOT inherit.
+        assert_eq!(segs[3].speaker.as_deref(), Some("Speaker 1"));
+    }
+
+    #[test]
+    fn default_title_detection() {
+        assert!(is_default_title(&default_title()));
+        assert!(is_default_title("Meeting · 2026-12-16 14:00"));
+        assert!(!is_default_title("Q4 Architecture Review"));
+    }
+
+    #[test]
+    fn self_enroll_target_handles_call_room_and_fallback() {
+        let t0 = Utc::now();
+
+        // 1. Call mode with mic_self -> channel="mic", cluster_id=None
+        let mut s_call = seg(t0, "mic", "Hello");
+        s_call.is_self = true;
+        s_call.speaker_cluster_id = Some("mic_self".into());
+        assert_eq!(select_self_enroll_target(&[s_call]), (Some("mic"), None));
+
+        // 2. Room mode where all participants are on "mic" and user is labeled is_self on c2
+        let mut s_other = seg(t0, "mic", "Colleague talking");
+        s_other.speaker_cluster_id = Some("c1".into());
+        let mut s_room_self = seg(t0 + ChronoDuration::seconds(2), "mic", "Me talking");
+        s_room_self.is_self = true;
+        s_room_self.speaker_cluster_id = Some("c2".into());
+        assert_eq!(
+            select_self_enroll_target(&[s_other, s_room_self]),
+            (None, Some("c2".into()))
+        );
+
+        // 3. Unlabeled fallback -> channel="mic", cluster_id=None
+        let s_unlabeled = seg(t0, "mic", "Unlabeled");
+        assert_eq!(select_self_enroll_target(&[s_unlabeled]), (Some("mic"), None));
+    }
 }

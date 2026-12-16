@@ -1,5 +1,6 @@
 mod anthropic;
 mod audio;
+mod call_detector;
 mod commands;
 mod deepgram;
 mod llm;
@@ -9,6 +10,7 @@ mod private_server;
 mod settings;
 mod state;
 mod storage;
+mod tray;
 
 use std::sync::{Arc, Mutex};
 
@@ -52,7 +54,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v1.0.0 starting");
+    tracing::info!("OneTrueDutchie v1.3.0 starting");
 
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -63,8 +65,13 @@ pub fn run() {
                 .expect("could not resolve app data dir");
             std::fs::create_dir_all(&data_dir).ok();
 
-            let state = AppState::new(app_handle.clone(), data_dir);
-            app.manage(Arc::new(state));
+            let state = Arc::new(AppState::new(app_handle.clone(), data_dir));
+            app.manage(state.clone());
+
+            if let Err(err) = tray::setup_tray(&app_handle) {
+                tracing::warn!(?err, "failed to initialize macOS menu bar tray");
+            }
+            call_detector::spawn_call_detector(state);
 
             let mode = settings::read_overlay_mode();
             let locked = settings::read_overlay_locked();
@@ -109,6 +116,8 @@ pub fn run() {
             commands::get_settings,
             commands::set_api_keys,
             commands::set_server_config,
+            commands::set_copilot_settings,
+            commands::dismiss_call_alert,
             commands::check_server_health,
             commands::list_server_stt_models,
             commands::set_stt_model,
@@ -127,10 +136,14 @@ pub fn run() {
             commands::save_overlay_geometry,
             commands::list_speakers,
             commands::enroll_voice_sample,
+            commands::enroll_self_from_meeting,
+            commands::reidentify_meeting_speakers,
             commands::assign_segment_speaker,
             commands::update_speaker_profile,
             commands::merge_speaker_profiles,
             commands::delete_speaker_profile,
+            commands::toggle_segment_bookmark,
+            commands::edit_segment_text,
             commands::set_meeting_notes,
             commands::set_meeting_tags,
             commands::start_meeting,
@@ -139,6 +152,7 @@ pub fn run() {
             commands::is_paused,
             commands::current_meeting,
             commands::list_meetings,
+            commands::search_meetings,
             commands::load_meeting,
             commands::delete_meeting,
             commands::rename_meeting,
@@ -148,6 +162,9 @@ pub fn run() {
             commands::export_cleaned_translated_transcript_file,
             commands::export_meeting_json,
             commands::ask_question,
+            commands::auto_title_meeting,
+            commands::summarize,
+            commands::update_summary_text,
             commands::regenerate_summary,
             commands::set_meeting_title,
         ])

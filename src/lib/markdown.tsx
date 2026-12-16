@@ -3,8 +3,29 @@ import React, { memo } from "react";
 /**
  * Lightweight, zero-dependency, XSS-safe Markdown renderer (pure React nodes)
  * for SummaryPane and ChatPane. Supports headings, bullet/numbered lists,
- * inline **bold**, *italic*, and `code`.
+ * interactive task checkboxes (`- [ ]` / `- [x]`), inline **bold**, *italic*,
+ * and `code`.
  */
+
+const TASK_ITEM_RE = /^[-*•]\s+\[([ xX])\]\s*(.*)$/;
+
+/**
+ * Pure helper to toggle a single `- [ ]` / `- [x]` checkbox at 0-based `lineIndex`
+ * while preserving the rest of the Markdown verbatim.
+ */
+export function toggleMarkdownTaskLine(
+  markdown: string,
+  lineIndex: number,
+  checked: boolean,
+): string {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  if (lineIndex < 0 || lineIndex >= lines.length) return markdown;
+  lines[lineIndex] = lines[lineIndex].replace(
+    /^(\s*[-*•]\s+)\[[ xX]\]/,
+    `$1[${checked ? "x" : " "}]`,
+  );
+  return lines.join("\n");
+}
 
 function renderInline(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
@@ -42,11 +63,13 @@ function renderInline(text: string): React.ReactNode[] {
 interface MarkdownTextProps {
   text: string;
   className?: string;
+  onToggleTask?: (lineIndex: number, checked: boolean) => void;
 }
 
 export const MarkdownText = memo(function MarkdownText({
   text,
   className,
+  onToggleTask,
 }: MarkdownTextProps) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
@@ -76,12 +99,48 @@ export const MarkdownText = memo(function MarkdownText({
       continue;
     }
 
-    // Unordered list (- item or * item or • item)
+    // Unordered list (- item, * item, • item, or task checkbox - [ ] / - [x])
     if (/^[-*•]\s+/.test(trimmed)) {
       const items: React.ReactNode[] = [];
       while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-        const itemText = lines[i].trim().replace(/^[-*•]\s+/, "");
-        items.push(<li key={items.length}>{renderInline(itemText)}</li>);
+        const lineIdx = i;
+        const rawTrimmed = lines[i].trim();
+        const taskMatch = rawTrimmed.match(TASK_ITEM_RE);
+        if (taskMatch) {
+          const isChecked = taskMatch[1].toLowerCase() === "x";
+          const taskBody = taskMatch[2];
+          items.push(
+            <li
+              key={items.length}
+              className={`md-task-item${isChecked ? " checked" : ""}`}
+            >
+              {onToggleTask ? (
+                <label className="md-task-label">
+                  <input
+                    type="checkbox"
+                    className="md-task-checkbox"
+                    checked={isChecked}
+                    onChange={(e) => onToggleTask(lineIdx, e.target.checked)}
+                  />
+                  <span className="md-task-text">{renderInline(taskBody)}</span>
+                </label>
+              ) : (
+                <span className="md-task-label static">
+                  <span
+                    className={`md-task-box${isChecked ? " checked" : ""}`}
+                    aria-hidden="true"
+                  >
+                    {isChecked ? "✓" : ""}
+                  </span>
+                  <span className="md-task-text">{renderInline(taskBody)}</span>
+                </span>
+              )}
+            </li>,
+          );
+        } else {
+          const itemText = rawTrimmed.replace(/^[-*•]\s+/, "");
+          items.push(<li key={items.length}>{renderInline(itemText)}</li>);
+        }
         i++;
       }
       blocks.push(

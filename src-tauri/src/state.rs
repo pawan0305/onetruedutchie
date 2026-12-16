@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
@@ -52,6 +53,9 @@ pub struct Segment {
     /// Optional stabilized word prefix for live interims (never persisted for finals).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_text: Option<String>,
+    /// True if the user starred/bookmarked this moment.
+    #[serde(default)]
+    pub bookmarked: bool,
     pub is_final: bool,
 }
 
@@ -87,6 +91,12 @@ pub struct Meeting {
     pub summary: Option<String>,
     #[serde(default)]
     pub summary_updated_at: Option<DateTime<Utc>>,
+    /// Summary template ID last used ("executive" | "actions" | "one_on_one" | "technical" | "followup_email").
+    #[serde(default)]
+    pub summary_template: Option<String>,
+    /// True once the user manually edited/renamed the meeting title.
+    #[serde(default)]
+    pub title_edited: bool,
     #[serde(default)]
     pub chat: Vec<ChatMessage>,
     #[serde(default)]
@@ -109,6 +119,8 @@ impl Meeting {
             segments: vec![],
             summary: None,
             summary_updated_at: None,
+            summary_template: None,
+            title_edited: false,
             chat: vec![],
             notes: String::new(),
             tags: vec![],
@@ -130,6 +142,24 @@ impl Meeting {
             } else {
                 out.push_str(line);
                 out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Bookmarked final segments formatted with timestamps and speaker labels for summary prioritization.
+    pub fn bookmarked_text(&self) -> String {
+        let mut out = String::new();
+        for seg in self.segments.iter().filter(|s| s.is_final && s.bookmarked) {
+            let line = seg.dutch.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let ts = seg.started_at.format("%H:%M:%S");
+            if let Some(spk) = seg.speaker.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("[{ts}] {spk}: {line}\n"));
+            } else {
+                out.push_str(&format!("[{ts}] {line}\n"));
             }
         }
         out
@@ -177,6 +207,7 @@ pub enum LiveSessionControl {
         audio_mode: Option<String>,
         keywords: Option<Vec<String>>,
         stt_model: Option<String>,
+        allowed_languages: Option<Vec<String>>,
     },
     Flush,
 }
@@ -185,6 +216,8 @@ pub struct MeetingHandle {
     pub meeting: Arc<RwLock<Meeting>>,
     pub cancel: CancellationToken,
     pub paused: Arc<AtomicBool>,
+    /// Monotonically bumped on every pause/resume so silence guard notices short toggles between ticks.
+    pub pause_epoch: Arc<AtomicU64>,
     /// Set whenever `meeting` mutates so periodic autosave skips unchanged/paused meetings.
     pub dirty: Arc<AtomicBool>,
     /// Signaled once the orchestrator completes final save and clears `state.current()`.
@@ -207,12 +240,29 @@ impl MeetingHandle {
 pub struct AppState {
     pub app_handle: AppHandle,
     pub data_dir: PathBuf,
+    enrolling_mic_count: AtomicUsize,
     inner: RwLock<Inner>,
+}
+
+/// RAII guard that suppresses CoreAudio call detection while the app itself is capturing
+/// a microphone voice-enrollment sample.
+pub struct MicEnrollGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for MicEnrollGuard {
+    fn drop(&mut self) {
+        self.state
+            .enrolling_mic_count
+            .fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
 struct Inner {
     current: Option<Arc<MeetingHandle>>,
+    call_detected: bool,
+    call_dismissed_until: Option<Instant>,
 }
 
 impl AppState {
@@ -220,8 +270,20 @@ impl AppState {
         Self {
             app_handle,
             data_dir,
+            enrolling_mic_count: AtomicUsize::new(0),
             inner: RwLock::new(Inner::default()),
         }
+    }
+
+    pub fn begin_mic_enroll(self: &Arc<Self>) -> MicEnrollGuard {
+        self.enrolling_mic_count.fetch_add(1, Ordering::AcqRel);
+        MicEnrollGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    pub fn is_enrolling_mic(&self) -> bool {
+        self.enrolling_mic_count.load(Ordering::Acquire) > 0
     }
 
     pub fn meetings_dir(&self) -> PathBuf {
@@ -233,11 +295,39 @@ impl AppState {
     }
 
     pub fn set_current(&self, handle: Arc<MeetingHandle>) {
-        self.inner.write().current = Some(handle);
+        let mut inner = self.inner.write();
+        inner.current = Some(handle);
+        inner.call_detected = false;
     }
 
     pub fn clear_current(&self) {
         self.inner.write().current = None;
+    }
+
+    pub fn is_call_detected(&self) -> bool {
+        self.inner.read().call_detected
+    }
+
+    pub fn set_call_detected(&self, detected: bool) {
+        self.inner.write().call_detected = detected;
+    }
+
+    pub fn clear_call_detected(&self) {
+        self.inner.write().call_detected = false;
+    }
+
+    pub fn is_call_in_cooldown(&self) -> bool {
+        self.inner
+            .read()
+            .call_dismissed_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    pub fn dismiss_call_alert(&self) {
+        let mut inner = self.inner.write();
+        inner.call_detected = false;
+        inner.call_dismissed_until = Some(Instant::now() + Duration::from_secs(20 * 60));
     }
 
     /// Emit strictly to the main application window (avoids flooding hidden/overlay WebView).

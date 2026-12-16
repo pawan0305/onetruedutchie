@@ -39,6 +39,16 @@ export const SOURCE_LANG_OPTIONS: { label: string; code: string }[] = [
   { label: "Japanese", code: "ja" },
 ];
 
+export const ALLOWED_LANG_CHIPS: { code: string; short: string; label: string }[] = [
+  { code: "nl", short: "NL", label: "Dutch" },
+  { code: "en", short: "EN", label: "English" },
+  { code: "de", short: "DE", label: "German" },
+  { code: "fr", short: "FR", label: "French" },
+  { code: "es", short: "ES", label: "Spanish" },
+  { code: "it", short: "IT", label: "Italian" },
+  { code: "pt", short: "PT", label: "Portuguese" },
+];
+
 const LANG_MAP: Record<string, string> = {
   multi: "AUTO",
   auto: "AUTO",

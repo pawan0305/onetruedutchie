@@ -418,6 +418,33 @@ class SpeakerStore:
                 for r in rows
             ]
 
+    def get_session_embeddings_ordered(
+        self,
+        session_id: str,
+    ) -> List[Tuple[str, str, str, np.ndarray, float, str]]:
+        """Return (segment_id, cluster_id, channel, emb, voiced_secs, created_at) ordered by created_at ASC."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT segment_id, cluster_id, channel, embedding, voiced_secs, created_at
+                FROM segment_embeddings
+                WHERE session_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            return [
+                (
+                    str(r["segment_id"]),
+                    str(r["cluster_id"]),
+                    str(r["channel"]),
+                    l2_normalize(np.frombuffer(r["embedding"], dtype=np.float32).copy()),
+                    float(r["voiced_secs"]),
+                    str(r["created_at"]),
+                )
+                for r in rows
+            ]
+
     def touch_last_seen(self, speaker_id: str) -> None:
         now = utc_now_iso()
         with self._lock:
@@ -675,12 +702,14 @@ class SessionSpeakerTracker:
         embedder: SpeakerEmbedder,
         cfg: ServerConfig,
         audio_mode: str = "call",
+        persist: bool = True,
     ):
         self.session_id = session_id
         self.store = store
         self.embedder = embedder
         self.cfg = cfg
-        self.audio_mode = audio_mode
+        self.audio_mode = audio_mode if audio_mode in ("call", "room") else "call"
+        self.persist = persist
         self._clusters: Dict[str, SessionCluster] = {}
         self._next_anon_num = 1
         self._last_by_channel: Dict[str, Tuple[float, SpeakerMatch]] = {}
@@ -770,13 +799,14 @@ class SessionSpeakerTracker:
         channel: str,
         audio: np.ndarray,
         precomputed: Optional[Tuple[Optional[np.ndarray], float]] = None,
+        now_ts: Optional[float] = None,
     ) -> Tuple[SpeakerMatch, List[dict]]:
         """Identify speaker for a finalized segment.
 
         Returns `(SpeakerMatch, list_of_retroactive_speaker_updates)`.
         Accepts optional `precomputed=(emb, voiced_s)` extracted concurrently with Whisper!
         """
-        now = time.monotonic()
+        now = time.monotonic() if now_ts is None else float(now_ts)
 
         if precomputed is not None:
             emb, voiced_s = precomputed
@@ -864,11 +894,13 @@ class SessionSpeakerTracker:
                             cl_self.segment_ids.append(segment_id)
                             cl_self.count += 1
 
-                    self.store.record_segment_embedding(
-                        segment_id, self.session_id, cluster_id, channel, emb, voiced_s
-                    )
+                    if self.persist:
+                        self.store.record_segment_embedding(
+                            segment_id, self.session_id, cluster_id, channel, emb, voiced_s
+                        )
                     if self_prof is not None:
-                        self.store.touch_last_seen(self_prof.id)
+                        if self.persist:
+                            self.store.touch_last_seen(self_prof.id)
                         match = SpeakerMatch(
                             speaker=self_prof.name,
                             speaker_profile_id=self_prof.id,
@@ -972,10 +1004,11 @@ class SessionSpeakerTracker:
                     else:
                         cluster.add_observation(segment_id, emb, voiced_s)
 
-                    self.store.record_segment_embedding(
-                        segment_id, self.session_id, cid, channel, emb, voiced_s
-                    )
-                    self.store.touch_last_seen(known_profile.id)
+                    if self.persist:
+                        self.store.record_segment_embedding(
+                            segment_id, self.session_id, cid, channel, emb, voiced_s
+                        )
+                        self.store.touch_last_seen(known_profile.id)
                     retro_updates.extend(self._consolidate_clusters())
 
                     match = SpeakerMatch(
@@ -1016,9 +1049,10 @@ class SessionSpeakerTracker:
 
             if best_cluster is not None and best_eff_sim >= match_threshold:
                 best_cluster.add_observation(segment_id, emb, voiced_s)
-                self.store.record_segment_embedding(
-                    segment_id, self.session_id, best_cluster.cluster_id, channel, emb, voiced_s
-                )
+                if self.persist:
+                    self.store.record_segment_embedding(
+                        segment_id, self.session_id, best_cluster.cluster_id, channel, emb, voiced_s
+                    )
 
                 # Re-check maturing anonymous clusters against persistent known voiceprints.
                 if best_cluster.profile_id is None and best_cluster.total_weight >= 4.0 and best_cluster.count in (2, 3, 5, 8):
@@ -1030,7 +1064,8 @@ class SessionSpeakerTracker:
                         best_cluster.display_name = prof.name
                         best_cluster.color = prof.color
                         best_cluster.is_self = prof.is_self
-                        self.store.touch_last_seen(prof.id)
+                        if self.persist:
+                            self.store.touch_last_seen(prof.id)
                         retro_updates.append(
                             {
                                 "type": "speaker_updated",
@@ -1066,9 +1101,10 @@ class SessionSpeakerTracker:
                 prev_cl = self._clusters.get(prev_cid)
                 if prev_cl is not None:
                     prev_cl.segment_ids.append(segment_id)
-                    self.store.record_segment_embedding(
-                        segment_id, self.session_id, prev_cl.cluster_id, channel, emb, voiced_s
-                    )
+                    if self.persist:
+                        self.store.record_segment_embedding(
+                            segment_id, self.session_id, prev_cl.cluster_id, channel, emb, voiced_s
+                        )
                     match = SpeakerMatch(
                         speaker=prev_cl.display_name,
                         speaker_profile_id=prev_cl.profile_id,
@@ -1099,9 +1135,10 @@ class SessionSpeakerTracker:
                 segment_ids=[segment_id],
             )
             self._clusters[cid] = new_cl
-            self.store.record_segment_embedding(
-                segment_id, self.session_id, cid, channel, emb, voiced_s
-            )
+            if self.persist:
+                self.store.record_segment_embedding(
+                    segment_id, self.session_id, cid, channel, emb, voiced_s
+                )
             match = SpeakerMatch(
                 speaker=new_cl.display_name,
                 speaker_profile_id=None,
@@ -1175,7 +1212,8 @@ class SessionSpeakerTracker:
                 old_cid = absorbed.cluster_id
                 survivor.absorb(absorbed)
                 del self._clusters[old_cid]
-                self.store.reassign_cluster_embeddings(self.session_id, old_cid, survivor.cluster_id)
+                if self.persist:
+                    self.store.reassign_cluster_embeddings(self.session_id, old_cid, survivor.cluster_id)
 
                 # Update _last_by_channel references if they pointed at the absorbed cluster.
                 for ch_k, (ts, m) in list(self._last_by_channel.items()):
@@ -1320,3 +1358,171 @@ class SessionSpeakerTracker:
                 "is_self": profile.is_self,
                 "segment_ids": list(cl.segment_ids),
             }
+
+    def finalize_replay(self) -> None:
+        """Run a final AHC consolidation + persistent profile check after offline session replay."""
+        with self._lock:
+            self._consolidate_clusters()
+            upgraded = False
+            thresh = max(0.46, self.cfg.speaker_known_threshold - 0.04)
+            for cl in list(self._clusters.values()):
+                if cl.profile_id is not None:
+                    continue
+                if self.audio_mode == "call" and (cl.is_self or cl.cluster_id == "mic_self"):
+                    continue
+                if cl.total_weight < 2.0:
+                    continue
+                prof, _ = self.store.match_known(cl.centroid, threshold=thresh)
+                if prof is not None:
+                    cl.profile_id = prof.id
+                    cl.display_name = prof.name
+                    cl.color = prof.color
+                    cl.is_self = prof.is_self
+                    upgraded = True
+            if upgraded:
+                self._consolidate_clusters()
+
+
+def _parse_iso_timestamp(iso_str: str, fallback: float) -> float:
+    try:
+        return datetime.fromisoformat(iso_str.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return fallback
+
+
+def reidentify_session(
+    session_id: str,
+    store: SpeakerStore,
+    embedder: SpeakerEmbedder,
+    cfg: ServerConfig,
+    audio_mode: str = "call",
+) -> Dict[str, dict]:
+    """Replay stored segment embeddings for `session_id` against current `SpeakerStore` (CPU-only, read-only).
+
+    Does NOT mutate `segment_embeddings`, so repeated re-identifications are 100% idempotent.
+    Returns `{ seg_id: { speaker, speaker_profile_id, speaker_cluster_id, speaker_color, speaker_confidence, is_self } }`.
+    """
+    rows = store.get_session_embeddings_ordered(session_id)
+    if not rows:
+        return {}
+
+    mode = audio_mode if audio_mode in ("call", "room") else "call"
+    tracker = SessionSpeakerTracker(
+        session_id=session_id,
+        store=store,
+        embedder=embedder,
+        cfg=cfg,
+        audio_mode=mode,
+        persist=False,
+    )
+    empty_audio = np.zeros(0, dtype=np.float32)
+    updates: Dict[str, dict] = {}
+    seg_embs: Dict[str, np.ndarray] = {}
+
+    for idx, (seg_id, _orig_cid, channel, emb, voiced_secs, created_at) in enumerate(rows):
+        ts = _parse_iso_timestamp(created_at, fallback=float(idx) * 3.0)
+        match, retro_updates = tracker.identify(
+            seg_id,
+            channel,
+            empty_audio,
+            precomputed=(emb, voiced_secs),
+            now_ts=ts,
+        )
+        seg_embs[seg_id] = emb
+        updates[seg_id] = {
+            "speaker": match.speaker,
+            "speaker_profile_id": match.speaker_profile_id,
+            "speaker_cluster_id": match.speaker_cluster_id,
+            "speaker_color": match.speaker_color,
+            "speaker_confidence": round(float(match.confidence), 3),
+            "is_self": bool(match.is_self),
+        }
+        for upd in retro_updates:
+            for sid in upd.get("segment_ids", []):
+                if sid in updates:
+                    updates[sid]["speaker"] = upd["speaker"]
+                    updates[sid]["speaker_profile_id"] = upd["speaker_profile_id"]
+                    updates[sid]["speaker_cluster_id"] = upd["speaker_cluster_id"]
+                    updates[sid]["speaker_color"] = upd["speaker_color"]
+                    updates[sid]["is_self"] = bool(upd["is_self"])
+
+    tracker.finalize_replay()
+
+    for cl in tracker._clusters.values():
+        prof = store.get_profile(cl.profile_id) if cl.profile_id else None
+        for sid in cl.segment_ids:
+            if sid in updates:
+                entry = updates[sid]
+                entry["speaker"] = cl.display_name
+                entry["speaker_profile_id"] = cl.profile_id
+                entry["speaker_cluster_id"] = cl.cluster_id
+                entry["speaker_color"] = cl.color
+                entry["is_self"] = bool(cl.is_self)
+                if prof is not None and sid in seg_embs:
+                    entry["speaker_confidence"] = round(
+                        max(float(entry["speaker_confidence"]), float(prof.score(seg_embs[sid]))),
+                        3,
+                    )
+
+    return updates
+
+
+def select_inlier_embeddings(
+    candidates: List[Tuple[np.ndarray, float]],
+    min_cosine: float = 0.50,
+) -> List[np.ndarray]:
+    """Median-anchored inlier filtering for session-based voice enrollment.
+
+    Rejects stray other-speaker bleed by locating the dominant medoid neighborhood,
+    computing its coordinatewise median centroid, and retaining only embeddings with
+    cosine similarity >= `min_cosine` to that dominant centroid.
+    """
+    clean = [
+        (l2_normalize(emb), float(v))
+        for emb, v in candidates
+        if emb is not None and emb.size == EMBEDDING_DIM
+    ]
+    if not clean:
+        return []
+    if len(clean) == 1:
+        return [clean[0][0]]
+    if len(clean) == 2:
+        (e0, v0), (e1, v1) = clean
+        if float(np.dot(e0, e1)) >= min_cosine:
+            return [e0, e1] if v0 >= v1 else [e1, e0]
+        return [e0] if v0 >= v1 else [e1]
+
+    embs = [e for e, _ in clean]
+    weights = np.array([max(v, 0.5) for _, v in clean], dtype=np.float32)
+    mat = np.stack(embs, axis=0)
+    sim_mat = mat @ mat.T
+
+    # Find the medoid sitting inside the strongest voiced-duration-weighted neighborhood.
+    best_idx = 0
+    best_key = (-1.0, -1.0)
+    for i in range(len(embs)):
+        nbr_weight = float(weights[sim_mat[i] >= min_cosine].sum())
+        pos_support = float((np.maximum(0.0, sim_mat[i]) * weights).sum())
+        key = (nbr_weight, pos_support)
+        if key > best_key:
+            best_key = key
+            best_idx = i
+
+    nbr_mask = sim_mat[best_idx] >= min_cosine
+    anchor = l2_normalize(np.median(mat[nbr_mask], axis=0))
+    sims = mat @ anchor
+    inlier_idxs = [i for i in range(len(embs)) if float(sims[i]) >= min_cosine]
+
+    if len(inlier_idxs) >= 2:
+        refined = l2_normalize(np.median(mat[inlier_idxs], axis=0))
+        sims = mat @ refined
+        refined_idxs = [i for i in range(len(embs)) if float(sims[i]) >= min_cosine]
+        if refined_idxs:
+            inlier_idxs = refined_idxs
+
+    if not inlier_idxs:
+        inlier_idxs = [best_idx]
+
+    # Place the cleanest, most prototypical sample first so it anchors exemplar retention.
+    inlier_idxs.sort(key=lambda i: (float(sims[i]), float(weights[i])), reverse=True)
+    return [embs[i] for i in inlier_idxs]

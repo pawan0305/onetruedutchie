@@ -1803,3 +1803,678 @@ mark.search-hl {
   padding: 1px 5px;
   border-radius: 4px;
 }
+
+
+/* ==========================================================================
+   v1.3.0 Copilot Features — Bookmarks, Inline Edit, Templates, Global Search,
+   Smart Banners, Copilot Settings & Voice Enrollment
+   ========================================================================== */
+
+/* TopBar compact title cluster + ✨ Auto-Title */
+.title-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 360px;
+}
+.title-auto-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-size: 12px;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.title-auto-btn:hover:not(:disabled) {
+  background: rgba(249, 115, 22, 0.14);
+  border-color: rgba(249, 115, 22, 0.35);
+  color: #fdba74;
+}
+.title-auto-btn.busy {
+  opacity: 0.65;
+  animation: pulse 1s infinite;
+}
+
+/* Smart Copilot Banners (Silence Guard & Active Call Detection) */
+.smart-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+}
+.smart-banner.silence {
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom-color: rgba(245, 158, 11, 0.35);
+  color: #fef3c7;
+}
+.smart-banner.call {
+  background: rgba(56, 189, 248, 0.12);
+  border-bottom-color: rgba(56, 189, 248, 0.35);
+  color: #e0f2fe;
+}
+.smart-banner-msg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.smart-banner-icon {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+.smart-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.smart-banner-actions button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+/* Subtle floating app toast (⌘B bookmark, ✨ auto-title) */
+.app-toast {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--panel-2);
+  border: 1px solid rgba(250, 204, 21, 0.42);
+  color: #fef08a;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  z-index: 210;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: toast-fade-in 0.16s ease-out;
+}
+@keyframes toast-fade-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+/* Compact inline spinner for buttons (Re-ID, search) */
+.btn-spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  border-top-color: var(--accent);
+  vertical-align: -1px;
+  margin-right: 4px;
+  will-change: transform;
+  animation: wake-spin 0.7s linear infinite;
+}
+
+/* Transcript Bookmarks, Inline Edit & Search Jump Highlight */
+.filter-chip.star-chip .star-glyph {
+  color: #facc15;
+}
+.filter-chip.star-chip.active {
+  background: rgba(250, 204, 21, 0.16);
+  border-color: rgba(250, 204, 21, 0.5);
+  color: #fef08a;
+}
+
+.segment.bookmarked {
+  background: rgba(250, 204, 21, 0.045);
+}
+.segment.bookmarked:hover {
+  background: rgba(250, 204, 21, 0.07);
+}
+.segment.editing {
+  background: rgba(249, 115, 22, 0.06);
+  border-radius: 8px;
+}
+
+.segment.search-jump-highlight {
+  background: rgba(249, 115, 22, 0.16);
+  outline: 1.5px solid rgba(249, 115, 22, 0.7);
+  outline-offset: -1px;
+  will-change: opacity;
+  animation: jump-pulse 2.5s ease-out forwards;
+}
+@keyframes jump-pulse {
+  0% {
+    opacity: 0.65;
+  }
+  18% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.segment-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+.segment-actions.grouped-actions {
+  margin-left: auto;
+  align-self: flex-start;
+}
+
+.seg-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.segment:hover .seg-icon-btn,
+.seg-icon-btn:focus-visible,
+.seg-star-btn.starred {
+  opacity: 1;
+}
+.seg-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+.seg-star-btn.starred {
+  color: #facc15;
+}
+.seg-star-btn.starred:hover {
+  color: #fde047;
+  background: rgba(250, 204, 21, 0.14);
+}
+.editable-text {
+  cursor: text;
+}
+
+/* Inline Segment Editor + 1-click Auto-Vocabulary Chips */
+.seg-editor {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.seg-editor-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.seg-editor-grid.single {
+  grid-template-columns: 1fr;
+}
+.seg-editor-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.seg-edit-input {
+  width: 100%;
+  resize: vertical;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font: 13px / 1.48 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  outline: none;
+}
+.seg-editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.seg-editor-vocab-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.seg-vocab-chip {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.13);
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  color: #6ee7b7;
+}
+.seg-vocab-chip:hover:not(:disabled) {
+  background: rgba(52, 211, 153, 0.24);
+  border-color: #34d399;
+  color: #d1fae5;
+}
+.seg-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.seg-editor-actions button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+/* Summary Templates, Active Badge & Interactive Markdown Checkboxes */
+.summary-template-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.14);
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  color: #fdba74;
+}
+.auto-title-btn.highlight {
+  color: #fdba74;
+  background: rgba(249, 115, 22, 0.1);
+  border-color: rgba(249, 115, 22, 0.28);
+}
+.summary-template-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+.template-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.template-chip:hover:not(:disabled) {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.template-chip.active {
+  background: rgba(249, 115, 22, 0.16);
+  border-color: rgba(249, 115, 22, 0.5);
+  color: #fed7aa;
+  font-weight: 600;
+}
+.summary-content.refreshing {
+  opacity: 0.6;
+  transition: opacity 0.15s;
+}
+
+/* Interactive Task Checkboxes in MarkdownText */
+.md-task-item {
+  list-style: none;
+  margin-left: -18px;
+}
+.md-task-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+.md-task-label.static {
+  cursor: default;
+}
+.md-task-checkbox {
+  margin: 3px 0 0;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.md-task-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: #0b0e14;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.md-task-box.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.md-task-text {
+  flex: 1;
+  min-width: 0;
+}
+.md-task-item.checked .md-task-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+/* HistoryDrawer: Global Search, Speaker Chips & Bookmarks */
+.drawer-search-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.drawer-search-input-wrap input {
+  padding-right: 32px;
+}
+.drawer-search-spinner {
+  position: absolute;
+  right: 28px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.2);
+  border-top-color: var(--accent);
+  will-change: transform;
+  animation: wake-spin 0.7s linear infinite;
+}
+.drawer-search-clear {
+  position: absolute;
+  right: 4px;
+  padding: 2px 6px !important;
+  font-size: 11px !important;
+}
+.drawer-speaker-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.history-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.history-title-row .history-title {
+  margin-bottom: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.history-star {
+  color: #facc15;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.history-speakers {
+  color: var(--text-soft);
+}
+.search-match-pill {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.16);
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  color: #fdba74;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.search-hit-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+.search-speaker-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(88, 184, 255, 0.14);
+  border: 1px solid rgba(88, 184, 255, 0.3);
+  color: #7dd3fc;
+}
+.search-hit-snippet {
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-soft);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+/* SettingsModal: Allowed Languages & Meeting Copilot Controls */
+.copilot-section {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+.copilot-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.copilot-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.lang-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lang-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.lang-chip:hover:not(:disabled) {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+.lang-chip.active {
+  background: rgba(249, 115, 22, 0.15);
+  border-color: rgba(249, 115, 22, 0.55);
+  color: var(--text);
+}
+.lang-chip-code {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fdba74;
+}
+.lang-chip.clear-chip.active {
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+}
+.copilot-help {
+  display: block;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.copilot-card {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.copilot-card-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+}
+.copilot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.copilot-row:first-of-type {
+  padding-top: 2px;
+  border-top: none;
+}
+.copilot-row-text {
+  min-width: 0;
+  flex: 1;
+}
+.copilot-row-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Override .modal label block rules for inline toggle switches */
+.modal label.toggle-switch {
+  position: relative;
+  display: inline-block;
+  width: 38px;
+  height: 22px;
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.modal label.toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+.modal label.toggle-switch .toggle-slider {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  background: var(--panel-3);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  transition: background 0.15s, border-color 0.15s;
+}
+.modal label.toggle-switch .toggle-slider::before {
+  content: "";
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  left: 2px;
+  top: 2px;
+  border-radius: 50%;
+  background: var(--text-soft);
+  will-change: transform;
+  transition: transform 0.15s ease-out, background 0.15s;
+}
+.modal label.toggle-switch input:checked + .toggle-slider {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.modal label.toggle-switch input:checked + .toggle-slider::before {
+  transform: translateX(16px);
+  background: #0b0e14;
+}
+
+.silence-pills {
+  display: inline-flex;
+  align-items: center;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.silence-pill {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+}
+.silence-pill:hover:not(:disabled) {
+  color: var(--text);
+}
+.silence-pill.active {
+  background: var(--panel-3);
+  border-color: rgba(249, 115, 22, 0.45);
+  color: #fed7aa;
+}
+
+/* SpeakersModal: One-click Learn My Voice from Current Meeting */
+.enroll-meeting-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(52, 211, 153, 0.07);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  margin-bottom: 14px;
+}
+.enroll-meeting-info {
+  min-width: 0;
+  flex: 1;
+}
+.enroll-meeting-card button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}

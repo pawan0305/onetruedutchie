@@ -82,18 +82,6 @@ struct OpenAIUsage {
     completion_tokens: u64,
 }
 
-fn strip_think_tags(s: &str) -> String {
-    if let Some(start) = s.find("<think>") {
-        if let Some(end) = s[start..].find("</think>") {
-            let mut out = String::with_capacity(s.len());
-            out.push_str(&s[..start]);
-            out.push_str(&s[start + end + "</think>".len()..]);
-            return out;
-        }
-    }
-    s.to_string()
-}
-
 fn to_usage(u: OpenAIUsage) -> Usage {
     Usage {
         input_tokens: u.prompt_tokens,
@@ -197,7 +185,7 @@ impl OpenAIClient {
             .next()
             .map(|c| c.message.content)
             .unwrap_or_default();
-        let text = strip_think_tags(&raw).trim().to_string();
+        let text = crate::llm::strip_think_tags(&raw).trim().to_string();
         Ok((text, to_usage(body.usage)))
     }
 
@@ -221,13 +209,33 @@ impl OpenAIClient {
         self.single(&system, &user, Some(8000), Some(0.2)).await
     }
 
-    pub async fn summarize(&self, transcript: &str) -> Result<(String, Usage)> {
+    pub async fn summarize_with_template(
+        &self,
+        transcript: &str,
+        template: &str,
+        bookmarks: &str,
+        notes: &str,
+    ) -> Result<(String, Usage)> {
         if transcript.trim().is_empty() {
             return Ok((String::new(), Usage::default()));
         }
-        let system = summary_system(&self.target_language);
-        let user = format!("Transcript:\n\n{transcript}\n\nWrite the detailed summary now.");
+        let system = crate::llm::summary_system_for_template(&self.target_language, template);
+        let user = crate::llm::build_summary_user_prompt(transcript, bookmarks, notes);
         self.single(&system, &user, Some(4000), Some(0.3)).await
+    }
+
+    pub async fn generate_title_and_tags(&self, transcript: &str) -> Result<(String, Vec<String>)> {
+        if transcript.trim().is_empty() {
+            return Err(anyhow!("transcript is empty"));
+        }
+        let system = crate::llm::title_tags_system(&self.target_language);
+        let user = crate::llm::title_tags_user_prompt(transcript);
+        let (raw, _usage) = self.single(&system, &user, Some(220), Some(0.2)).await?;
+        let (title, tags) = crate::llm::parse_title_and_tags(&raw);
+        if title.is_empty() {
+            return Err(anyhow!("LLM returned empty title"));
+        }
+        Ok((title, tags))
     }
 
     /// Clean up + translate a formatted transcript chunk, preserving the
@@ -365,20 +373,6 @@ as-is rather than inventing content.\n\
 - Preserve all content — every statement, name, number, date, acronym. Do not summarize, do \
 not omit, do not add.\n\
 - Plain text only — no markdown, no bullets, no headings. Use natural paragraph breaks.",
-        t = target,
-    )
-}
-
-fn summary_system(target: &str) -> String {
-    format!(
-        "Summarize the meeting transcript in detail in {t}. The transcript is live \
-speech-to-text and may be in any language — translate everything to {t} as part of writing \
-the summary. Cover everything that was said: every topic, decision, question, and action item. \
-Keep all specific facts (names, numbers, dates, places). Do not invent content. There is no \
-length limit — be thorough.\n\
-\n\
-Format: plain text only. NO markdown — no asterisks, bold, italics, headings, bullets, or \
-numbered lists. Use natural paragraphs separated by blank lines.",
         t = target,
     )
 }

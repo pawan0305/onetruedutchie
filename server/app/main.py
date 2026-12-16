@@ -18,10 +18,17 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket,
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .config import STT_PRESETS, ServerConfig, SttPreset, load_config, resolve_stt_preset_id
+from .config import (
+    STT_PRESETS,
+    ServerConfig,
+    SttPreset,
+    load_config,
+    normalize_allowed_languages,
+    resolve_stt_preset_id,
+)
 from .gpu_manager import ManagedLlamaServer
 from .pipeline import SessionConfig, StreamingPipeline
-from .speakers import SpeakerEmbedder, SpeakerStore
+from .speakers import SpeakerEmbedder, SpeakerStore, reidentify_session, select_inlier_embeddings
 from .stt import SttEngine
 from .translator import LocalTranslator
 from .vad import SileroVadModel
@@ -149,7 +156,7 @@ async def lifespan(_app: FastAPI):
         await runtime.translator.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.2.2", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.3.0", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -218,7 +225,7 @@ async def health():
     gpu_state = "active" if (stt_loaded or llm_loaded) else "sleeping"
     return {
         "ok": True,
-        "version": "1.2.0",
+        "version": "1.3.0",
         "gpu_state": gpu_state,
         "stt_loaded": stt_loaded,
         "stt_loading": stt_loading,
@@ -355,6 +362,21 @@ class MergeSpeakerReq(BaseModel):
     target_id: str
 
 
+class ReidentifySessionReq(BaseModel):
+    session_id: str
+    audio_mode: Optional[str] = "call"
+
+
+class EnrollFromSessionReq(BaseModel):
+    session_id: str
+    channel: Optional[str] = None
+    cluster_id: Optional[str] = None
+    name: Optional[str] = None
+    is_self: Optional[bool] = None
+    color: Optional[str] = None
+    target_profile_id: Optional[str] = None
+
+
 @app.get("/v1/speakers", dependencies=[Depends(require_auth)])
 async def list_speakers():
     assert runtime is not None
@@ -446,6 +468,115 @@ async def assign_speaker(req: AssignSpeakerReq):
     return {
         "speaker": profile.to_public_dict(),
         "learned_samples": len(embs) if req.remember else 0,
+    }
+
+
+@app.post("/v1/speakers/reidentify", dependencies=[Depends(require_auth)])
+async def reidentify_session_speakers(req: ReidentifySessionReq):
+    """Retroactively re-identify all stored segments for a session against current SpeakerStore (CPU-only, 0 MiB VRAM)."""
+    assert runtime is not None
+    session_id = req.session_id.strip()
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    audio_mode = req.audio_mode if req.audio_mode in ("call", "room") else "call"
+    updates = await asyncio.to_thread(
+        reidentify_session,
+        session_id,
+        runtime.speakers,
+        runtime.embedder,
+        runtime.cfg,
+        audio_mode,
+    )
+    matched_segments = sum(1 for u in updates.values() if u.get("speaker_profile_id") is not None)
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "matched_segments": matched_segments,
+        "updates": updates,
+    }
+
+
+@app.post("/v1/speakers/enroll_from_session", dependencies=[Depends(require_auth)])
+async def enroll_speaker_from_session(req: EnrollFromSessionReq):
+    """Enroll or update a persistent voiceprint from clean inlier embeddings recorded in a session (CPU-only, 0 MiB VRAM)."""
+    assert runtime is not None
+    session_id = req.session_id.strip()
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+
+    rows = await asyncio.to_thread(runtime.speakers.get_session_embeddings_ordered, session_id)
+    req_channel = req.channel.strip().lower() if req.channel and req.channel.strip() else None
+    req_cluster = req.cluster_id.strip() if req.cluster_id and req.cluster_id.strip() else None
+    if req_channel is None and req_cluster is None:
+        req_channel = "mic"
+
+    if req.is_self is not None:
+        effective_is_self = bool(req.is_self)
+    else:
+        effective_is_self = req_cluster is None and req_channel == "mic"
+
+    if req_cluster is not None:
+        filtered = [
+            r for r in rows if r[1] == req_cluster and (req_channel is None or r[2] == req_channel)
+        ]
+    else:
+        ch_rows = [r for r in rows if r[2] == req_channel]
+        if effective_is_self and req_channel == "mic":
+            self_rows = [r for r in ch_rows if r[1] == "mic_self"]
+            filtered = self_rows if any(r[4] >= 1.0 for r in self_rows) else ch_rows
+        else:
+            filtered = ch_rows
+
+    candidates = [(r[3], r[4]) for r in filtered if r[4] >= 1.5]
+    if not candidates:
+        candidates = [(r[3], r[4]) for r in filtered if r[4] >= 1.0]
+    if not candidates:
+        raise HTTPException(
+            status_code=400,
+            detail="Not enough clear voiced speech samples in this session to enroll (need at least 1.0s voiced speech).",
+        )
+
+    inliers = await asyncio.to_thread(select_inlier_embeddings, candidates, 0.50)
+    if not inliers:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not extract consistent voiceprint samples from this session.",
+        )
+
+    clean_name = req.name.strip() if req.name and req.name.strip() else None
+    target_id = req.target_profile_id
+    if target_id is None and effective_is_self:
+        named_match = None
+        if clean_name:
+            for p in runtime.speakers.list_profiles():
+                if p.name.strip().lower() == clean_name.lower():
+                    named_match = p
+                    break
+        if named_match is not None:
+            target_id = named_match.id
+        else:
+            existing_self = runtime.speakers.get_self_profile()
+            if existing_self is not None:
+                target_id = existing_self.id
+
+    profile = await asyncio.to_thread(
+        runtime.speakers.create_or_update_profile,
+        embeddings=inliers,
+        target_profile_id=target_id,
+        name=clean_name,
+        color=req.color,
+        is_self=effective_is_self,
+    )
+
+    pipe = runtime.active_sessions.get(session_id)
+    if pipe is not None:
+        target_cluster = req_cluster or ("mic_self" if effective_is_self else None)
+        if target_cluster:
+            await pipe.apply_profile_update(target_cluster, profile)
+
+    return {
+        "speaker": profile.to_public_dict(),
+        "learned_samples": len(inliers),
     }
 
 
@@ -593,6 +724,10 @@ async def ws_transcribe(ws: WebSocket):
         if "text" in first and first["text"]:
             msg = json.loads(first["text"])
             req_model = msg.get("stt_model") or msg.get("stt_preset")
+            raw_allowed = msg.get("allowed_languages")
+            allowed_languages = normalize_allowed_languages(
+                raw_allowed if isinstance(raw_allowed, list) else []
+            )
             scfg = SessionConfig(
                 session_id=str(msg.get("session_id") or f"sess_{int(time.time())}"),
                 channels=int(msg.get("channels", 2)),
@@ -602,6 +737,7 @@ async def ws_transcribe(ws: WebSocket):
                 target_language=str(msg.get("target_language", "English")),
                 translate=bool(msg.get("translate", True)),
                 keywords=list(msg.get("keywords") or []),
+                allowed_languages=allowed_languages,
                 stt_model=str(req_model).strip() if req_model else None,
             )
         elif "bytes" in first and first["bytes"]:

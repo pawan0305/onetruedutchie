@@ -16,7 +16,7 @@ from typing import Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .config import ServerConfig
+from .config import ServerConfig, normalize_allowed_languages
 from .echo import EchoBleedSuppressor
 from .speakers import SpeakerEmbedder, SpeakerProfile, SpeakerStore, SessionSpeakerTracker
 from .stt import SttEngine, WordTiming
@@ -39,6 +39,7 @@ class SessionConfig:
     target_language: str = "English"
     translate: bool = True
     keywords: List[str] = field(default_factory=list)
+    allowed_languages: List[str] = field(default_factory=list)
     stt_model: Optional[str] = None
 
 
@@ -350,6 +351,7 @@ class StreamingPipeline:
         send_json: Callable[[dict], Awaitable[None]],
     ):
         self.scfg = session_cfg
+        self.scfg.allowed_languages = normalize_allowed_languages(session_cfg.allowed_languages)
         self.cfg = server_cfg
         self.whisper = whisper
         self.translator = translator
@@ -399,6 +401,18 @@ class StreamingPipeline:
             self.tracker.set_audio_mode(self.scfg.audio_mode)
         if "keywords" in msg and isinstance(msg["keywords"], list):
             self.scfg.keywords = [str(k) for k in msg["keywords"]]
+        if "allowed_languages" in msg:
+            raw_langs = msg.get("allowed_languages")
+            self.scfg.allowed_languages = normalize_allowed_languages(
+                raw_langs if isinstance(raw_langs, list) else []
+            )
+            if self.scfg.allowed_languages:
+                allowed_set = set(self.scfg.allowed_languages)
+                for ch in self.channels.values():
+                    if ch.interim_lang_hint and ch.interim_lang_hint not in allowed_set:
+                        ch.interim_lang_hint = None
+                    if ch.prev_final_lang and ch.prev_final_lang not in allowed_set:
+                        ch.prev_final_lang = None
         if "stt_model" in msg and msg["stt_model"]:
             self.scfg.stt_model = str(msg["stt_model"])
         elif "stt_preset" in msg and msg["stt_preset"]:
@@ -542,6 +556,7 @@ class StreamingPipeline:
                 ch.prev_final_text,
                 lang_hint,
                 lambda: self._closed or ch.segment_id != seg_id,
+                self.scfg.allowed_languages,
             )
             if res is None or self._closed or ch.segment_id != seg_id or not res.text:
                 return
@@ -627,6 +642,7 @@ class StreamingPipeline:
                         ch.prev_final_text,
                         allow_wt,
                         ch.prev_final_lang,
+                        self.scfg.allowed_languages,
                     )
                     embed_task = asyncio.to_thread(
                         self.tracker.embedder.extract,
@@ -696,6 +712,7 @@ class StreamingPipeline:
                         ch.prev_final_text,
                         True,
                         ch.prev_final_lang,
+                        self.scfg.allowed_languages,
                     )
                     split_task = asyncio.to_thread(self.tracker.analyze_speaker_split, audio)
                     res, (split_t, merged_emb) = await asyncio.gather(whisper_task, split_task)
@@ -752,6 +769,7 @@ class StreamingPipeline:
                     ch.prev_final_text,
                     False,
                     ch.prev_final_lang,
+                    self.scfg.allowed_languages,
                 )
                 embed_task = asyncio.to_thread(
                     self.tracker.embedder.extract,

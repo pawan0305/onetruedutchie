@@ -70,6 +70,21 @@ pub struct ApiKeys {
     pub openai_base_url: String,
     #[serde(default)]
     pub openai_model: String,
+    /// Automatically generate meeting title & tags via LLM.
+    #[serde(default = "default_auto_title")]
+    pub auto_title: bool,
+    /// Automatically generate summary right after stopping a meeting.
+    #[serde(default = "default_auto_summarize")]
+    pub auto_summarize: bool,
+    /// Allowed ISO-639-1 language codes for auto-LID (empty = all languages).
+    #[serde(default = "default_allowed_languages")]
+    pub allowed_languages: Vec<String>,
+    /// Minutes of unpaused silence before emitting a silence alert (0 = off).
+    #[serde(default = "default_silence_alert_mins")]
+    pub silence_alert_mins: u32,
+    /// Detect active microphone/call usage when idle via macOS CoreAudio.
+    #[serde(default = "default_call_detect_enabled")]
+    pub call_detect_enabled: bool,
 }
 
 impl Default for ApiKeys {
@@ -98,6 +113,11 @@ impl Default for ApiKeys {
             openai_api_key: None,
             openai_base_url: String::new(),
             openai_model: String::new(),
+            auto_title: default_auto_title(),
+            auto_summarize: default_auto_summarize(),
+            allowed_languages: default_allowed_languages(),
+            silence_alert_mins: default_silence_alert_mins(),
+            call_detect_enabled: default_call_detect_enabled(),
         }
     }
 }
@@ -111,6 +131,11 @@ fn default_source_language() -> String { "multi".to_string() }
 fn default_stt_provider() -> String { "server".to_string() }
 fn default_llm_provider() -> String { "server".to_string() }
 fn default_audio_mode() -> String { "call".to_string() }
+fn default_auto_title() -> bool { true }
+fn default_auto_summarize() -> bool { true }
+fn default_allowed_languages() -> Vec<String> { vec!["nl".to_string(), "en".to_string()] }
+fn default_silence_alert_mins() -> u32 { 10 }
+fn default_call_detect_enabled() -> bool { true }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsView {
@@ -132,6 +157,16 @@ pub struct SettingsView {
     pub openai_set: bool,
     pub openai_base_url: String,
     pub openai_model: String,
+    #[serde(default = "default_auto_title")]
+    pub auto_title: bool,
+    #[serde(default = "default_auto_summarize")]
+    pub auto_summarize: bool,
+    #[serde(default = "default_allowed_languages")]
+    pub allowed_languages: Vec<String>,
+    #[serde(default = "default_silence_alert_mins")]
+    pub silence_alert_mins: u32,
+    #[serde(default = "default_call_detect_enabled")]
+    pub call_detect_enabled: bool,
     /// True when BOTH STT and LLM are routed strictly to private / local endpoints.
     pub is_fully_private: bool,
     /// True when the active STT + LLM providers have enough config to start a meeting.
@@ -287,8 +322,62 @@ pub fn settings_view() -> Result<SettingsView> {
         openai_set,
         openai_base_url: keys.openai_base_url,
         openai_model: keys.openai_model,
+        auto_title: keys.auto_title,
+        auto_summarize: keys.auto_summarize,
+        allowed_languages: keys.allowed_languages,
+        silence_alert_mins: keys.silence_alert_mins,
+        call_detect_enabled: keys.call_detect_enabled,
         is_fully_private: stt_private && llm_private,
         ready_to_start: stt_ready && llm_ready,
+    })
+}
+
+pub fn read_auto_title() -> bool {
+    cache().read().auto_title
+}
+
+pub fn read_auto_summarize() -> bool {
+    cache().read().auto_summarize
+}
+
+pub fn read_allowed_languages() -> Vec<String> {
+    cache().read().allowed_languages.clone()
+}
+
+pub fn read_silence_alert_mins() -> u32 {
+    cache().read().silence_alert_mins
+}
+
+pub fn read_call_detect_enabled() -> bool {
+    cache().read().call_detect_enabled
+}
+
+pub fn normalize_allowed_languages(langs: Vec<String>) -> Vec<String> {
+    let mut cleaned = Vec::new();
+    for raw in langs {
+        let code = raw.trim().to_ascii_lowercase();
+        if !code.is_empty() && !cleaned.iter().any(|c: &String| c == &code) {
+            cleaned.push(code);
+        }
+    }
+    cleaned
+}
+
+pub fn set_copilot_settings(
+    auto_title: bool,
+    auto_summarize: bool,
+    allowed_languages: Vec<String>,
+    silence_alert_mins: u32,
+    call_detect_enabled: bool,
+) -> Result<()> {
+    let cleaned = normalize_allowed_languages(allowed_languages);
+    let clamped_mins = silence_alert_mins.min(180);
+    update_keys(|keys| {
+        keys.auto_title = auto_title;
+        keys.auto_summarize = auto_summarize;
+        keys.allowed_languages = cleaned;
+        keys.silence_alert_mins = clamped_mins;
+        keys.call_detect_enabled = call_detect_enabled;
     })
 }
 
@@ -454,6 +543,22 @@ pub fn set_keywords(words: Vec<String>) -> Result<()> {
     })
 }
 
+/// Add a single custom vocabulary keyword (case-insensitively deduplicated) and return the updated list.
+pub fn add_keyword(word: &str) -> Result<Vec<String>> {
+    let trimmed = word.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(read_keywords());
+    }
+    let mut updated = Vec::new();
+    update_keys(|keys| {
+        if !keys.keywords.iter().any(|k| k.eq_ignore_ascii_case(&trimmed)) {
+            keys.keywords.push(trimmed);
+        }
+        updated = keys.keywords.clone();
+    })?;
+    Ok(updated)
+}
+
 pub fn read_overlay_geometry_logical() -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, bool)
 {
     let k = cache().read();
@@ -566,5 +671,34 @@ pub fn require_llm_credentials() -> Result<String> {
             Ok(String::new())
         }
         _ => require_anthropic(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_keys_json_deserializes_with_v13_defaults() {
+        let legacy = r#"{"deepgram":null,"anthropic":null,"translate":true,"overlay_mode":"off"}"#;
+        let parsed: ApiKeys = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.auto_title);
+        assert!(parsed.auto_summarize);
+        assert_eq!(parsed.allowed_languages, vec!["nl", "en"]);
+        assert_eq!(parsed.silence_alert_mins, 10);
+        assert!(parsed.call_detect_enabled);
+    }
+
+    #[test]
+    fn normalize_allowed_languages_dedups_and_lowercases() {
+        let out = normalize_allowed_languages(vec![
+            " NL ".into(),
+            "en".into(),
+            "nl".into(),
+            "".into(),
+            "DE".into(),
+        ]);
+        assert_eq!(out, vec!["nl", "en", "de"]);
+        assert!(normalize_allowed_languages(vec![]).is_empty());
     }
 }

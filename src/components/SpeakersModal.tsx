@@ -19,6 +19,8 @@ const PALETTE = [
 interface Props {
   serverConfigured: boolean;
   meetingRunning: boolean;
+  currentMeetingId?: string | null;
+  hasCurrentMeetingMicSegments?: boolean;
   speakers: SpeakerProfile[];
   onSpeakersChanged: (list: SpeakerProfile[]) => void;
   onError: (msg: string) => void;
@@ -28,6 +30,8 @@ interface Props {
 export function SpeakersModal({
   serverConfigured,
   meetingRunning,
+  currentMeetingId = null,
+  hasCurrentMeetingMicSegments = false,
   speakers,
   onSpeakersChanged,
   onError,
@@ -35,6 +39,7 @@ export function SpeakersModal({
 }: Props) {
   const [loading, setLoading] = useState(false);
   const [enrolling, setEnrolling] = useState(false);
+  const [enrollingFromMeeting, setEnrollingFromMeeting] = useState(false);
   const [countdown, setCountdown] = useState(0);
   const [enrollName, setEnrollName] = useState("Me");
   const [enrollIsSelf, setEnrollIsSelf] = useState(true);
@@ -136,6 +141,32 @@ export function SpeakersModal({
     }
   };
 
+  const selfProfile = speakers.find((s) => s.is_self);
+
+  const enrollFromCurrentMeeting = async () => {
+    if (!currentMeetingId || enrollingFromMeeting || !hasCurrentMeetingMicSegments) {
+      return;
+    }
+    setEnrollingFromMeeting(true);
+    setStatusMsg(null);
+    try {
+      const nameToUse =
+        enrollName.trim() && enrollName.trim() !== "Me"
+          ? enrollName.trim()
+          : selfProfile?.name || enrollName.trim() || "Me";
+      const prof = await api.enrollSelfFromMeeting(currentMeetingId, nameToUse);
+      if (!mountedRef.current) return;
+      setStatusMsg(
+        `✓ Learned your voiceprint "${prof.name}" (${prof.sample_count} samples) from current meeting.`,
+      );
+      await refresh();
+    } catch (err) {
+      if (mountedRef.current) onError(`learn from meeting: ${err}`);
+    } finally {
+      if (mountedRef.current) setEnrollingFromMeeting(false);
+    }
+  };
+
   const commitRename = async (id: string) => {
     const clean = editName.trim();
     setEditingId(null);
@@ -231,22 +262,22 @@ export function SpeakersModal({
                     type="text"
                     value={enrollName}
                     onChange={(e) => setEnrollName(e.target.value)}
-                    placeholder="Speaker name (e.g. Pawan)"
-                    disabled={enrolling}
+                    placeholder="Speaker name (e.g. Alex)"
+                    disabled={enrolling || enrollingFromMeeting}
                   />
                   <label className="inline-check">
                     <input
                       type="checkbox"
                       checked={enrollIsSelf}
                       onChange={(e) => setEnrollIsSelf(e.target.checked)}
-                      disabled={enrolling}
+                      disabled={enrolling || enrollingFromMeeting}
                     />
                     <span>This is me</span>
                   </label>
                   <button
                     className="primary"
                     onClick={startEnroll}
-                    disabled={enrolling || meetingRunning}
+                    disabled={enrolling || enrollingFromMeeting || meetingRunning}
                     title={
                       meetingRunning
                         ? "Stop the active meeting before mic enrollment"
@@ -262,12 +293,50 @@ export function SpeakersModal({
                   <div className="enroll-prompt">
                     Speak naturally now:{" "}
                     <em>
-                      “Hi, my name is {enrollName || "Pawan"}, and I’m testing
+                      “Hi, my name is {enrollName || "Alex"}, and I’m testing
                       live meeting transcription and speaker recognition.”
                     </em>
                   </div>
                 )}
               </div>
+
+              {(!selfProfile || hasCurrentMeetingMicSegments) && (
+                <div className="enroll-meeting-card">
+                  <div className="enroll-meeting-info">
+                    <div className="card-title">
+                      Learn My Voice from Current Meeting
+                    </div>
+                    <div className="muted small">
+                      {!selfProfile
+                        ? hasCurrentMeetingMicSegments
+                          ? "No self voiceprint saved yet — extract clean voice samples directly from your microphone segments in this meeting (0 MiB VRAM)."
+                          : "Open or record a meeting with microphone speech to automatically learn your voiceprint in one click."
+                        : `Refine "${selfProfile.name}" using clean microphone segments from this meeting (CPU-only, 0 MiB VRAM).`}
+                    </div>
+                  </div>
+                  <button
+                    className="primary"
+                    onClick={enrollFromCurrentMeeting}
+                    disabled={
+                      enrolling ||
+                      enrollingFromMeeting ||
+                      !currentMeetingId ||
+                      !hasCurrentMeetingMicSegments
+                    }
+                    title={
+                      !currentMeetingId
+                        ? "Open or start a meeting first"
+                        : !hasCurrentMeetingMicSegments
+                          ? "Current meeting has no finalized microphone segments yet"
+                          : "Extract your voiceprint from microphone segments in this meeting"
+                    }
+                  >
+                    {enrollingFromMeeting
+                      ? "Learning…"
+                      : "✨ Learn My Voice from Current Meeting"}
+                  </button>
+                </div>
+              )}
 
               {statusMsg && (
                 <div className="info-card ok-card">{statusMsg}</div>

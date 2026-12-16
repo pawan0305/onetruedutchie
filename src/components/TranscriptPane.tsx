@@ -19,11 +19,17 @@ interface Props {
   sourceLabel?: string;
   targetLabel?: string;
   knownSpeakers: SpeakerProfile[];
+  serverConfigured?: boolean;
   searchTrigger?: number;
+  highlightSegmentId?: string | null;
+  highlightTick?: number;
   serverState?: string;
   serverStatusDetail?: string | null;
   activeModel?: string;
   onSpeakerAssigned?: () => void;
+  onToggleBookmark?: (segmentId: string) => Promise<void> | void;
+  onSegmentEdited?: (updated: Segment, addedKeyword?: string) => void;
+  onReidentifySpeakers?: () => Promise<number>;
   onError?: (msg: string) => void;
   onCollapse?: () => void;
 }
@@ -101,6 +107,223 @@ function highlightMatch(text: string, query: string): React.ReactNode {
   return parts;
 }
 
+const STOP_WORDS = new Set([
+  "the", "and", "for", "that", "with", "this", "from", "they", "have", "were",
+  "been", "just", "will", "what", "when", "your", "about", "would", "there",
+  "their", "which", "could", "should", "into", "also", "then", "than", "some",
+  "very", "more", "most", "only", "over", "such", "here", "does", "done",
+  "van", "het", "een", "dat", "met", "voor", "niet", "ook", "maar", "zijn",
+  "naar", "aan", "nog", "wel", "bij", "wat", "die", "als", "dan", "heb",
+  "kan", "was", "den", "der", "een", "ons", "onze", "jullie", "deze", "door",
+  "over", "waar", "meer", "geen", "heel", "goed", "echt", "dus", "want",
+]);
+
+function extractWordTokens(text: string): string[] {
+  const matches = text.match(/[\p{L}\p{N}][\p{L}\p{N}'’.-]*/gu) ?? [];
+  return matches
+    .map((w) => w.replace(/^['’.-]+|['’.-]+$/g, ""))
+    .filter((w) => w.length >= 2);
+}
+
+/**
+ * Detects newly typed or corrected words in an inline transcript edit so we can
+ * offer a 1-click "+ Add '<word>' to vocabulary" action.
+ */
+function detectNewVocabularyWords(
+  origDutch: string,
+  origEnglish: string | null | undefined,
+  nextDutch: string,
+  nextEnglish: string,
+): string[] {
+  const origSet = new Set<string>();
+  for (const w of extractWordTokens(origDutch)) origSet.add(w.toLowerCase());
+  if (origEnglish) {
+    for (const w of extractWordTokens(origEnglish)) origSet.add(w.toLowerCase());
+  }
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (term: string) => {
+    const key = term.toLowerCase();
+    if (seen.has(key) || candidates.length >= 3) return;
+    seen.add(key);
+    candidates.push(term);
+  };
+
+  const nextDutchTokens = extractWordTokens(nextDutch);
+  const isProperOrAcronym = (w: string) =>
+    /^\p{Lu}/u.test(w) || /[A-Z0-9]{2,}/.test(w);
+
+  // First check for adjacent newly typed capitalized proper nouns (e.g. "Van Dijk").
+  for (let i = 0; i < nextDutchTokens.length - 1; i++) {
+    const a = nextDutchTokens[i];
+    const b = nextDutchTokens[i + 1];
+    if (
+      !origSet.has(a.toLowerCase()) &&
+      !origSet.has(b.toLowerCase()) &&
+      /^\p{Lu}/u.test(a) &&
+      /^\p{Lu}/u.test(b)
+    ) {
+      addCandidate(`${a} ${b}`);
+    }
+  }
+
+  const scan = (tokens: string[]) => {
+    for (const w of tokens) {
+      const lower = w.toLowerCase();
+      if (origSet.has(lower)) continue;
+      if (/^\d+$/.test(w)) continue;
+      if (!isProperOrAcronym(w) && (w.length < 3 || STOP_WORDS.has(lower))) continue;
+      addCandidate(w);
+    }
+  };
+
+  scan(nextDutchTokens);
+  if (nextEnglish && nextEnglish.trim() !== (origEnglish ?? "").trim()) {
+    scan(extractWordTokens(nextEnglish));
+  }
+  return candidates;
+}
+
+interface SegmentInlineEditorProps {
+  seg: Segment;
+  meetingId?: string;
+  showEnglishEditor: boolean;
+  sourceLabel: string;
+  targetLabel: string;
+  onCancel: () => void;
+  onSaved: (updated: Segment, addedKeyword?: string) => void;
+  onError?: (msg: string) => void;
+}
+
+const SegmentInlineEditor = memo(function SegmentInlineEditor({
+  seg,
+  meetingId,
+  showEnglishEditor,
+  sourceLabel,
+  targetLabel,
+  onCancel,
+  onSaved,
+  onError,
+}: SegmentInlineEditorProps) {
+  const [draftDutch, setDraftDutch] = useState(seg.dutch);
+  const [draftEnglish, setDraftEnglish] = useState(seg.english ?? "");
+  const [saving, setSaving] = useState(false);
+
+  const vocabCandidates = useMemo(
+    () =>
+      detectNewVocabularyWords(
+        seg.dutch,
+        seg.english,
+        draftDutch,
+        showEnglishEditor ? draftEnglish : "",
+      ),
+    [seg.dutch, seg.english, draftDutch, draftEnglish, showEnglishEditor],
+  );
+
+  const commit = async (addKeyword?: string) => {
+    const cleanDutch = draftDutch.trim();
+    if (!cleanDutch || saving) return;
+    setSaving(true);
+    try {
+      const sameLangMirror =
+        !showEnglishEditor &&
+        !!seg.english &&
+        seg.english.trim().toLowerCase() === seg.dutch.trim().toLowerCase();
+      const cleanEnglish = showEnglishEditor
+        ? draftEnglish.trim() || undefined
+        : sameLangMirror
+          ? cleanDutch
+          : undefined;
+      const updated = await api.editSegmentText({
+        meetingId,
+        segmentId: seg.id,
+        dutch: cleanDutch,
+        english: cleanEnglish,
+        addKeyword,
+      });
+      onSaved(updated, addKeyword);
+    } catch (err) {
+      onError?.(`edit segment: ${err}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onCancel();
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      commit();
+    }
+  };
+
+  return (
+    <div className="seg-editor" onClick={(e) => e.stopPropagation()}>
+      <div className={`seg-editor-grid${showEnglishEditor ? "" : " single"}`}>
+        <div className="seg-editor-col">
+          {showEnglishEditor && <div className="lang-label">{sourceLabel}</div>}
+          <textarea
+            className="seg-edit-input"
+            autoFocus
+            rows={Math.max(2, Math.min(5, Math.ceil(draftDutch.length / 64)))}
+            value={draftDutch}
+            onChange={(e) => setDraftDutch(e.target.value)}
+            onKeyDown={onKeyDown}
+            disabled={saving}
+          />
+        </div>
+        {showEnglishEditor && (
+          <div className="seg-editor-col">
+            <div className="lang-label">{targetLabel}</div>
+            <textarea
+              className="seg-edit-input"
+              rows={Math.max(2, Math.min(5, Math.ceil(draftEnglish.length / 64)))}
+              value={draftEnglish}
+              onChange={(e) => setDraftEnglish(e.target.value)}
+              onKeyDown={onKeyDown}
+              disabled={saving}
+              placeholder="Translated text (optional)"
+            />
+          </div>
+        )}
+      </div>
+      <div className="seg-editor-bar">
+        <div className="seg-editor-vocab-row">
+          {vocabCandidates.map((word) => (
+            <button
+              key={word}
+              type="button"
+              className="seg-vocab-chip"
+              disabled={saving || !draftDutch.trim()}
+              onClick={() => commit(word)}
+              title={`Save edit and add "${word}" to custom STT vocabulary`}
+            >
+              + Add &ldquo;{word}&rdquo; to vocabulary
+            </button>
+          ))}
+        </div>
+        <div className="seg-editor-actions">
+          <button type="button" className="ghost" onClick={onCancel} disabled={saving}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => commit()}
+            disabled={saving || !draftDutch.trim()}
+          >
+            {saving ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 interface PreparedRow {
   seg: Segment;
   groupedWithPrev: boolean;
@@ -109,13 +332,21 @@ interface PreparedRow {
 
 interface SegmentRowProps {
   seg: Segment;
+  meetingId?: string;
   groupedWithPrev: boolean;
   timeLabel: string;
   showEnglish: boolean;
   sourceLabel: string;
   targetLabel: string;
   searchQuery: string;
+  isEditing: boolean;
+  highlighted: boolean;
   onClickSpeaker: (seg: Segment, anchor: DOMRect) => void;
+  onToggleBookmark?: (segmentId: string) => void;
+  onStartEdit: (segmentId: string) => void;
+  onCancelEdit: () => void;
+  onSavedEdit: (updated: Segment, addedKeyword?: string) => void;
+  onError?: (msg: string) => void;
   onMeasureHeight?: (id: string, height: number) => void;
 }
 
@@ -125,13 +356,21 @@ interface SegmentRowProps {
  */
 const SegmentRow = memo(function SegmentRow({
   seg,
+  meetingId,
   groupedWithPrev,
   timeLabel,
   showEnglish,
   sourceLabel,
   targetLabel,
   searchQuery,
+  isEditing,
+  highlighted,
   onClickSpeaker,
+  onToggleBookmark,
+  onStartEdit,
+  onCancelEdit,
+  onSavedEdit,
+  onError,
   onMeasureHeight,
 }: SegmentRowProps) {
   const rowRef = useCallback(
@@ -157,12 +396,46 @@ const SegmentRow = memo(function SegmentRow({
       seg.english === undefined ||
       seg.english.trim().toLowerCase() !== seg.dutch.trim().toLowerCase());
 
+  const actionButtons = (
+    <div
+      className={`segment-actions${groupedWithPrev ? " grouped-actions" : ""}${
+        seg.bookmarked ? " has-star" : ""
+      }`}
+    >
+      {!isEditing && (
+        <button
+          type="button"
+          className="seg-icon-btn seg-edit-btn"
+          onClick={() => onStartEdit(seg.id)}
+          title="Edit text & add new terms to vocabulary"
+          aria-label="Edit segment text"
+        >
+          ✎
+        </button>
+      )}
+      {onToggleBookmark && (
+        <button
+          type="button"
+          className={`seg-icon-btn seg-star-btn${seg.bookmarked ? " starred" : ""}`}
+          onClick={() => onToggleBookmark(seg.id)}
+          title={seg.bookmarked ? "Remove bookmark (⌘B)" : "Bookmark moment (⌘B)"}
+          aria-label={seg.bookmarked ? "Remove bookmark" : "Bookmark moment"}
+        >
+          {seg.bookmarked ? "★" : "☆"}
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <div
       ref={rowRef}
+      data-segment-id={seg.id}
       className={`segment final${groupedWithPrev ? " grouped" : ""}${
         seg.is_self ? " is-self" : ""
-      }`}
+      }${seg.bookmarked ? " bookmarked" : ""}${
+        highlighted ? " search-jump-highlight" : ""
+      }${isEditing ? " editing" : ""}`}
       style={{ ["--spk-color" as string]: color }}
     >
       {!groupedWithPrev && (
@@ -196,36 +469,59 @@ const SegmentRow = memo(function SegmentRow({
             {seg.translation_error ? " · translation failed" : ""}
           </span>
           <span className="segment-time">{timeLabel}</span>
+          {actionButtons}
         </div>
       )}
       <div className="segment-body-row">
         {groupedWithPrev && (
           <div className="segment-time-gutter">{timeLabel}</div>
         )}
-        <div className={`segment-cols${isTranslatedPair ? "" : " single"}`}>
-          <div className="col nl">
-            {isTranslatedPair && !groupedWithPrev && (
-              <div className="lang-label">{srcTag}</div>
-            )}
-            <div className="text">
-              {highlightMatch(seg.dutch, searchQuery)}
-            </div>
-          </div>
-          {isTranslatedPair && (
-            <div className="col en">
-              {!groupedWithPrev && (
-                <div className="lang-label">{targetLabel}</div>
+        {isEditing ? (
+          <SegmentInlineEditor
+            seg={seg}
+            meetingId={meetingId}
+            showEnglishEditor={isTranslatedPair}
+            sourceLabel={srcTag}
+            targetLabel={targetLabel}
+            onCancel={onCancelEdit}
+            onSaved={onSavedEdit}
+            onError={onError}
+          />
+        ) : (
+          <div className={`segment-cols${isTranslatedPair ? "" : " single"}`}>
+            <div className="col nl">
+              {isTranslatedPair && !groupedWithPrev && (
+                <div className="lang-label">{srcTag}</div>
               )}
-              <div className="text">
-                {seg.english ? (
-                  highlightMatch(seg.english, searchQuery)
-                ) : (
-                  <span className="translating-shimmer">translating…</span>
-                )}
+              <div
+                className="text editable-text"
+                onDoubleClick={() => onStartEdit(seg.id)}
+                title="Double-click to edit"
+              >
+                {highlightMatch(seg.dutch, searchQuery)}
               </div>
             </div>
-          )}
-        </div>
+            {isTranslatedPair && (
+              <div className="col en">
+                {!groupedWithPrev && (
+                  <div className="lang-label">{targetLabel}</div>
+                )}
+                <div
+                  className="text editable-text"
+                  onDoubleClick={() => onStartEdit(seg.id)}
+                  title="Double-click to edit"
+                >
+                  {seg.english ? (
+                    highlightMatch(seg.english, searchQuery)
+                  ) : (
+                    <span className="translating-shimmer">translating…</span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {groupedWithPrev && actionButtons}
       </div>
     </div>
   );
@@ -439,11 +735,17 @@ export const TranscriptPane = memo(function TranscriptPane({
   sourceLabel = "SRC",
   targetLabel = "EN",
   knownSpeakers,
+  serverConfigured = false,
   searchTrigger = 0,
+  highlightSegmentId = null,
+  highlightTick = 0,
   serverState = "idle",
   serverStatusDetail = null,
   activeModel = "",
   onSpeakerAssigned,
+  onToggleBookmark,
+  onSegmentEdited,
+  onReidentifySpeakers,
   onError,
   onCollapse,
 }: Props) {
@@ -452,11 +754,16 @@ export const TranscriptPane = memo(function TranscriptPane({
   const stickToBottomRef = useRef(true);
   const jumpingRef = useRef(false);
   const jumpTimerRef = useRef<number | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+  const pendingJumpIdRef = useRef<string | null>(null);
+  const highlightSegmentIdRef = useRef<string | null>(highlightSegmentId);
+  highlightSegmentIdRef.current = highlightSegmentId;
   const scrollRafRef = useRef(0);
   const rowHeightsRef = useRef<Map<string, number>>(new Map());
 
   const [copied, setCopied] = useState<CopyKind | null>(null);
   const [downloading, setDownloading] = useState<DownloadKind | null>(null);
+  const [reidentifying, setReidentifying] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -466,6 +773,9 @@ export const TranscriptPane = memo(function TranscriptPane({
   const [searchQuery, setSearchQuery] = useState("");
   const deferredQuery = useDeferredValue(searchQuery.trim());
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
+  const [starredOnly, setStarredOnly] = useState(false);
+  const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
+  const [pulsingSegmentId, setPulsingSegmentId] = useState<string | null>(null);
 
   // Virtual window state (active only when preparedRows.length > VIRTUAL_THRESHOLD).
   const [scrollWindow, setScrollWindow] = useState<{ top: number; height: number }>({
@@ -510,29 +820,38 @@ export const TranscriptPane = memo(function TranscriptPane({
     }
   }, [searchTrigger]);
 
-  // Reset filters & caches when switching meetings.
+  // Reset filters & height caches ONLY when switching meetings (preserves measured
+  // heights when jumping to a search hit inside an already-open virtualized meeting).
   useEffect(() => {
     setSpeakerFilter(null);
+    setStarredOnly(false);
+    setEditingSegmentId(null);
     setPopover(null);
     setUnreadCount(0);
-    stickToBottomRef.current = true;
     jumpingRef.current = false;
-    setAtBottom(true);
     rowHeightsRef.current.clear();
+    if (!pendingJumpIdRef.current && !highlightSegmentIdRef.current) {
+      stickToBottomRef.current = true;
+      setAtBottom(true);
+    }
   }, [meetingId]);
 
   useEffect(() => {
     return () => {
       if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
+      if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
       if (scrollRafRef.current) window.cancelAnimationFrame(scrollRafRef.current);
     };
   }, []);
 
-  // Unique speakers present in this meeting (for quick filter chips).
-  const meetingSpeakers = useMemo(() => {
+  // Unique speakers + bookmark count present in this meeting (for quick filter chips).
+  const { meetingSpeakers, bookmarkedCount } = useMemo(() => {
     const map = new Map<string, { name: string; color: string; count: number }>();
+    let starred = 0;
     for (const s of segments) {
-      if (!s.is_final || !s.speaker) continue;
+      if (!s.is_final) continue;
+      if (s.bookmarked) starred += 1;
+      if (!s.speaker) continue;
       const prev = map.get(s.speaker);
       if (prev) {
         prev.count += 1;
@@ -544,7 +863,7 @@ export const TranscriptPane = memo(function TranscriptPane({
         });
       }
     }
-    return Array.from(map.values());
+    return { meetingSpeakers: Array.from(map.values()), bookmarkedCount: starred };
   }, [segments]);
 
   // Single O(N) memoized pass computing filtered list, precomputed timestamps, and grouping.
@@ -557,6 +876,7 @@ export const TranscriptPane = memo(function TranscriptPane({
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i];
       if (!s.is_final) continue;
+      if (starredOnly && !s.bookmarked) continue;
       if (speakerFilter && s.speaker !== speakerFilter) continue;
       if (q) {
         const inSrc = s.dutch.toLowerCase().includes(q);
@@ -577,7 +897,7 @@ export const TranscriptPane = memo(function TranscriptPane({
       prevMs = ms;
     }
     return out;
-  }, [segments, speakerFilter, deferredQuery]);
+  }, [segments, speakerFilter, starredOnly, deferredQuery]);
 
   const hasFinal = useMemo(
     () => segments.some((s) => s.is_final),
@@ -642,6 +962,72 @@ export const TranscriptPane = memo(function TranscriptPane({
   }, []);
 
   const isVirtualized = preparedRows.length > VIRTUAL_THRESHOLD;
+
+  // Record requested jump target (e.g. clicking a global search hit in HistoryDrawer).
+  useEffect(() => {
+    if (!highlightSegmentId) return;
+    pendingJumpIdRef.current = highlightSegmentId;
+    setSpeakerFilter(null);
+    setStarredOnly(false);
+    setSearchQuery("");
+  }, [highlightSegmentId, highlightTick]);
+
+  // Execute scroll + pulse highlight once the target segment exists in preparedRows
+  // (works seamlessly both with and without virtualization!).
+  useEffect(() => {
+    const targetId = pendingJumpIdRef.current;
+    if (!targetId) return;
+    const idx = preparedRows.findIndex((r) => r.seg.id === targetId);
+    if (idx < 0) return;
+
+    pendingJumpIdRef.current = null;
+    stickToBottomRef.current = false;
+    setAtBottom(false);
+    setPulsingSegmentId(targetId);
+    if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(() => {
+      pulseTimerRef.current = null;
+      setPulsingSegmentId((cur) => (cur === targetId ? null : cur));
+    }, 2600);
+
+    const scrollToNode = (smooth: boolean) => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const escaped =
+        typeof CSS !== "undefined" && CSS.escape
+          ? CSS.escape(targetId)
+          : targetId.replace(/"/g, '\\"');
+      const node = container.querySelector(
+        `[data-segment-id="${escaped}"]`,
+      ) as HTMLElement | null;
+      if (node) {
+        node.scrollIntoView({
+          block: "center",
+          behavior: smooth ? "smooth" : "auto",
+        });
+      }
+    };
+
+    if (isVirtualized) {
+      const heights = rowHeightsRef.current;
+      let offset = 0;
+      for (let i = 0; i < idx; i++) {
+        offset += heights.get(preparedRows[i].seg.id) ?? EST_ROW_HEIGHT;
+      }
+      const viewH = scrollRef.current?.clientHeight || 700;
+      const targetTop = Math.max(0, Math.round(offset - viewH / 3));
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = targetTop;
+      }
+      setScrollWindow({ top: targetTop, height: viewH });
+      // Wait for virtual slice mount, then fine-center exact DOM element.
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => scrollToNode(true));
+      });
+    } else {
+      window.requestAnimationFrame(() => scrollToNode(true));
+    }
+  }, [preparedRows, highlightSegmentId, highlightTick, isVirtualized]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -801,6 +1187,46 @@ export const TranscriptPane = memo(function TranscriptPane({
     }
   };
 
+  const handleStartEdit = useCallback((segmentId: string) => {
+    setEditingSegmentId(segmentId);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingSegmentId(null);
+  }, []);
+
+  const handleSavedEdit = useCallback(
+    (updated: Segment, addedKeyword?: string) => {
+      setEditingSegmentId(null);
+      onSegmentEdited?.(updated, addedKeyword);
+      if (addedKeyword) {
+        showToast(`✓ Saved & added "${addedKeyword}" to vocabulary`);
+      } else {
+        showToast("✓ Segment updated");
+      }
+    },
+    [onSegmentEdited, showToast],
+  );
+
+  const doReidentify = async () => {
+    if (!onReidentifySpeakers || reidentifying || !hasFinal) return;
+    setReidentifying(true);
+    try {
+      const count = await onReidentifySpeakers();
+      if (count > 0) {
+        showToast(
+          `✓ Re-identified speakers — updated ${count} segment${count === 1 ? "" : "s"}`,
+        );
+      } else {
+        showToast("✓ Speakers checked — all segments already up to date");
+      }
+    } catch (err) {
+      onError?.(`re-identify speakers: ${err}`);
+    } finally {
+      setReidentifying(false);
+    }
+  };
+
   const doDownload = async (kind: DownloadKind) => {
     if (downloading) return;
     setDownloading(kind);
@@ -850,6 +1276,22 @@ export const TranscriptPane = memo(function TranscriptPane({
           >
             ⌕
           </button>
+          {serverConfigured && hasFinal && onReidentifySpeakers && (
+            <button
+              className={`ghost reid-btn${reidentifying ? " busy" : ""}`}
+              onClick={doReidentify}
+              disabled={reidentifying}
+              title="Re-identify speakers using your latest saved voiceprints (CPU-only, 0 MiB VRAM)"
+            >
+              {reidentifying ? (
+                <>
+                  <span className="btn-spinner" /> Re-ID…
+                </>
+              ) : (
+                "🔄 Re-ID"
+              )}
+            </button>
+          )}
           <button
             className="ghost"
             onClick={() => doCopy("nl")}
@@ -900,7 +1342,7 @@ export const TranscriptPane = memo(function TranscriptPane({
         </div>
       </header>
 
-      {(searchOpen || meetingSpeakers.length > 1) && (
+      {(searchOpen || meetingSpeakers.length > 1 || bookmarkedCount > 0 || starredOnly) && (
         <div className="transcript-toolbar">
           {searchOpen && (
             <div className="search-box">
@@ -928,30 +1370,45 @@ export const TranscriptPane = memo(function TranscriptPane({
               )}
             </div>
           )}
-          {meetingSpeakers.length > 1 && (
+          {(meetingSpeakers.length > 1 || bookmarkedCount > 0 || starredOnly) && (
             <div className="speaker-filter-bar">
               <button
-                className={`filter-chip${speakerFilter === null ? " active" : ""}`}
-                onClick={() => setSpeakerFilter(null)}
+                className={`filter-chip${speakerFilter === null && !starredOnly ? " active" : ""}`}
+                onClick={() => {
+                  setSpeakerFilter(null);
+                  setStarredOnly(false);
+                }}
               >
                 All
               </button>
-              {meetingSpeakers.map((sp) => (
+              {(bookmarkedCount > 0 || starredOnly) && (
                 <button
-                  key={sp.name}
-                  className={`filter-chip${speakerFilter === sp.name ? " active" : ""}`}
-                  onClick={() =>
-                    setSpeakerFilter((cur) => (cur === sp.name ? null : sp.name))
-                  }
+                  className={`filter-chip star-chip${starredOnly ? " active" : ""}`}
+                  onClick={() => setStarredOnly((v) => !v)}
+                  title="Show only bookmarked moments (⌘B to bookmark)"
                 >
-                  <span
-                    className="speaker-dot"
-                    style={{ background: sp.color }}
-                  />
-                  <span>{sp.name}</span>
-                  <span className="chip-count">{sp.count}</span>
+                  <span className="star-glyph">★</span>
+                  <span>Starred</span>
+                  <span className="chip-count">{bookmarkedCount}</span>
                 </button>
-              ))}
+              )}
+              {meetingSpeakers.length > 1 &&
+                meetingSpeakers.map((sp) => (
+                  <button
+                    key={sp.name}
+                    className={`filter-chip${speakerFilter === sp.name ? " active" : ""}`}
+                    onClick={() =>
+                      setSpeakerFilter((cur) => (cur === sp.name ? null : sp.name))
+                    }
+                  >
+                    <span
+                      className="speaker-dot"
+                      style={{ background: sp.color }}
+                    />
+                    <span>{sp.name}</span>
+                    <span className="chip-count">{sp.count}</span>
+                  </button>
+                ))}
             </div>
           )}
         </div>
@@ -1011,13 +1468,21 @@ export const TranscriptPane = memo(function TranscriptPane({
             <SegmentRow
               key={seg.id}
               seg={seg}
+              meetingId={meetingId}
               groupedWithPrev={groupedWithPrev}
               timeLabel={timeLabel}
               showEnglish={showEnglish}
               sourceLabel={sourceLabel}
               targetLabel={targetLabel}
               searchQuery={deferredQuery}
+              isEditing={editingSegmentId === seg.id}
+              highlighted={pulsingSegmentId === seg.id}
               onClickSpeaker={openSpeakerPopover}
+              onToggleBookmark={onToggleBookmark}
+              onStartEdit={handleStartEdit}
+              onCancelEdit={handleCancelEdit}
+              onSavedEdit={handleSavedEdit}
+              onError={onError}
               onMeasureHeight={isVirtualized ? measureRowHeight : undefined}
             />
           ))}
@@ -1028,7 +1493,7 @@ export const TranscriptPane = memo(function TranscriptPane({
 
           <LivePendingSection
             running={running}
-            hidden={!!speakerFilter || !!deferredQuery}
+            hidden={!!speakerFilter || starredOnly || !!deferredQuery}
             onActivity={scrollToBottomNow}
             onHasPendingChange={setHasLivePending}
           />

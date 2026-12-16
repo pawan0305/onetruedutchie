@@ -16,6 +16,7 @@ export interface Segment {
   stable_text?: string | null;
   stt_ms?: number | null;
   is_final: boolean;
+  bookmarked?: boolean;
 }
 
 export interface ChatMessage {
@@ -31,6 +32,13 @@ export interface MeetingCost {
   anthropic_cache_read_tokens: number;
 }
 
+export type SummaryTemplateId =
+  | "executive"
+  | "actions"
+  | "one_on_one"
+  | "technical"
+  | "followup_email";
+
 export interface Meeting {
   id: string;
   title: string;
@@ -39,6 +47,8 @@ export interface Meeting {
   segments: Segment[];
   summary?: string | null;
   summary_updated_at?: string | null;
+  summary_template?: SummaryTemplateId | string | null;
+  title_edited?: boolean;
   chat: ChatMessage[];
   notes?: string;
   tags?: string[];
@@ -97,6 +107,11 @@ export interface SettingsView {
   openai_model: string;
   is_fully_private: boolean;
   ready_to_start: boolean;
+  auto_title: boolean;
+  auto_summarize: boolean;
+  allowed_languages: string[];
+  silence_alert_mins: number;
+  call_detect_enabled: boolean;
 }
 
 export interface GpuInfo {
@@ -141,6 +156,7 @@ export type ServerStatusState =
   | "waking"
   | "downloading"
   | "ready"
+  | "sleeping"
   | "reconnecting"
   | "connected"
   | "error";
@@ -203,6 +219,49 @@ export interface MeetingSummaryRow {
   ended_at?: string | null;
   segment_count: number;
   tags?: string[];
+  speakers: string[];
+  has_bookmarks: boolean;
+}
+
+export interface MeetingSearchHit {
+  meeting_id: string;
+  title: string;
+  started_at: string;
+  tags: string[];
+  speakers: string[];
+  matched_segment_id: string | null;
+  matched_speaker: string | null;
+  snippet: string;
+  match_count: number;
+}
+
+export interface AutoTitleResult {
+  id: string;
+  title: string;
+  tags: string[];
+}
+
+export interface SummarizeResult {
+  summary: string;
+  updated_at: string;
+  template: SummaryTemplateId | string;
+}
+
+export interface SegmentUpdatedPayload {
+  meeting_id: string;
+  segment: Segment;
+}
+
+export interface SilenceAlertPayload {
+  silent_secs: number;
+}
+
+export interface CallDetectedPayload {
+  app_hint: string;
+}
+
+export interface TrayActionPayload {
+  action: "start" | "stop" | "toggle_pause" | "toggle_overlay" | string;
 }
 
 export type DgStatus = "connected" | "reconnecting" | "disconnected";

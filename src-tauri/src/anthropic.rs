@@ -257,24 +257,30 @@ impl AnthropicClient {
         Ok((extract_text(&resp), resp.usage))
     }
 
-    /// Generate a running summary of the transcript so far.
-    pub async fn summarize(&self, transcript: &str) -> Result<(String, Usage)> {
+    /// Generate a structured summary using one of the 5 templates, prioritizing
+    /// `[BOOKMARKED MOMENTS]` and `[USER NOTES]` when provided.
+    pub async fn summarize_with_template(
+        &self,
+        transcript: &str,
+        template: &str,
+        bookmarks: &str,
+        notes: &str,
+    ) -> Result<(String, Usage)> {
         if transcript.trim().is_empty() {
             return Ok((String::new(), Usage::default()));
         }
-        let system_text = summary_system(&self.target_language);
+        let system_text = crate::llm::summary_system_for_template(&self.target_language, template);
         let system = vec![SystemBlock::Text {
             text: &system_text,
             cache_control: Some(CacheControl { typ: "ephemeral" }),
         }];
-        let user_text = format!("Transcript:\n\n{transcript}\n\nWrite the detailed summary now.");
+        let user_text = crate::llm::build_summary_user_prompt(transcript, bookmarks, notes);
         let messages = vec![MessageItem {
             role: "user",
             content: vec![ContentBlock::Text { text: &user_text, cache_control: None }],
         }];
         let req = MessageReq {
             model: &self.model,
-            // Detailed summaries are long; give them room.
             max_tokens: 4000,
             system: Some(system),
             messages,
@@ -292,7 +298,52 @@ impl AnthropicClient {
             .json()
             .await
             .context("summarize: decode")?;
-        Ok((extract_text(&resp), resp.usage))
+        let text = crate::llm::strip_think_tags(&extract_text(&resp))
+            .trim()
+            .to_string();
+        Ok((text, resp.usage))
+    }
+
+    /// Generate a concise 3–6 word title and 2–3 lowercase tags from the transcript.
+    pub async fn generate_title_and_tags(&self, transcript: &str) -> Result<(String, Vec<String>)> {
+        if transcript.trim().is_empty() {
+            return Err(anyhow!("transcript is empty"));
+        }
+        let system_text = crate::llm::title_tags_system(&self.target_language);
+        let system = vec![SystemBlock::Text {
+            text: &system_text,
+            cache_control: None,
+        }];
+        let user_text = crate::llm::title_tags_user_prompt(transcript);
+        let messages = vec![MessageItem {
+            role: "user",
+            content: vec![ContentBlock::Text { text: &user_text, cache_control: None }],
+        }];
+        let req = MessageReq {
+            model: &self.model,
+            max_tokens: 180,
+            system: Some(system),
+            messages,
+            temperature: Some(0.2),
+            stream: None,
+        };
+        let resp: MessageResp = self
+            .auth(self.http.post(ANTHROPIC_URL))
+            .json(&req)
+            .send()
+            .await
+            .context("auto_title: send")?
+            .error_for_status()
+            .context("auto_title: status")?
+            .json()
+            .await
+            .context("auto_title: decode")?;
+        let raw = extract_text(&resp);
+        let (title, tags) = crate::llm::parse_title_and_tags(&raw);
+        if title.is_empty() {
+            return Err(anyhow!("LLM returned empty title"));
+        }
+        Ok((title, tags))
     }
 
     /// Stream a chat answer. The transcript is sent with cache_control so
@@ -472,20 +523,6 @@ Output rules — follow exactly:\n\
 - If a line is already in {t}, just clean it; don't re-translate.\n\
 - No markdown, no code fences, no preamble, no commentary, no trailing notes. Output ONLY \
 the cleaned-and-translated transcript lines.",
-        t = target,
-    )
-}
-
-fn summary_system(target: &str) -> String {
-    format!(
-        "Summarize the meeting transcript in detail in {t}. The transcript is live \
-speech-to-text and may be in any language — translate everything to {t} as part of writing \
-the summary. Cover everything that was said: every topic, decision, question, and action item. \
-Keep all specific facts (names, numbers, dates, places). Do not invent content. There is no \
-length limit — be thorough.\n\
-\n\
-Format: plain text only. NO markdown — no asterisks, bold, italics, headings, bullets, or \
-numbered lists. Use natural paragraphs separated by blank lines.",
         t = target,
     )
 }

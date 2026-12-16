@@ -4,6 +4,7 @@
 //!   - "openai"    -> Any external OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio...)
 
 use anyhow::Result;
+use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use crate::anthropic::{AnthropicClient, ChatStreamEvent, Usage};
@@ -50,10 +51,29 @@ impl LlmClient {
         }
     }
 
-    pub async fn summarize(&self, transcript: &str) -> Result<(String, Usage)> {
+    pub async fn summarize_with_template(
+        &self,
+        transcript: &str,
+        template: &str,
+        bookmarks: &str,
+        notes: &str,
+    ) -> Result<(String, Usage)> {
         match self {
-            LlmClient::Anthropic(c) => c.summarize(transcript).await,
-            LlmClient::OpenAI(c) => c.summarize(transcript).await,
+            LlmClient::Anthropic(c) => {
+                c.summarize_with_template(transcript, template, bookmarks, notes)
+                    .await
+            }
+            LlmClient::OpenAI(c) => {
+                c.summarize_with_template(transcript, template, bookmarks, notes)
+                    .await
+            }
+        }
+    }
+
+    pub async fn generate_title_and_tags(&self, transcript: &str) -> Result<(String, Vec<String>)> {
+        match self {
+            LlmClient::Anthropic(c) => c.generate_title_and_tags(transcript).await,
+            LlmClient::OpenAI(c) => c.generate_title_and_tags(transcript).await,
         }
     }
 
@@ -75,5 +95,346 @@ impl LlmClient {
             LlmClient::Anthropic(c) => c.chat_stream(transcript, history, question, tx).await,
             LlmClient::OpenAI(c) => c.chat_stream(transcript, history, question, tx).await,
         }
+    }
+}
+
+/// Normalize any requested summary template ID to one of the 5 supported templates.
+pub fn normalize_summary_template(template: Option<&str>) -> &'static str {
+    match template.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("actions") => "actions",
+        Some("one_on_one") | Some("1on1") | Some("1:1") => "one_on_one",
+        Some("technical") | Some("tech") => "technical",
+        Some("followup_email") | Some("email") => "followup_email",
+        _ => "executive",
+    }
+}
+
+/// Strip `<think>...</think>` reasoning blocks emitted by local reasoning LLMs (e.g. Qwen3/DeepSeek).
+pub fn strip_think_tags(s: &str) -> String {
+    let mut cur = s.to_string();
+    while let Some(start) = cur.find("<think>") {
+        if let Some(rel_end) = cur[start..].find("</think>") {
+            let end = start + rel_end + "</think>".len();
+            let mut next = String::with_capacity(cur.len());
+            next.push_str(&cur[..start]);
+            next.push_str(&cur[end..]);
+            cur = next;
+        } else {
+            // Unclosed `<think>`: keep whatever preceded it if non-empty, else strip just the tag.
+            let before = cur[..start].trim();
+            if !before.is_empty() {
+                cur = before.to_string();
+            } else {
+                cur = cur[start + "<think>".len()..].to_string();
+            }
+            break;
+        }
+    }
+    cur
+}
+
+fn strip_code_fences(s: &str) -> String {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        // Drop optional language tag on the opening fence line (e.g. ```json\n).
+        let body = match rest.find('\n') {
+            Some(nl) => &rest[nl + 1..],
+            None => rest,
+        };
+        let body = body.trim();
+        let body = body.strip_suffix("```").unwrap_or(body);
+        return body.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn sanitize_title(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '#'))
+        .trim();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for ch in collapsed.chars().take(80) {
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn sanitize_tags(raw_tags: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in raw_tags {
+        let cleaned = t
+            .trim()
+            .trim_start_matches('#')
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+            .to_ascii_lowercase();
+        let slug: String = cleaned
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("-")
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .take(24)
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        if !slug.is_empty() && !out.iter().any(|existing: &String| existing == &slug) {
+            out.push(slug);
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct TitleTagsPayload {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// Parse `{ "title": "...", "tags": ["..."] }` from an LLM response, stripping `<think>`
+/// blocks and markdown code fences cleanly with a plain-text fallback.
+pub fn parse_title_and_tags(raw: &str) -> (String, Vec<String>) {
+    let no_think = strip_think_tags(raw);
+    let unfenced = strip_code_fences(&no_think);
+
+    // 1. Direct JSON parse or extracted `{ ... }` object.
+    let json_candidate = if unfenced.starts_with('{') && unfenced.ends_with('}') {
+        Some(unfenced.as_str())
+    } else if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
+        if end > start {
+            Some(&unfenced[start..=end])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(candidate) = json_candidate {
+        if let Ok(parsed) = serde_json::from_str::<TitleTagsPayload>(candidate) {
+            if let Some(t) = parsed.title {
+                let title = sanitize_title(&t);
+                if !title.is_empty() {
+                    return (title, sanitize_tags(parsed.tags));
+                }
+            }
+        }
+    }
+
+    // 2. Plain-text fallback: first meaningful non-empty line, stripped of labels/markdown.
+    for line in unfenced.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("```")
+            || trimmed == "{"
+            || trimmed == "}"
+        {
+            continue;
+        }
+        let stripped = trimmed
+            .strip_prefix("Title:")
+            .or_else(|| trimmed.strip_prefix("title:"))
+            .or_else(|| trimmed.strip_prefix("TITLE:"))
+            .unwrap_or(trimmed)
+            .trim_start_matches(|c| matches!(c, '#' | '-' | '*' | '•' | ' '))
+            .trim();
+        let words: Vec<&str> = stripped.split_whitespace().take(8).collect();
+        let candidate = sanitize_title(&words.join(" "));
+        if !candidate.is_empty() {
+            return (candidate, vec![]);
+        }
+    }
+
+    (String::new(), vec![])
+}
+
+pub(crate) fn title_tags_system(target: &str) -> String {
+    format!(
+        "You generate a concise meeting title and topic tags from a meeting transcript.\n\
+Output ONLY valid JSON matching this exact schema:\n\
+{{\"title\": \"3 to 6 Word Title\", \"tags\": [\"tag1\", \"tag2\"]}}\n\
+Rules:\n\
+- Write the title in {target}: 3 to 6 words, specific to the main subject discussed (never generic like \"Meeting\" or dates/timestamps).\n\
+- Provide 2 to 3 concise lowercase topic tags (single words or hyphenated, no # prefix).\n\
+- Output ONLY the raw JSON object. No markdown fences, no commentary, no extra text."
+    )
+}
+
+pub(crate) fn title_tags_user_prompt(transcript: &str) -> String {
+    let trimmed = transcript.trim();
+    let char_count = trimmed.chars().count();
+    let excerpt = if char_count > 5_200 {
+        let head: String = trimmed.chars().take(3_400).collect();
+        let tail: String = trimmed
+            .chars()
+            .skip(char_count.saturating_sub(1_600))
+            .collect();
+        format!("{head}\n\n[...]\n\n{tail}")
+    } else {
+        trimmed.to_string()
+    };
+    format!("Transcript:\n\n{excerpt}\n\nReturn the JSON title and tags now.")
+}
+
+pub(crate) fn summary_system_for_template(target: &str, template: &str) -> String {
+    let common = format!(
+        "You summarize meeting transcripts in {target}. The transcript is live speech-to-text \
+and may be in any language — translate and synthesize everything cleanly into {target}. \
+Keep all specific names, numbers, dates, decisions, and commitments accurate. Never invent \
+facts not supported by the transcript or user notes.\n\
+If `[BOOKMARKED MOMENTS]` or `[USER NOTES]` appear at the top of the prompt, treat them as \
+highest-priority anchors and make sure every starred point and note is clearly reflected.\n\
+Format using clean Markdown (`##` headings, `- ` bullets, `**bold**` for emphasis, and \
+`- [ ] **Owner**: concrete task` checkboxes for action items). Do not wrap the response in code fences."
+    );
+
+    let structure = match normalize_summary_template(Some(template)) {
+        "actions" => {
+            "Use this exact structure (concise and scannable):\n\
+## Action Items\n\
+List every commitment or follow-up as a Markdown checkbox: `- [ ] **Owner**: concrete action (due date if mentioned)`.\n\
+## Decisions Made\n\
+Bullet every concrete decision agreed upon and brief rationale.\n\
+## Open Blockers & Follow-Ups\n\
+Bullet unresolved questions, dependencies, or risks."
+        }
+        "one_on_one" => {
+            "Use this exact structure for a 1:1 check-in:\n\
+## Highlights & Wins\n\
+Key progress, achievements, and positive updates.\n\
+## Challenges & Feedback\n\
+Roadblocks, concerns, and feedback shared.\n\
+## Growth & Support\n\
+Career goals, priorities, or help requested.\n\
+## Agreed Next Steps\n\
+List every follow-up as a Markdown checkbox: `- [ ] **Owner**: next step`."
+        }
+        "technical" => {
+            "Use this exact structure for an engineering/technical discussion:\n\
+## Problem & Context\n\
+Core technical problem, goal, or incident context.\n\
+## Architecture & Technical Decisions\n\
+Concrete design choices, preserving exact system names, APIs, metrics, and constraints.\n\
+## Trade-offs, Risks & Edge Cases\n\
+Key constraints, performance/reliability risks, and alternatives considered.\n\
+## Implementation Tasks\n\
+List every engineering task as a Markdown checkbox: `- [ ] **Owner**: task`."
+        }
+        "followup_email" => {
+            "Write a clean, ready-to-send follow-up email based on the meeting:\n\
+Start with `**Subject:** <concise email subject>` on its own line, followed by a brief \
+professional greeting and a 2-3 sentence recap.\n\
+Then include:\n\
+## Key Decisions & Takeaways\n\
+Short, crisp bullet points.\n\
+## Next Steps\n\
+List each action item as a Markdown checkbox: `- [ ] **Owner**: action (deadline if mentioned)`.\n\
+End with a short, warm sign-off."
+        }
+        _ => {
+            "Use this exact structure for an executive meeting summary:\n\
+## Overview\n\
+A concise 2-4 sentence executive recap of the meeting's purpose and main outcome.\n\
+## Key Discussion Points\n\
+Thorough bullets covering every important topic and specific facts discussed.\n\
+## Decisions\n\
+Clear bullet list of decisions made.\n\
+## Action Items\n\
+List every action item as a Markdown checkbox: `- [ ] **Owner**: concrete task (deadline if mentioned)`.\n\
+## Open Questions & Risks\n\
+Unresolved items, risks, or topics deferred to later."
+        }
+    };
+
+    format!("{common}\n\n{structure}")
+}
+
+pub(crate) fn build_summary_user_prompt(
+    transcript: &str,
+    bookmarks: &str,
+    notes: &str,
+) -> String {
+    let mut out = String::new();
+    if !bookmarks.trim().is_empty() {
+        out.push_str(
+            "[BOOKMARKED MOMENTS]\n\
+The user starred these moments during the meeting — prioritize and include them clearly:\n",
+        );
+        out.push_str(bookmarks.trim());
+        out.push_str("\n\n");
+    }
+    if !notes.trim().is_empty() {
+        out.push_str(
+            "[USER NOTES]\n\
+Personal notes captured by the user — incorporate these key points:\n",
+        );
+        out.push_str(notes.trim());
+        out.push_str("\n\n");
+    }
+    out.push_str("Transcript:\n\n");
+    out.push_str(transcript);
+    out.push_str("\n\nWrite the summary now.");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_think_removes_blocks() {
+        let s = "<think>reasoning here</think>\n{\"title\": \"Sprint Demo\", \"tags\": [\"sprint\"]}";
+        assert_eq!(
+            strip_think_tags(s).trim(),
+            "{\"title\": \"Sprint Demo\", \"tags\": [\"sprint\"]}"
+        );
+    }
+
+    #[test]
+    fn parse_title_and_tags_handles_think_and_fences() {
+        let raw = "<think>Let me think...</think>\n```json\n{\"title\": \"Q4 Budget Review\", \"tags\": [\"#Finance\", \"Q4 Planning\", \"finance\", \"extra\", \"fourth\"]}\n```";
+        let (title, tags) = parse_title_and_tags(raw);
+        assert_eq!(title, "Q4 Budget Review");
+        assert_eq!(tags, vec!["finance", "q4-planning", "extra"]);
+    }
+
+    #[test]
+    fn parse_title_and_tags_plain_text_fallback() {
+        let raw = "<think>hmm</think>\nTitle: Weekly Engineering Sync Notes\nSome extra prose";
+        let (title, tags) = parse_title_and_tags(raw);
+        assert_eq!(title, "Weekly Engineering Sync Notes");
+        assert!(tags.is_empty());
+    }
+
+    #[test]
+    fn summary_prompt_injects_bookmarks_and_notes_at_top() {
+        let prompt = build_summary_user_prompt(
+            "Alice: Hello",
+            "[00:01:10] Alice: Ship Friday",
+            "Check budget approval",
+        );
+        let bm_pos = prompt.find("[BOOKMARKED MOMENTS]").unwrap();
+        let notes_pos = prompt.find("[USER NOTES]").unwrap();
+        let tr_pos = prompt.find("Transcript:").unwrap();
+        assert!(bm_pos < notes_pos && notes_pos < tr_pos);
+    }
+
+    #[test]
+    fn normalize_summary_template_maps_all_five() {
+        assert_eq!(normalize_summary_template(None), "executive");
+        assert_eq!(normalize_summary_template(Some("executive")), "executive");
+        assert_eq!(normalize_summary_template(Some("actions")), "actions");
+        assert_eq!(normalize_summary_template(Some("one_on_one")), "one_on_one");
+        assert_eq!(normalize_summary_template(Some("technical")), "technical");
+        assert_eq!(
+            normalize_summary_template(Some("followup_email")),
+            "followup_email"
+        );
+        assert_eq!(normalize_summary_template(Some("unknown")), "executive");
     }
 }

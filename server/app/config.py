@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 
 @dataclass(frozen=True)
@@ -136,6 +136,76 @@ _LEGACY_MODEL_ALIASES: Dict[str, str] = {
     "large-v3": "whisper-large-v3",
     "systran/faster-whisper-large-v3": "whisper-large-v3",
 }
+
+
+_LANG_NAME_TO_ISO: Dict[str, str] = {
+    "dutch": "nl",
+    "nederlands": "nl",
+    "english": "en",
+    "german": "de",
+    "deutsch": "de",
+    "french": "fr",
+    "français": "fr",
+    "spanish": "es",
+    "español": "es",
+    "italian": "it",
+    "portuguese": "pt",
+    "polish": "pl",
+    "swedish": "sv",
+    "danish": "da",
+    "finnish": "fi",
+    "czech": "cs",
+    "slovak": "sk",
+    "romanian": "ro",
+    "hungarian": "hu",
+    "bulgarian": "bg",
+    "croatian": "hr",
+    "slovene": "sl",
+    "slovenian": "sl",
+    "lithuanian": "lt",
+    "latvian": "lv",
+    "estonian": "et",
+    "greek": "el",
+    "ukrainian": "uk",
+    "russian": "ru",
+    "japanese": "ja",
+    "korean": "ko",
+    "chinese": "zh",
+    "arabic": "ar",
+    "hindi": "hi",
+    "turkish": "tr",
+}
+
+
+def normalize_allowed_languages(values: Optional[Iterable[str]]) -> List[str]:
+    """Normalize an optional list of language codes into deduplicated lowercase 2-letter ISO codes.
+
+    Empty / None -> [] (unrestricted). Maps locale tags like 'nl-NL' or 'en_US' -> 'nl', 'en'
+    and ignores wildcard values like 'auto', 'multi', 'all'.
+    """
+    if not values or isinstance(values, (str, bytes)):
+        return []
+    out: List[str] = []
+    seen = set()
+    for raw in values:
+        if raw is None:
+            continue
+        code = str(raw).strip().lower()
+        if not code or code in ("auto", "multi", "all"):
+            continue
+        if code in _LANG_NAME_TO_ISO:
+            code = _LANG_NAME_TO_ISO[code]
+        else:
+            if "-" in code:
+                code = code.split("-", 1)[0]
+            if "_" in code:
+                code = code.split("_", 1)[0]
+            if code in _LANG_NAME_TO_ISO:
+                code = _LANG_NAME_TO_ISO[code]
+        if len(code) == 2 and code.isalpha() and code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
 
 
 def resolve_stt_preset_id(value: Optional[str], default: str = DEFAULT_STT_PRESET) -> Optional[str]:

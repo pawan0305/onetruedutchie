@@ -11,6 +11,7 @@ import type {
   ServerHealth,
   SettingsView,
   SpeakerProfile,
+  SummaryTemplateId,
 } from "./lib/types";
 import { TopBar } from "./components/TopBar";
 import { TranscriptPane } from "./components/TranscriptPane";
@@ -105,6 +106,78 @@ function sameHealth(a: ServerHealth | null, b: ServerHealth | null): boolean {
   );
 }
 
+const TEMPLATE_LABELS: Record<string, string> = {
+  executive: "Executive Brief",
+  actions: "Action Items",
+  one_on_one: "1:1 Check-in",
+  technical: "Technical Notes",
+  followup_email: "Follow-Up Email",
+};
+
+function formatClock(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "--:--:--";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function buildMeetingMarkdown(m: Meeting): string {
+  const lines: string[] = [];
+  lines.push(`# ${m.title}`);
+  lines.push("");
+  lines.push(`- **Date:** ${new Date(m.started_at).toLocaleString()}`);
+
+  const seenSpeakers = new Set<string>();
+  const speakers: string[] = [];
+  for (const s of m.segments) {
+    if (s.is_final && s.speaker && !seenSpeakers.has(s.speaker)) {
+      seenSpeakers.add(s.speaker);
+      speakers.push(s.speaker);
+    }
+  }
+  if (speakers.length > 0) {
+    lines.push(`- **Speakers:** ${speakers.join(", ")}`);
+  }
+  if (m.tags && m.tags.length > 0) {
+    lines.push(`- **Tags:** ${m.tags.map((t) => `#${t}`).join(" ")}`);
+  }
+
+  if (m.summary && m.summary.trim()) {
+    const tpl = m.summary_template ? TEMPLATE_LABELS[m.summary_template] : null;
+    lines.push("");
+    lines.push(tpl ? `## Summary (${tpl})` : "## Summary");
+    lines.push("");
+    lines.push(m.summary.trim());
+  }
+
+  if (m.notes && m.notes.trim()) {
+    lines.push("");
+    lines.push("## Notes");
+    lines.push("");
+    lines.push(m.notes.trim());
+  }
+
+  const bookmarked = m.segments.filter((s) => s.is_final && s.bookmarked);
+  if (bookmarked.length > 0) {
+    lines.push("");
+    lines.push("## ★ Bookmarked Moments");
+    lines.push("");
+    for (const s of bookmarked) {
+      const who = s.speaker || (s.is_self ? "You" : "Speaker");
+      const src = s.dutch.trim();
+      const tr = s.english?.trim();
+      const hasDistinctTr =
+        !!tr && tr.toLowerCase() !== src.toLowerCase();
+      lines.push(
+        hasDistinctTr
+          ? `- **[${formatClock(s.started_at)}] ${who}:** ${tr} *(original: ${src})*`
+          : `- **[${formatClock(s.started_at)}] ${who}:** ${src}`,
+      );
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
 /** Tail-first search — upserts & translations almost always hit the newest segments. */
 function findSegmentIndexFromEnd(segments: Segment[], id: string): number {
   for (let i = segments.length - 1; i >= 0; i--) {
@@ -134,6 +207,14 @@ export function App() {
   const [paused, setPaused] = useState(false);
   const [searchTrigger, setSearchTrigger] = useState(0);
   const [summaryErrorTick, setSummaryErrorTick] = useState(0);
+  const [autoTitling, setAutoTitling] = useState(false);
+  const [appToast, setAppToast] = useState<string | null>(null);
+  const [silenceAlert, setSilenceAlert] = useState<{ silentSecs: number } | null>(null);
+  const [callAlert, setCallAlert] = useState<{ appHint: string } | null>(null);
+  const [highlightSegment, setHighlightSegment] = useState<{
+    id: string;
+    tick: number;
+  } | null>(null);
 
   const [transcriptCollapsed, setTranscriptCollapsed] = usePersistedBool(
     "paneCollapsed.transcript",
@@ -163,9 +244,25 @@ export function App() {
   const settingsRef = useRef<SettingsView | null>(null);
   settingsRef.current = settings;
   const lastSttMsUpdateRef = useRef<number>(0);
+  const appToastTimerRef = useRef<number | null>(null);
 
   const pushError = useCallback((msg: string) => {
     setErrors((prev) => [...prev.slice(-3), msg]);
+  }, []);
+
+  const showAppToast = useCallback((msg: string) => {
+    setAppToast(msg);
+    if (appToastTimerRef.current) window.clearTimeout(appToastTimerRef.current);
+    appToastTimerRef.current = window.setTimeout(() => {
+      appToastTimerRef.current = null;
+      setAppToast((cur) => (cur === msg ? null : cur));
+    }, 2600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (appToastTimerRef.current) window.clearTimeout(appToastTimerRef.current);
+    };
   }, []);
 
   const updateServerHealth = useCallback((next: ServerHealth | null) => {
@@ -267,6 +364,9 @@ export function App() {
         setRunning(true);
         setStarting(false);
         setPaused(false);
+        setSilenceAlert(null);
+        setCallAlert(null);
+        setHighlightSegment(null);
         setCost(null);
         setLastSttMs(null);
         if (settingsRef.current?.stt_provider === "server") {
@@ -284,6 +384,7 @@ export function App() {
         setRunning(false);
         setStarting(false);
         setPaused(false);
+        setSilenceAlert(null);
         setDgStatus("disconnected");
         setServerState("idle");
         setServerStatusDetail(null);
@@ -297,12 +398,27 @@ export function App() {
 
     register(
       on("meeting:update", (m) => {
-        setMeeting((prev) => (!prev || prev.id === m.id ? m : prev));
+        setMeeting((prev) => {
+          if (!prev) return m;
+          if (prev.id !== m.id) return prev;
+          if (runningRef.current && m.segments.length < prev.segments.length) {
+            const incomingIds = new Set(m.segments.map((s) => s.id));
+            const missing = prev.segments.filter((s) => !incomingIds.has(s.id));
+            if (missing.length > 0) {
+              return { ...m, segments: [...m.segments, ...missing] };
+            }
+          }
+          return m;
+        });
+        if (!runningRef.current) {
+          api.listMeetings().then(setHistory).catch(() => {});
+        }
       }),
     );
 
     register(
       on("segment:upsert", (seg) => {
+        setSilenceAlert(null);
         if (typeof seg.stt_ms === "number" && seg.stt_ms > 0) {
           setLastSttMs(Math.round(seg.stt_ms));
         }
@@ -382,11 +498,46 @@ export function App() {
     );
 
     register(
-      on("summary:update", ({ summary, updated_at }) =>
-        setMeeting((prev) =>
-          prev ? { ...prev, summary, summary_updated_at: updated_at } : prev,
-        ),
+      on("segment:updated", ({ meeting_id, segment }) => {
+        setMeeting((prev) => {
+          if (!prev || prev.id !== meeting_id) return prev;
+          const idx = findSegmentIndexFromEnd(prev.segments, segment.id);
+          if (idx < 0) return prev;
+          const segments = prev.segments.slice();
+          segments[idx] = segment;
+          return { ...prev, segments };
+        });
+      }),
+    );
+
+    register(
+      on("summary:update", ({ meeting_id, summary, updated_at, template }) =>
+        setMeeting((prev) => {
+          if (!prev || (meeting_id && prev.id !== meeting_id)) return prev;
+          return {
+            ...prev,
+            summary,
+            summary_updated_at: updated_at,
+            ...(template !== undefined ? { summary_template: template } : {}),
+          };
+        }),
       ),
+    );
+
+    register(
+      on("meeting:silence_alert", ({ silent_secs }) => {
+        if (runningRef.current && !pausedRef.current) {
+          setSilenceAlert({ silentSecs: silent_secs });
+        }
+      }),
+    );
+
+    register(
+      on("call:detected", ({ app_hint }) => {
+        if (!runningRef.current && !startingRef.current) {
+          setCallAlert({ appHint: app_hint || "" });
+        }
+      }),
     );
 
     register(
@@ -486,6 +637,8 @@ export function App() {
           setDgStatus("reconnecting");
         } else if (payload.state === "ready" || payload.state === "connected") {
           setDgStatus("connected");
+        } else if (payload.state === "sleeping" && settingsRef.current?.server_url) {
+          api.checkServerHealth().then(updateServerHealth).catch(() => {});
         }
       }),
     );
@@ -543,7 +696,12 @@ export function App() {
 
     register(on("dg:status", ({ status }) => setDgStatus(status)));
     register(on("cost:update", (c) => setCost(c)));
-    register(on("meeting:paused", ({ paused }) => setPaused(paused)));
+    register(
+      on("meeting:paused", ({ paused: isPaused }) => {
+        setPaused(isPaused);
+        if (isPaused) setSilenceAlert(null);
+      }),
+    );
 
     return () => {
       cancelled = true;
@@ -598,10 +756,55 @@ export function App() {
     }
   }, [pushError]);
 
+  const toggleBookmark = useCallback(
+    async (segmentId: string, showFeedback = false) => {
+      const cur = meetingRef.current;
+      if (!cur) return;
+      const targetMeetingId = cur.id;
+      let optimisticNext = true;
+      setMeeting((prev) => {
+        if (!prev || prev.id !== targetMeetingId) return prev;
+        const idx = findSegmentIndexFromEnd(prev.segments, segmentId);
+        if (idx < 0) return prev;
+        const seg = prev.segments[idx];
+        optimisticNext = !seg.bookmarked;
+        const segments = prev.segments.slice();
+        segments[idx] = { ...seg, bookmarked: optimisticNext };
+        return { ...prev, segments };
+      });
+      try {
+        const bookmarked = await api.toggleSegmentBookmark(targetMeetingId, segmentId);
+        setMeeting((prev) => {
+          if (!prev || prev.id !== targetMeetingId) return prev;
+          const idx = findSegmentIndexFromEnd(prev.segments, segmentId);
+          if (idx < 0 || !!prev.segments[idx].bookmarked === bookmarked) return prev;
+          const segments = prev.segments.slice();
+          segments[idx] = { ...prev.segments[idx], bookmarked };
+          return { ...prev, segments };
+        });
+        if (showFeedback) {
+          showAppToast(bookmarked ? "★ Bookmarked" : "☆ Bookmark removed");
+        }
+      } catch (err) {
+        setMeeting((prev) => {
+          if (!prev || prev.id !== targetMeetingId) return prev;
+          const idx = findSegmentIndexFromEnd(prev.segments, segmentId);
+          if (idx < 0) return prev;
+          const segments = prev.segments.slice();
+          segments[idx] = { ...prev.segments[idx], bookmarked: !optimisticNext };
+          return { ...prev, segments };
+        });
+        pushError(`bookmark: ${err}`);
+      }
+    },
+    [pushError, showAppToast],
+  );
+
   // Global macOS keyboard shortcuts:
   //   ⌘⇧R: Start / Stop meeting
   //   ⌘⇧P: Pause / Resume
   //   ⌘⇧S: Cycle subtitles overlay
+  //   ⌘B:  Bookmark latest finalized segment
   //   ⌘F:  Search transcript
   //   ⌘,:  Open Settings
   useEffect(() => {
@@ -615,6 +818,20 @@ export function App() {
         e.preventDefault();
         setTranscriptCollapsed(false);
         setSearchTrigger((n) => n + 1);
+      } else if (key === "b" && !e.shiftKey && !e.altKey) {
+        const cur = meetingRef.current;
+        if (!cur) return;
+        let latestFinal: Segment | null = null;
+        for (let i = cur.segments.length - 1; i >= 0; i--) {
+          if (cur.segments[i].is_final) {
+            latestFinal = cur.segments[i];
+            break;
+          }
+        }
+        if (latestFinal) {
+          e.preventDefault();
+          toggleBookmark(latestFinal.id, true);
+        }
       } else if (e.shiftKey && key === "r") {
         e.preventDefault();
         if (runningRef.current) stop();
@@ -629,7 +846,36 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [start, stop, togglePause, cycleOverlay, setTranscriptCollapsed]);
+  }, [start, stop, togglePause, cycleOverlay, toggleBookmark, setTranscriptCollapsed]);
+
+  // Listen for optional tray:action events from macOS menu bar tray.
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    on("tray:action", ({ action }) => {
+      if (cancelled) return;
+      if (action === "start") {
+        if (!runningRef.current && !startingRef.current && settingsRef.current?.ready_to_start) {
+          start();
+        }
+      } else if (action === "stop") {
+        if (runningRef.current) stop();
+      } else if (action === "toggle_pause") {
+        if (runningRef.current) togglePause();
+      } else if (action === "toggle_overlay") {
+        cycleOverlay();
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [start, stop, togglePause, cycleOverlay]);
 
   const ask = useCallback(
     async (q: string) => {
@@ -650,9 +896,14 @@ export function App() {
       try {
         if (runningRef.current) {
           await api.setMeetingTitle(title);
+          setMeeting((prev) =>
+            prev && prev.id === cur.id ? { ...prev, title, title_edited: true } : prev,
+          );
         } else {
           await api.renameMeeting(cur.id, title);
-          setMeeting((prev) => (prev && prev.id === cur.id ? { ...prev, title } : prev));
+          setMeeting((prev) =>
+            prev && prev.id === cur.id ? { ...prev, title, title_edited: true } : prev,
+          );
           api.listMeetings().then(setHistory).catch(() => {});
         }
       } catch (err) {
@@ -662,17 +913,165 @@ export function App() {
     [pushError],
   );
 
-  const regenerateSummary = useCallback(async () => {
+  const autoTitleMeeting = useCallback(async () => {
+    const cur = meetingRef.current;
+    if (!cur) return;
+    setAutoTitling(true);
     try {
-      await api.regenerateSummary(meetingRef.current?.id);
+      const res = await api.autoTitleMeeting(cur.id);
+      setMeeting((prev) =>
+        prev && prev.id === res.id
+          ? { ...prev, title: res.title, tags: res.tags }
+          : prev,
+      );
+      api.listMeetings().then(setHistory).catch(() => {});
+      showAppToast(`✨ Title updated: ${res.title}`);
     } catch (err) {
-      pushError(`summary: ${err}`);
-      throw err;
+      pushError(`auto-title: ${err}`);
+    } finally {
+      setAutoTitling(false);
+    }
+  }, [pushError, showAppToast]);
+
+  const summarizeMeeting = useCallback(
+    async (template: SummaryTemplateId) => {
+      const targetId = meetingRef.current?.id;
+      try {
+        const res = await api.summarize(targetId, template);
+        setMeeting((prev) =>
+          prev && (!targetId || prev.id === targetId)
+            ? {
+                ...prev,
+                summary: res.summary,
+                summary_updated_at: res.updated_at,
+                summary_template: res.template,
+              }
+            : prev,
+        );
+      } catch (err) {
+        pushError(`summary: ${err}`);
+        throw err;
+      }
+    },
+    [pushError],
+  );
+
+  const updateSummaryText = useCallback(
+    async (nextMarkdown: string) => {
+      const targetId = meetingRef.current?.id;
+      if (!targetId) return;
+      setMeeting((prev) =>
+        prev && prev.id === targetId ? { ...prev, summary: nextMarkdown } : prev,
+      );
+      try {
+        await api.updateSummaryText(targetId, nextMarkdown);
+      } catch (err) {
+        pushError(`save summary: ${err}`);
+      }
+    },
+    [pushError],
+  );
+
+  const copyMeetingMarkdown = useCallback(async (): Promise<boolean> => {
+    const cur = meetingRef.current;
+    if (!cur) return false;
+    try {
+      await navigator.clipboard.writeText(buildMeetingMarkdown(cur));
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleSegmentEdited = useCallback(
+    (updated: Segment, addedKeyword?: string) => {
+      setMeeting((prev) => {
+        if (!prev) return prev;
+        const idx = findSegmentIndexFromEnd(prev.segments, updated.id);
+        if (idx < 0) return prev;
+        const segments = prev.segments.slice();
+        segments[idx] = updated;
+        return { ...prev, segments };
+      });
+      if (addedKeyword) {
+        api.getSettings().then(setSettings).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const reidentifySpeakers = useCallback(async (): Promise<number> => {
+    const cur = meetingRef.current;
+    if (!cur) return 0;
+    const prevMap = new Map<string, { speaker?: string | null; profile?: string | null }>();
+    for (const s of cur.segments) {
+      prevMap.set(s.id, { speaker: s.speaker, profile: s.speaker_profile_id });
+    }
+    const updated = await api.reidentifyMeetingSpeakers(cur.id);
+    let updatedCount = 0;
+    for (const s of updated.segments) {
+      const prev = prevMap.get(s.id);
+      if (prev && (prev.speaker !== s.speaker || prev.profile !== s.speaker_profile_id)) {
+        updatedCount += 1;
+      }
+    }
+    setMeeting((prev) => (prev && prev.id === updated.id ? updated : prev));
+    refreshSpeakers();
+    api.listMeetings().then(setHistory).catch(() => {});
+    return updatedCount;
+  }, [refreshSpeakers]);
+
+  const stopAndSummarize = useCallback(async () => {
+    setSilenceAlert(null);
+    try {
+      const stopped = await api.stopMeeting();
+      const finalCount = (stopped?.segments ?? []).filter(
+        (s) => s.is_final && s.dutch.trim().length > 0,
+      ).length;
+      if (
+        stopped?.id &&
+        finalCount > 0 &&
+        (!settingsRef.current?.auto_summarize || finalCount < 4)
+      ) {
+        const res = await api.summarize(
+          stopped.id,
+          (stopped.summary_template as SummaryTemplateId) || "executive",
+        );
+        setMeeting((prev) =>
+          prev && prev.id === stopped.id
+            ? {
+                ...prev,
+                summary: res.summary,
+                summary_updated_at: res.updated_at,
+                summary_template: res.template,
+              }
+            : prev,
+        );
+      }
+    } catch (err) {
+      pushError(`stop & summarize: ${err}`);
     }
   }, [pushError]);
 
+  const dismissCallBanner = useCallback(async () => {
+    setCallAlert(null);
+    try {
+      await api.dismissCallAlert();
+    } catch {
+      /* noop */
+    }
+  }, []);
+
   const openMeeting = useCallback(
-    async (id: string) => {
+    async (id: string, focusSegmentId?: string | null) => {
+      if (meetingRef.current?.id === id) {
+        setShowHistory(false);
+        if (focusSegmentId) {
+          setTranscriptCollapsed(false);
+          setHighlightSegment({ id: focusSegmentId, tick: Date.now() });
+        }
+        return;
+      }
       if (runningRef.current) {
         pushError("Stop the active recording before opening a past meeting.");
         return;
@@ -682,11 +1081,17 @@ export function App() {
         setMeeting(m);
         setRunning(false);
         setShowHistory(false);
+        if (focusSegmentId) {
+          setTranscriptCollapsed(false);
+          setHighlightSegment({ id: focusSegmentId, tick: Date.now() });
+        } else {
+          setHighlightSegment(null);
+        }
       } catch (err) {
         pushError(`load: ${err}`);
       }
     },
-    [pushError],
+    [pushError, setTranscriptCollapsed],
   );
 
   const toggleTranslate = useCallback(
@@ -856,6 +1261,7 @@ export function App() {
     () => (meeting?.segments ?? EMPTY_SEGMENTS).some((s) => s.is_final && s.dutch.trim().length > 0),
     [meeting?.segments],
   );
+  const serverConfigured = !!settings?.server_url;
 
   const panes = useMemo<PaneSpec[]>(
     () => [
@@ -873,11 +1279,17 @@ export function App() {
             sourceLabel={sourceLabel}
             targetLabel={targetLabel}
             knownSpeakers={speakers}
+            serverConfigured={serverConfigured}
             searchTrigger={searchTrigger}
+            highlightSegmentId={highlightSegment?.id ?? null}
+            highlightTick={highlightSegment?.tick ?? 0}
             serverState={serverState}
             serverStatusDetail={serverStatusDetail}
             activeModel={resolvedModel}
             onSpeakerAssigned={refreshSpeakers}
+            onToggleBookmark={toggleBookmark}
+            onSegmentEdited={handleSegmentEdited}
+            onReidentifySpeakers={reidentifySpeakers}
             onError={pushError}
             onCollapse={collapseTranscript}
           />
@@ -892,10 +1304,16 @@ export function App() {
           <SummaryPane
             meetingId={meeting?.id}
             summary={meeting?.summary ?? null}
+            summaryTemplate={meeting?.summary_template ?? null}
             updatedAt={meeting?.summary_updated_at ?? null}
+            titleEdited={meeting?.title_edited ?? false}
             hasTranscript={hasTranscriptText}
+            autoTitling={autoTitling}
             errorTick={summaryErrorTick}
-            onRegenerate={hasMeeting ? regenerateSummary : undefined}
+            onSummarize={hasMeeting ? summarizeMeeting : undefined}
+            onSummaryTextChange={hasMeeting ? updateSummaryText : undefined}
+            onCopyMarkdown={hasMeeting ? copyMeetingMarkdown : undefined}
+            onAutoTitle={hasMeeting ? autoTitleMeeting : undefined}
             onCollapse={collapseSummary}
           />
         ),
@@ -947,27 +1365,46 @@ export function App() {
       meeting?.id,
       meeting?.segments,
       meeting?.summary,
+      meeting?.summary_template,
       meeting?.summary_updated_at,
+      meeting?.title_edited,
       meeting?.chat,
       meeting?.notes,
       hasMeeting,
       hasTranscriptText,
+      autoTitling,
       summaryErrorTick,
       running,
       settings?.translate,
+      serverConfigured,
       sourceLabel,
       targetLabel,
       speakers,
       searchTrigger,
+      highlightSegment,
       serverState,
       serverStatusDetail,
       resolvedModel,
       refreshSpeakers,
+      toggleBookmark,
+      handleSegmentEdited,
+      reidentifySpeakers,
       pushError,
-      regenerateSummary,
+      summarizeMeeting,
+      updateSummaryText,
+      copyMeetingMarkdown,
+      autoTitleMeeting,
       ask,
     ],
   );
+
+  const hasCurrentMeetingMicSegments = showSpeakers
+    ? (meeting?.segments ?? EMPTY_SEGMENTS).some(
+        (s) =>
+          s.is_final &&
+          (s.channel === "mic" || (!!s.is_self && !!s.speaker_cluster_id)),
+      )
+    : false;
 
   return (
     <div className="app">
@@ -975,6 +1412,8 @@ export function App() {
         meetingId={meeting?.id ?? null}
         meetingTitle={meeting?.title ?? null}
         meetingStartedAt={meeting?.started_at ?? null}
+        hasTranscript={hasTranscriptText}
+        autoTitling={autoTitling}
         running={running}
         starting={starting}
         paused={paused}
@@ -993,6 +1432,7 @@ export function App() {
         onOpenSpeakers={openSpeakers}
         onOpenHistory={openHistory}
         onRenameMeeting={renameMeeting}
+        onAutoTitle={autoTitleMeeting}
         onToggleTranslate={toggleTranslate}
         onToggleAudioMode={toggleAudioMode}
         onCycleOverlay={cycleOverlay}
@@ -1000,7 +1440,61 @@ export function App() {
         onToggleOverlayLocked={toggleOverlayLocked}
       />
 
+      {silenceAlert && running && !paused && (
+        <div className="smart-banner silence" role="status">
+          <div className="smart-banner-msg">
+            <span className="smart-banner-icon">🔕</span>
+            <span>
+              No speech detected for{" "}
+              <strong>{Math.max(1, Math.round(silenceAlert.silentSecs / 60))} min</strong> — Still in a meeting?
+            </span>
+          </div>
+          <div className="smart-banner-actions">
+            <button onClick={() => setSilenceAlert(null)}>Keep Recording</button>
+            <button
+              onClick={() => {
+                setSilenceAlert(null);
+                togglePause();
+              }}
+            >
+              ⏸ Pause
+            </button>
+            <button className="primary" onClick={stopAndSummarize}>
+              ◼ Stop &amp; Summarize
+            </button>
+          </div>
+        </div>
+      )}
+
+      {callAlert && !running && (
+        <div className="smart-banner call" role="status">
+          <div className="smart-banner-msg">
+            <span className="smart-banner-icon">📞</span>
+            <span>
+              {callAlert.appHint
+                ? `Active call detected (${callAlert.appHint}) — Start recording?`
+                : "Active microphone/call detected — Start recording?"}
+            </span>
+          </div>
+          <div className="smart-banner-actions">
+            <button
+              className="primary"
+              disabled={!settings?.ready_to_start || starting}
+              onClick={() => {
+                setCallAlert(null);
+                start();
+              }}
+            >
+              ● Start Recording
+            </button>
+            <button onClick={dismissCallBanner}>Dismiss</button>
+          </div>
+        </div>
+      )}
+
       <ResizableMain panes={panes} />
+
+      {appToast && <div className="app-toast">{appToast}</div>}
 
       {errors.length > 0 && (
         <div className="errors">
@@ -1027,8 +1521,10 @@ export function App() {
 
       {showSpeakers && (
         <SpeakersModal
-          serverConfigured={!!settings?.server_url}
+          serverConfigured={serverConfigured}
           meetingRunning={running}
+          currentMeetingId={meeting?.id ?? null}
+          hasCurrentMeetingMicSegments={hasCurrentMeetingMicSegments}
           speakers={speakers}
           onSpeakersChanged={setSpeakers}
           onError={pushError}
@@ -1040,6 +1536,7 @@ export function App() {
         <HistoryDrawer
           rows={history}
           meetingRunning={running}
+          currentMeetingId={meeting?.id ?? null}
           onOpen={openMeeting}
           onClose={closeHistory}
           onRefresh={refreshHistory}
