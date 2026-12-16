@@ -18,6 +18,7 @@ interface Props {
   running: boolean;
   starting: boolean;
   paused: boolean;
+  micMuted: boolean;
   settings: SettingsView | null;
   dgStatus: DgStatus;
   serverState: string;
@@ -29,6 +30,7 @@ interface Props {
   onStart: () => void;
   onStop: () => void;
   onTogglePause: () => void;
+  onToggleMicMute: () => void;
   onOpenSettings: () => void;
   onOpenSpeakers: () => void;
   onOpenHistory: () => void;
@@ -93,6 +95,7 @@ export const TopBar = memo(function TopBar({
   running,
   starting,
   paused,
+  micMuted,
   settings,
   dgStatus,
   serverState,
@@ -104,6 +107,7 @@ export const TopBar = memo(function TopBar({
   onStart,
   onStop,
   onTogglePause,
+  onToggleMicMute,
   onOpenSettings,
   onOpenSpeakers,
   onOpenHistory,
@@ -229,7 +233,7 @@ export const TopBar = memo(function TopBar({
       </div>
 
       <div className="topbar-right">
-        {running && <AudioMeter active={running && !paused} />}
+        {running && <AudioMeter active={running && !paused} micMuted={micMuted} />}
 
         <button
           className={`privacy-pill ${isPrivate ? (isWaking ? "waking" : "private") : "cloud"}`}
@@ -338,37 +342,95 @@ export const TopBar = memo(function TopBar({
           History
         </button>
 
-        {running ? (
-          <div className="live-controls">
-            <button
-              className={paused ? "primary" : "ghost-btn"}
-              onClick={onTogglePause}
-              title={paused ? "Resume recording (⌘⇧P)" : "Pause recording (⌘⇧P)"}
-            >
-              {paused ? "▶ Resume" : "⏸ Pause"}
-            </button>
-            <button
-              className="primary danger"
-              onClick={onStop}
-              title="Stop & save meeting (⌘⇧R)"
-            >
-              ◼ Stop
-            </button>
-          </div>
-        ) : (
+        <div className="live-controls">
           <button
-            className="primary"
-            onClick={onStart}
-            disabled={!ready || starting}
+            className={`mic-mute-btn${micMuted ? " muted" : ""}`}
+            onClick={onToggleMicMute}
+            aria-pressed={micMuted}
+            aria-label={micMuted ? "Unmute your microphone" : "Mute your microphone"}
             title={
-              ready
-                ? "Start live meeting (⌘⇧R)"
-                : "Configure Private GPU Server or API keys first"
+              micMuted
+                ? audioMode === "room"
+                  ? "Microphone is muted (Room Mode captures mic only). Click to unmute (⌘⇧M)"
+                  : "Your mic is muted — remote call audio is still recorded. Click to unmute (⌘⇧M)"
+                : audioMode === "room"
+                  ? "Mute microphone capture (⌘⇧M)"
+                  : "Mute your mic only — remote call audio stays recorded (⌘⇧M)"
             }
           >
-            {starting ? "Starting…" : "● Start"}
+            {micMuted ? (
+              <svg
+                className="mic-svg"
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="2" y1="2" x2="22" y2="22" />
+                <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" />
+                <path d="M5 10v2a7 7 0 0 0 12 5" />
+                <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
+                <path d="M9 9v3a3 3 0 0 0 5.12 2.12" />
+                <line x1="12" y1="19" x2="12" y2="22" />
+              </svg>
+            ) : (
+              <svg
+                className="mic-svg"
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" y1="19" x2="12" y2="22" />
+              </svg>
+            )}
+            <span className="mic-mute-label">{micMuted ? "Muted" : "Mic"}</span>
           </button>
-        )}
+
+          {running ? (
+            <>
+              <button
+                className={paused ? "primary" : "ghost-btn"}
+                onClick={onTogglePause}
+                title={paused ? "Resume recording (⌘⇧P)" : "Pause recording (⌘⇧P)"}
+              >
+                {paused ? "▶ Resume" : "⏸ Pause"}
+              </button>
+              <button
+                className="primary danger"
+                onClick={onStop}
+                title="Stop & save meeting (⌘⇧R)"
+              >
+                ◼ Stop
+              </button>
+            </>
+          ) : (
+            <button
+              className="primary"
+              onClick={onStart}
+              disabled={!ready || starting}
+              title={
+                ready
+                  ? "Start live meeting (⌘⇧R)"
+                  : "Configure Private GPU Server or API keys first"
+              }
+            >
+              {starting ? "Starting…" : "● Start"}
+            </button>
+          )}
+        </div>
 
         <button className="icon-btn" onClick={onOpenSettings} title="Settings (⌘,)">
           ⚙

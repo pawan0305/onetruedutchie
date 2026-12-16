@@ -1515,6 +1515,24 @@ pub async fn is_paused(state: State<'_, Arc<AppState>>) -> Result<bool, String> 
         .unwrap_or(false))
 }
 
+pub fn set_mic_muted_internal(muted: bool, state: &Arc<AppState>) -> bool {
+    state.set_mic_muted(muted);
+    tracing::info!(muted, "microphone mute updated");
+    state.emit_main("meeting:mic_muted", json!({ "muted": muted }));
+    tray::sync_tray(&state.app_handle);
+    muted
+}
+
+#[tauri::command]
+pub async fn set_mic_muted(muted: bool, state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    Ok(set_mic_muted_internal(muted, state.inner()))
+}
+
+#[tauri::command]
+pub async fn is_mic_muted(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    Ok(state.is_mic_muted())
+}
+
 #[tauri::command]
 pub async fn set_meeting_title(
     title: String,
@@ -2407,7 +2425,14 @@ async fn run_meeting_private_server(
     let (server_url, server_token) = settings::require_server()?;
 
     // 1. Stereo dual-channel audio capture (ch0 = Mic, ch1 = System Audio).
-    let audio_rx = audio::start_capture(&state.app_handle, cancel.clone(), true, true).await?;
+    let audio_rx = audio::start_capture(
+        &state.app_handle,
+        cancel.clone(),
+        true,
+        true,
+        state.mic_muted_flag(),
+    )
+    .await?;
 
     // 2. Tight broadcast channel (~1.9s) so reconnects never restart the sidecar
     //    and network stalls never accumulate multi-second stale audio backlog.
@@ -3003,7 +3028,14 @@ async fn run_meeting_deepgram(
     let meeting = handle.meeting.clone();
     let dirty = handle.dirty.clone();
 
-    let audio_rx = audio::start_capture(&state.app_handle, cancel.clone(), true, false).await?;
+    let audio_rx = audio::start_capture(
+        &state.app_handle,
+        cancel.clone(),
+        true,
+        false,
+        state.mic_muted_flag(),
+    )
+    .await?;
 
     let (audio_bcast, _) = tokio::sync::broadcast::channel::<bytes::Bytes>(48);
     {

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::{Bytes, BytesMut};
@@ -15,21 +17,34 @@ const READ_CHUNK: usize = 4096;
 /// Spawn the Swift `audio-capture` sidecar.
 /// - `stereo == true` → 16 kHz 2-channel interleaved Int16 LE PCM ([mic, sys, ...], 4 bytes/frame)
 /// - `stereo == false` → 16 kHz mono Int16 LE PCM (mixed mic + sys, 2 bytes/frame)
+///
+/// When `include_mic` is true, the sidecar is always launched in `--stereo` mode so `mic_muted`
+/// can silence channel 0 (`mic`) instantaneously mid-meeting (zeroing ch0 in stereo mode or
+/// downmixing `sys`-only in mono mode) without restarting the sidecar or touching remote audio.
 pub async fn start_capture(
     app: &AppHandle,
     cancel: CancellationToken,
     include_mic: bool,
     stereo: bool,
+    mic_muted: Arc<AtomicBool>,
 ) -> Result<mpsc::Receiver<Bytes>> {
     let app_for_meta = app.clone();
     let bin = resolve_sidecar(app)?;
-    tracing::info!(?bin, stereo, include_mic, "spawning audio sidecar");
+    let sidecar_stereo = stereo || include_mic;
+    tracing::info!(
+        ?bin,
+        stereo,
+        sidecar_stereo,
+        include_mic,
+        mic_muted = mic_muted.load(Ordering::Relaxed),
+        "spawning audio sidecar"
+    );
 
     let mut cmd = Command::new(&bin);
     if !include_mic {
         cmd.arg("--no-mic");
     }
-    if stereo {
+    if sidecar_stereo {
         cmd.arg("--stereo");
     }
     cmd.stdin(Stdio::piped())
@@ -54,6 +69,7 @@ pub async fn start_capture(
     // Pipe stderr -> tracing & main-only throttled audio:level events.
     {
         let meta_cancel = cancel.clone();
+        let meta_mic_muted = Arc::clone(&mic_muted);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             let mut level_state = LevelThrottle::default();
@@ -63,7 +79,11 @@ pub async fn start_capture(
                     line = reader.next_line() => match line {
                         Ok(Some(line)) => {
                             if let Some(rest) = line.strip_prefix("META:level ") {
-                                level_state.maybe_emit(&app_for_meta, rest);
+                                level_state.maybe_emit(
+                                    &app_for_meta,
+                                    rest,
+                                    meta_mic_muted.load(Ordering::Relaxed),
+                                );
                             } else if let Some(rest) = line.strip_prefix("ERR ") {
                                 tracing::warn!(target: "audio_sidecar", "{}", rest);
                             } else if let Some(rest) = line.strip_prefix("LOG ") {
@@ -86,7 +106,8 @@ pub async fn start_capture(
     // split an Int16 sample or swap mic/sys channels.
     {
         let cancel = cancel.clone();
-        let frame_align = if stereo { 4usize } else { 2usize };
+        let pcm_mic_muted = Arc::clone(&mic_muted);
+        let frame_align = if sidecar_stereo { 4usize } else { 2usize };
         tokio::spawn(async move {
             let mut buf = vec![0u8; READ_CHUNK];
             let mut carry = BytesMut::with_capacity(READ_CHUNK + frame_align);
@@ -100,7 +121,18 @@ pub async fn start_capture(
                             carry.extend_from_slice(&buf[..n]);
                             let aligned_len = (carry.len() / frame_align) * frame_align;
                             if aligned_len > 0 {
-                                let chunk = carry.split_to(aligned_len).freeze();
+                                let mut raw = carry.split_to(aligned_len);
+                                let muted = pcm_mic_muted.load(Ordering::Relaxed);
+                                let chunk = if stereo {
+                                    if muted {
+                                        mute_stereo_mic_in_place(&mut raw);
+                                    }
+                                    raw.freeze()
+                                } else if sidecar_stereo {
+                                    downmix_stereo_to_mono(&raw, muted)
+                                } else {
+                                    raw.freeze()
+                                };
                                 if tx.send(chunk).await.is_err() {
                                     break;
                                 }
@@ -161,7 +193,7 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
         let mut level_state = LevelThrottle::default();
         while let Ok(Some(line)) = reader.next_line().await {
             if let Some(rest) = line.strip_prefix("META:level ") {
-                level_state.maybe_emit(&app_for_meta, rest);
+                level_state.maybe_emit(&app_for_meta, rest, false);
             } else if let Some(rest) = line.strip_prefix("ERR ") {
                 tracing::warn!(target: "audio_enroll", "{}", rest);
             }
@@ -196,6 +228,36 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
     }
 }
 
+/// Zero out channel 0 (microphone) in-place across 4-byte stereo Int16 LE frames `[mic, sys]`,
+/// leaving channel 1 (remote/system audio) bit-exact.
+pub(crate) fn mute_stereo_mic_in_place(buf: &mut [u8]) {
+    for frame in buf.chunks_exact_mut(4) {
+        frame[0] = 0;
+        frame[1] = 0;
+    }
+}
+
+/// Downmix 4-byte stereo Int16 LE frames `[mic, sys]` into 2-byte mono Int16 LE frames.
+/// When `mute_mic` is true, only `sys` (channel 1) is emitted; otherwise `mic + sys` is
+/// saturating-summed into `i16` (matching the sidecar's mono mix).
+pub(crate) fn downmix_stereo_to_mono(stereo: &[u8], mute_mic: bool) -> Bytes {
+    let frames = stereo.len() / 4;
+    let mut out = BytesMut::with_capacity(frames * 2);
+    if mute_mic {
+        for frame in stereo.chunks_exact(4) {
+            out.extend_from_slice(&frame[2..4]);
+        }
+    } else {
+        for frame in stereo.chunks_exact(4) {
+            let mic = i16::from_le_bytes([frame[0], frame[1]]) as i32;
+            let sys = i16::from_le_bytes([frame[2], frame[3]]) as i32;
+            let mixed = (mic + sys).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            out.extend_from_slice(&mixed.to_le_bytes());
+        }
+    }
+    out.freeze()
+}
+
 #[derive(Default)]
 struct LevelThrottle {
     last_mic: f32,
@@ -204,7 +266,7 @@ struct LevelThrottle {
 }
 
 impl LevelThrottle {
-    fn maybe_emit(&mut self, app: &AppHandle, rest: &str) {
+    fn maybe_emit(&mut self, app: &AppHandle, rest: &str, mic_muted: bool) {
         let mut mic: f32 = 0.0;
         let mut sys: f32 = 0.0;
         for kv in rest.split_whitespace() {
@@ -213,6 +275,9 @@ impl LevelThrottle {
             } else if let Some(v) = kv.strip_prefix("sys=") {
                 sys = v.parse().unwrap_or(0.0);
             }
+        }
+        if mic_muted {
+            mic = 0.0;
         }
         let is_silent = mic < 0.002 && sys < 0.002;
         if is_silent {
@@ -270,4 +335,71 @@ fn resolve_sidecar(app: &AppHandle) -> Result<PathBuf> {
         "audio sidecar not found. Expected `{}` next to the app binary or under `src-tauri/binaries/`. Run `npm run build:swift`.",
         bundled_name
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_stereo(pairs: &[(i16, i16)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(pairs.len() * 4);
+        for &(m, s) in pairs {
+            out.extend_from_slice(&m.to_le_bytes());
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn unpack_stereo(bytes: &[u8]) -> Vec<(i16, i16)> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| {
+                (
+                    i16::from_le_bytes([c[0], c[1]]),
+                    i16::from_le_bytes([c[2], c[3]]),
+                )
+            })
+            .collect()
+    }
+
+    fn unpack_mono(bytes: &[u8]) -> Vec<i16> {
+        bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn mute_stereo_zeroes_only_mic_channel() {
+        let mut raw = pack_stereo(&[
+            (1234, -5678),
+            (i16::MAX, i16::MIN),
+            (-42, 0),
+            (0, 9999),
+        ]);
+        mute_stereo_mic_in_place(&mut raw);
+        assert_eq!(
+            unpack_stereo(&raw),
+            vec![(0, -5678), (0, i16::MIN), (0, 0), (0, 9999)]
+        );
+    }
+
+    #[test]
+    fn downmix_stereo_respects_mic_mute_and_clamping() {
+        let raw = pack_stereo(&[
+            (1000, 2000),
+            (25000, 20000),
+            (-25000, -20000),
+            (-500, 1200),
+        ]);
+
+        let unmuted = downmix_stereo_to_mono(&raw, false);
+        assert_eq!(
+            unpack_mono(&unmuted),
+            vec![3000, i16::MAX, i16::MIN, 700]
+        );
+
+        let muted = downmix_stereo_to_mono(&raw, true);
+        assert_eq!(unpack_mono(&muted), vec![2000, 20000, -20000, 1200]);
+    }
 }

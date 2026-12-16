@@ -241,6 +241,7 @@ pub struct AppState {
     pub app_handle: AppHandle,
     pub data_dir: PathBuf,
     enrolling_mic_count: AtomicUsize,
+    mic_muted: Arc<AtomicBool>,
     inner: RwLock<Inner>,
 }
 
@@ -271,8 +272,21 @@ impl AppState {
             app_handle,
             data_dir,
             enrolling_mic_count: AtomicUsize::new(0),
+            mic_muted: Arc::new(AtomicBool::new(false)),
             inner: RwLock::new(Inner::default()),
         }
+    }
+
+    pub fn is_mic_muted(&self) -> bool {
+        self.mic_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn mic_muted_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.mic_muted)
     }
 
     pub fn begin_mic_enroll(self: &Arc<Self>) -> MicEnrollGuard {

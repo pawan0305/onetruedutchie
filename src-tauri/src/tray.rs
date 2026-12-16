@@ -19,6 +19,7 @@ const TRAY_ID: &str = "onetruedutchie-tray";
 const ID_SHOW: &str = "tray_show";
 const ID_START_STOP: &str = "tray_start_stop";
 const ID_PAUSE_RESUME: &str = "tray_pause_resume";
+const ID_TOGGLE_MIC: &str = "tray_toggle_mic";
 const ID_TOGGLE_OVERLAY: &str = "tray_toggle_overlay";
 const ID_FREE_GPU: &str = "tray_free_gpu";
 const ID_QUIT: &str = "tray_quit";
@@ -27,6 +28,7 @@ pub struct TrayController {
     tray: TrayIcon<Wry>,
     start_stop: MenuItem<Wry>,
     pause_resume: MenuItem<Wry>,
+    toggle_mic: MenuItem<Wry>,
     toggle_overlay: MenuItem<Wry>,
     notify: Arc<Notify>,
 }
@@ -35,6 +37,7 @@ pub struct TrayController {
 struct TraySnapshot {
     running: bool,
     paused: bool,
+    mic_muted: bool,
     overlay_active: bool,
     title: String,
     tooltip: String,
@@ -66,6 +69,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let start_stop = MenuItem::with_id(app, ID_START_STOP, "Start Meeting", true, None::<&str>)?;
     let pause_resume =
         MenuItem::with_id(app, ID_PAUSE_RESUME, "Pause Recording", false, None::<&str>)?;
+    let toggle_mic = MenuItem::with_id(app, ID_TOGGLE_MIC, "Mute My Mic", true, None::<&str>)?;
     let overlay_label = if settings::read_overlay_mode() != "off" {
         "Hide Subtitles"
     } else {
@@ -84,6 +88,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &sep1,
             &start_stop,
             &pause_resume,
+            &toggle_mic,
             &toggle_overlay,
             &free_gpu,
             &sep2,
@@ -110,6 +115,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         tray,
         start_stop,
         pause_resume,
+        toggle_mic,
         toggle_overlay,
         notify: notify.clone(),
     });
@@ -158,6 +164,13 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             if let Err(err) = commands::set_paused_internal(next_paused, &state) {
                 tracing::warn!(%err, "tray toggle pause failed");
             }
+        }
+        ID_TOGGLE_MIC => {
+            let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
+                return;
+            };
+            let next_muted = !state.is_mic_muted();
+            commands::set_mic_muted_internal(next_muted, &state);
         }
         ID_TOGGLE_OVERLAY => {
             let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
@@ -215,6 +228,7 @@ async fn run_tray_sync_loop(app: AppHandle, ctrl: Arc<TrayController>, notify: A
         };
 
         let overlay_active = settings::read_overlay_mode() != "off";
+        let mic_muted = state.is_mic_muted();
         let current = state.current();
 
         let (running, paused, title, tooltip) = if let Some(handle) = current {
@@ -223,6 +237,8 @@ async fn run_tray_sync_loop(app: AppHandle, ctrl: Arc<TrayController>, notify: A
                 let m = handle.meeting.read();
                 (Utc::now() - m.started_at).num_seconds()
             };
+            let mute_badge = if mic_muted { " 🔇" } else { "" };
+            let mute_note = if mic_muted { ", Mic Muted" } else { "" };
             if is_paused {
                 let label = frozen_pause_elapsed
                     .get_or_insert_with(|| format_elapsed(elapsed_secs))
@@ -230,8 +246,8 @@ async fn run_tray_sync_loop(app: AppHandle, ctrl: Arc<TrayController>, notify: A
                 (
                     true,
                     true,
-                    format!("⏸ {label}"),
-                    format!("OneTrueDutchie — Paused ({label})"),
+                    format!("⏸ {label}{mute_badge}"),
+                    format!("OneTrueDutchie — Paused ({label}{mute_note})"),
                 )
             } else {
                 frozen_pause_elapsed = None;
@@ -239,8 +255,8 @@ async fn run_tray_sync_loop(app: AppHandle, ctrl: Arc<TrayController>, notify: A
                 (
                     true,
                     false,
-                    format!("● {label}"),
-                    format!("OneTrueDutchie — Recording ({label})"),
+                    format!("● {label}{mute_badge}"),
+                    format!("OneTrueDutchie — Recording ({label}{mute_note})"),
                 )
             }
         } else {
@@ -251,6 +267,13 @@ async fn run_tray_sync_loop(app: AppHandle, ctrl: Arc<TrayController>, notify: A
                     false,
                     "📞".to_string(),
                     "OneTrueDutchie — Active call detected".to_string(),
+                )
+            } else if mic_muted {
+                (
+                    false,
+                    false,
+                    "🔇".to_string(),
+                    "OneTrueDutchie — Mic Muted".to_string(),
                 )
             } else {
                 (
@@ -265,6 +288,7 @@ async fn run_tray_sync_loop(app: AppHandle, ctrl: Arc<TrayController>, notify: A
         let next = TraySnapshot {
             running,
             paused,
+            mic_muted,
             overlay_active,
             title,
             tooltip,
@@ -283,6 +307,13 @@ async fn run_tray_sync_loop(app: AppHandle, ctrl: Arc<TrayController>, notify: A
                 "Resume Recording"
             } else {
                 "Pause Recording"
+            });
+        }
+        if next.mic_muted != last.mic_muted {
+            let _ = ctrl.toggle_mic.set_text(if next.mic_muted {
+                "Unmute My Mic"
+            } else {
+                "Mute My Mic"
             });
         }
         if next.overlay_active != last.overlay_active {

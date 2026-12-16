@@ -163,6 +163,8 @@ export const api = {
   stopMeeting: () => invoke<Meeting>("stop_meeting"),
   setPaused: (paused: boolean) => invoke<boolean>("set_paused", { paused }),
   isPaused: () => invoke<boolean>("is_paused"),
+  setMicMuted: (muted: boolean) => invoke<boolean>("set_mic_muted", { muted }),
+  isMicMuted: () => invoke<boolean>("is_mic_muted"),
   currentMeeting: () => invoke<Meeting | null>("current_meeting"),
   setMeetingTitle: (title: string) =>
     invoke<void>("set_meeting_title", { title }),
@@ -251,6 +253,7 @@ export type EventHandlers = {
   "audio:level": AudioLevel;
   "cost:update": MeetingCost;
   "meeting:paused": { paused: boolean };
+  "meeting:mic_muted": { muted: boolean };
   error: { message: string };
 };
 

@@ -205,6 +205,7 @@ export function App() {
   const [activeSttModel, setActiveSttModel] = useState<string>("");
   const [cost, setCost] = useState<MeetingCost | null>(null);
   const [paused, setPaused] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
   const [searchTrigger, setSearchTrigger] = useState(0);
   const [summaryErrorTick, setSummaryErrorTick] = useState(0);
   const [autoTitling, setAutoTitling] = useState(false);
@@ -241,6 +242,8 @@ export function App() {
   startingRef.current = starting;
   const pausedRef = useRef(false);
   pausedRef.current = paused;
+  const micMutedRef = useRef(false);
+  micMutedRef.current = micMuted;
   const settingsRef = useRef<SettingsView | null>(null);
   settingsRef.current = settings;
   const lastSttMsUpdateRef = useRef<number>(0);
@@ -305,7 +308,12 @@ export function App() {
         pushError(`load settings: ${err}`);
       }
       try {
-        const [m, isP] = await Promise.all([api.currentMeeting(), api.isPaused()]);
+        const [m, isP, isMuted] = await Promise.all([
+          api.currentMeeting(),
+          api.isPaused(),
+          api.isMicMuted(),
+        ]);
+        setMicMuted(!!isMuted);
         if (m) {
           setMeeting(m);
           setRunning(true);
@@ -702,6 +710,11 @@ export function App() {
         if (isPaused) setSilenceAlert(null);
       }),
     );
+    register(
+      on("meeting:mic_muted", ({ muted }) => {
+        setMicMuted(!!muted);
+      }),
+    );
 
     return () => {
       cancelled = true;
@@ -745,6 +758,23 @@ export function App() {
       pushError(`pause: ${err}`);
     }
   }, [pushError]);
+
+  const toggleMicMute = useCallback(async () => {
+    try {
+      const next = !micMutedRef.current;
+      await api.setMicMuted(next);
+      setMicMuted(next);
+      showAppToast(
+        next
+          ? settingsRef.current?.audio_mode === "room"
+            ? "🔇 Microphone muted"
+            : "🔇 Your mic is muted — call audio stays recorded"
+          : "🎙 Microphone unmuted",
+      );
+    } catch (err) {
+      pushError(`mic mute: ${err}`);
+    }
+  }, [pushError, showAppToast]);
 
   const cycleOverlay = useCallback(async () => {
     const cur = settingsRef.current?.overlay_mode ?? "off";
@@ -803,6 +833,7 @@ export function App() {
   // Global macOS keyboard shortcuts:
   //   ⌘⇧R: Start / Stop meeting
   //   ⌘⇧P: Pause / Resume
+  //   ⌘⇧M: Mute / Unmute your mic (call audio stays recorded)
   //   ⌘⇧S: Cycle subtitles overlay
   //   ⌘B:  Bookmark latest finalized segment
   //   ⌘F:  Search transcript
@@ -839,6 +870,9 @@ export function App() {
       } else if (e.shiftKey && key === "p" && runningRef.current) {
         e.preventDefault();
         togglePause();
+      } else if (e.shiftKey && key === "m") {
+        e.preventDefault();
+        toggleMicMute();
       } else if (e.shiftKey && key === "s") {
         e.preventDefault();
         cycleOverlay();
@@ -846,7 +880,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [start, stop, togglePause, cycleOverlay, toggleBookmark, setTranscriptCollapsed]);
+  }, [start, stop, togglePause, toggleMicMute, cycleOverlay, toggleBookmark, setTranscriptCollapsed]);
 
   // Listen for optional tray:action events from macOS menu bar tray.
   useEffect(() => {
@@ -1417,6 +1451,7 @@ export function App() {
         running={running}
         starting={starting}
         paused={paused}
+        micMuted={micMuted}
         settings={settings}
         dgStatus={dgStatus}
         serverState={serverState}
@@ -1428,6 +1463,7 @@ export function App() {
         onStart={start}
         onStop={stop}
         onTogglePause={togglePause}
+        onToggleMicMute={toggleMicMute}
         onOpenSettings={openSettings}
         onOpenSpeakers={openSpeakers}
         onOpenHistory={openHistory}

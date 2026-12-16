@@ -301,6 +301,46 @@ body {
   gap: 6px;
 }
 
+.mic-mute-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.mic-mute-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--panel-2);
+  border-color: var(--border-strong);
+}
+.mic-mute-btn.muted {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+  font-weight: 600;
+}
+.mic-mute-btn.muted:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(239, 68, 68, 0.68);
+  color: #fecaca;
+}
+.mic-svg {
+  flex-shrink: 0;
+}
+@media (max-width: 1180px) {
+  .mic-mute-btn:not(.muted) .mic-mute-label {
+    display: none;
+  }
+  .mic-mute-btn:not(.muted) {
+    padding: 5px 8px;
+  }
+}
+
 /* Buttons */
 button {
   background: var(--panel-2);
@@ -388,6 +428,13 @@ button.icon-btn {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+.vu-row-muted .vu-label {
+  color: #f87171;
+  text-decoration: line-through;
+}
+.vu-row-muted .vu-track {
+  background: rgba(239, 68, 68, 0.14);
 }
 .vu-label {
   color: var(--muted);

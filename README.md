@@ -122,6 +122,7 @@ Launch `/Applications/OneTrueDutchie.app`:
 |----------|--------|
 | `⌘⇧R` | Start / Stop meeting |
 | `⌘⇧P` | Pause / Resume recording |
+| `⌘⇧M` | Mute / Unmute your mic (remote call audio stays recorded) |
 | `⌘⇧S` | Cycle floating subtitle overlay (`Off → Dual → Target`) |
 | `⌘B` | Bookmark latest finalized transcript segment |
 | `⌘F` | Search transcript |
