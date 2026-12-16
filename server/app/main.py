@@ -149,7 +149,7 @@ async def lifespan(_app: FastAPI):
         await runtime.translator.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.2.1", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.2.2", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:

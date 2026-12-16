@@ -561,19 +561,20 @@ class StreamingPipeline:
             stable = longest_common_word_prefix(ch.last_interim_text, res.text)
             ch.last_interim_text = res.text
 
-            is_self = self.scfg.audio_mode == "call" and ch_name == "mic"
-            speaker = "You" if is_self else None
-            color = None
-            if is_self:
-                self_prof = self.tracker.store.get_self_profile()
-                if self_prof:
-                    speaker = self_prof.name
-                    color = self_prof.color
+            prev = self.tracker._last_by_channel.get(ch_name)
+            if prev and (time.monotonic() - prev[0]) < 7.0:
+                speaker = prev[1].speaker
+                color = prev[1].speaker_color
+                is_self = prev[1].is_self
             else:
-                prev = self.tracker._last_by_channel.get(ch_name)
-                if prev and (time.monotonic() - prev[0]) < 8.0:
-                    speaker = prev[1].speaker
-                    color = prev[1].speaker_color
+                is_self = self.scfg.audio_mode == "call" and ch_name == "mic"
+                speaker = "You" if is_self else None
+                color = None
+                if is_self:
+                    self_prof = self.tracker.store.get_self_profile()
+                    if self_prof:
+                        speaker = self_prof.name
+                        color = self_prof.color
 
             await self.send_json(
                 {
@@ -681,7 +682,10 @@ class StreamingPipeline:
                 check_split = (
                     dur_s >= 5.5
                     and allow_wt
-                    and not (self.scfg.audio_mode == "call" and ch_name == "mic")
+                    and (
+                        not (self.scfg.audio_mode == "call" and ch_name == "mic")
+                        or self.tracker.mic_has_other_speakers
+                    )
                 )
                 if check_split:
                     whisper_task = asyncio.to_thread(
@@ -804,7 +808,11 @@ class StreamingPipeline:
                 return
             now = time.monotonic()
             sys_ts, sys_emb = self._last_sys_embedding
-            if sys_emb is not None and (now - sys_ts) <= 10.0:
+            # Only treat mic speech as speaker bleed by voiceprint when `sys` actually had
+            # recent audio activity — never drop an in-room colleague after `sys` goes silent!
+            if sys_emb is not None and (
+                (now - sys_ts) <= 5.0 or (self.echo._sys_recent_active_ms > 0.0 and (now - sys_ts) <= 10.0)
+            ):
                 if precomputed_emb is not None:
                     mic_emb, _ = precomputed_emb
                 else:

@@ -684,10 +684,85 @@ class SessionSpeakerTracker:
         self._clusters: Dict[str, SessionCluster] = {}
         self._next_anon_num = 1
         self._last_by_channel: Dict[str, Tuple[float, SpeakerMatch]] = {}
+        self._mic_has_other_speakers: bool = False
         self._lock = threading.RLock()
+
+    @property
+    def mic_has_other_speakers(self) -> bool:
+        return self._mic_has_other_speakers
 
     def set_audio_mode(self, audio_mode: str) -> None:
         self.audio_mode = audio_mode if audio_mode in ("call", "room") else "call"
+
+    def _is_mic_other_speaker(
+        self,
+        emb: np.ndarray,
+        voiced_s: float,
+        now: float,
+        self_prof: Optional[SpeakerProfile],
+    ) -> bool:
+        """Detect when someone other than the local user is speaking into the microphone
+        (e.g., an in-person colleague sitting nearby or audio from a second laptop/device
+        while the app is still in 'call' mode).
+
+        Uses WeSpeaker ResNet293-LM embeddings already computed for `mic` so genuine local
+        speech stays locked to 'You' (typical cosine 0.60-0.90) while another voice
+        (typical cosine -0.05..0.25 vs self, or 0.50-0.85 vs a known colleague) routes
+        seamlessly into multi-speaker recognition & clustering.
+        """
+        cl_self = self._clusters.get("mic_self")
+        prof_sim = self_prof.score(emb) if self_prof is not None else -1.0
+        cl_sim = cl_self.score(emb) if cl_self is not None else -1.0
+        self_score = max(prof_sim, cl_sim)
+        has_self_anchor = (self_prof is not None) or (
+            cl_self is not None and (cl_self.count >= 2 or cl_self.total_weight >= 3.0)
+        )
+
+        prev_mic = self._last_by_channel.get("mic")
+        prev_mic_cid = (
+            prev_mic[1].speaker_cluster_id
+            if (prev_mic and (now - prev_mic[0]) < 7.0 and not prev_mic[1].is_self)
+            else None
+        )
+
+        # 1. Strong match to a known non-self enrolled colleague speaking in the room.
+        if voiced_s >= 1.0:
+            best_known = -1.0
+            for p in self.store.list_profiles():
+                if p.is_self:
+                    continue
+                s = p.score(emb)
+                if s > best_known:
+                    best_known = s
+            if best_known >= 0.45 and (not has_self_anchor or best_known > self_score + 0.12):
+                return True
+
+        # 2. Strong match to an existing non-self session cluster (already heard on sys or mic).
+        if voiced_s >= 0.9:
+            best_other = -1.0
+            best_is_prev = False
+            for cl in self._clusters.values():
+                if cl.is_self or cl.cluster_id == "mic_self":
+                    continue
+                s = cl.score(emb)
+                is_prev = cl.cluster_id == prev_mic_cid
+                eff = s + (0.04 if is_prev else 0.0)
+                if eff > best_other:
+                    best_other = eff
+                    best_is_prev = is_prev
+            other_thresh = 0.30 if (voiced_s < 1.8 and best_is_prev) else 0.40
+            if best_other >= other_thresh and (not has_self_anchor or best_other > self_score + 0.10):
+                return True
+
+        # 3. Clearly alien voice vs solid local self anchor -> brand-new colleague in the room!
+        if has_self_anchor and voiced_s >= 1.4 and self_score < 0.28:
+            return True
+
+        # 4. Short continuation while a colleague is actively holding the mic floor.
+        if has_self_anchor and prev_mic_cid is not None and voiced_s < 1.4 and self_score < 0.34:
+            return True
+
+        return False
 
     def identify(
         self,
@@ -712,35 +787,110 @@ class SessionSpeakerTracker:
                 min_voiced_s=self.cfg.speaker_min_voiced_s,
             )
 
-        # Online Call mode: local microphone (`mic`) is always the local user.
+        # Online Call mode: local microphone (`mic`) defaults to the local user, BUT verifies
+        # WeSpeaker embeddings so an in-room colleague or second-device speaker is accurately
+        # attributed instead of being mislabeled as "You"!
         if self.audio_mode == "call" and channel == "mic":
-            self_prof = self.store.get_self_profile()
-            cluster_id = "mic_self"
-            if emb is not None:
-                self.store.record_segment_embedding(
-                    segment_id, self.session_id, cluster_id, channel, emb, voiced_s
-                )
-            if self_prof is not None:
-                self.store.touch_last_seen(self_prof.id)
-                match = SpeakerMatch(
-                    speaker=self_prof.name,
-                    speaker_profile_id=self_prof.id,
-                    speaker_cluster_id=cluster_id,
-                    speaker_color=self_prof.color,
-                    confidence=0.98,
-                    is_self=True,
-                )
-            else:
-                match = SpeakerMatch(
-                    speaker="You",
-                    speaker_profile_id=None,
-                    speaker_cluster_id=cluster_id,
-                    speaker_color=SELF_COLOR,
-                    confidence=0.95,
-                    is_self=True,
-                )
-            self._last_by_channel[channel] = (now, match)
-            return match, []
+            with self._lock:
+                self_prof = self.store.get_self_profile()
+                cluster_id = "mic_self"
+
+                if emb is None:
+                    # Short/unvoiced mic clip (<0.75s): if a colleague was just speaking on mic,
+                    # continue attributing to them instead of flipping back to "You" mid-turn.
+                    prev_mic = self._last_by_channel.get("mic")
+                    if prev_mic and (now - prev_mic[0]) < 7.0 and not prev_mic[1].is_self:
+                        inherited = SpeakerMatch(
+                            speaker=prev_mic[1].speaker,
+                            speaker_profile_id=prev_mic[1].speaker_profile_id,
+                            speaker_cluster_id=prev_mic[1].speaker_cluster_id,
+                            speaker_color=prev_mic[1].speaker_color,
+                            confidence=max(0.45, prev_mic[1].confidence * 0.85),
+                            is_self=False,
+                        )
+                        cl_prev = self._clusters.get(inherited.speaker_cluster_id)
+                        if cl_prev is not None:
+                            cl_prev.segment_ids.append(segment_id)
+                        self._last_by_channel[channel] = (now, inherited)
+                        return inherited, []
+                    if self_prof is not None:
+                        match = SpeakerMatch(
+                            speaker=self_prof.name,
+                            speaker_profile_id=self_prof.id,
+                            speaker_cluster_id=cluster_id,
+                            speaker_color=self_prof.color,
+                            confidence=0.92,
+                            is_self=True,
+                        )
+                    else:
+                        match = SpeakerMatch(
+                            speaker="You",
+                            speaker_profile_id=None,
+                            speaker_cluster_id=cluster_id,
+                            speaker_color=SELF_COLOR,
+                            confidence=0.90,
+                            is_self=True,
+                        )
+                    cl_self = self._clusters.get(cluster_id)
+                    if cl_self is not None:
+                        cl_self.segment_ids.append(segment_id)
+                    self._last_by_channel[channel] = (now, match)
+                    return match, []
+
+                if not self._is_mic_other_speaker(emb, voiced_s, now, self_prof):
+                    cl_self = self._clusters.get(cluster_id)
+                    if cl_self is None:
+                        w = min(max(voiced_s, 0.8), 6.0)
+                        cl_self = SessionCluster(
+                            cluster_id=cluster_id,
+                            display_name=self_prof.name if self_prof else "You",
+                            color=self_prof.color if self_prof else SELF_COLOR,
+                            centroid=emb.copy(),
+                            total_weight=w,
+                            count=1,
+                            profile_id=self_prof.id if self_prof else None,
+                            is_self=True,
+                            exemplars=[emb.copy()],
+                            segment_ids=[segment_id],
+                        )
+                        self._clusters[cluster_id] = cl_self
+                    else:
+                        # Only update the self voiceprint anchor when clean & consistent
+                        # so occasional noisy/overlapping clips can never drift the anchor.
+                        sim_anchor = cl_self.score(emb)
+                        if cl_self.count < 2 or sim_anchor >= 0.38:
+                            cl_self.add_observation(segment_id, emb, voiced_s)
+                        else:
+                            cl_self.segment_ids.append(segment_id)
+                            cl_self.count += 1
+
+                    self.store.record_segment_embedding(
+                        segment_id, self.session_id, cluster_id, channel, emb, voiced_s
+                    )
+                    if self_prof is not None:
+                        self.store.touch_last_seen(self_prof.id)
+                        match = SpeakerMatch(
+                            speaker=self_prof.name,
+                            speaker_profile_id=self_prof.id,
+                            speaker_cluster_id=cluster_id,
+                            speaker_color=self_prof.color,
+                            confidence=round(max(0.85, self_prof.score(emb)), 3),
+                            is_self=True,
+                        )
+                    else:
+                        match = SpeakerMatch(
+                            speaker=cl_self.display_name,
+                            speaker_profile_id=cl_self.profile_id,
+                            speaker_cluster_id=cluster_id,
+                            speaker_color=cl_self.color,
+                            confidence=0.95,
+                            is_self=True,
+                        )
+                    self._last_by_channel[channel] = (now, match)
+                    return match, []
+
+                # Voice on mic clearly belongs to another speaker -> fall through to diarization!
+                self._mic_has_other_speakers = True
 
         with self._lock:
             # Too little voiced speech (<0.75s): inherit recent speaker on same channel.
@@ -774,11 +924,33 @@ class SessionSpeakerTracker:
 
             retro_updates: List[dict] = []
 
-            # 1. Try matching persistent known voiceprints (require >=1.2s voiced so short clips don't false-match).
-            if voiced_s >= 1.2:
+            # 1. Try matching persistent known voiceprints (require >=1.1s voiced so short clips don't false-match).
+            if voiced_s >= 1.1:
                 known_profile, known_score = self.store.match_known(
                     emb, threshold=self.cfg.speaker_known_threshold
                 )
+                # In hybrid call-mode mic fallback, never re-match self_prof after rejecting self,
+                # and relax slightly (0.46) for remembered colleagues heard via room mic.
+                if (
+                    known_profile is not None
+                    and known_profile.is_self
+                    and self.audio_mode == "call"
+                    and channel == "mic"
+                ):
+                    known_profile = None
+                    known_score = 0.0
+                if (
+                    known_profile is None
+                    and self.audio_mode == "call"
+                    and channel == "mic"
+                ):
+                    for p in self.store.list_profiles():
+                        if p.is_self:
+                            continue
+                        sc = p.score(emb)
+                        if sc >= 0.46 and (known_profile is None or sc > known_score):
+                            known_profile = p
+                            known_score = sc
                 if known_profile is not None:
                     cid = f"profile_{known_profile.id}"
                     cluster = self._clusters.get(cid)
@@ -826,6 +998,9 @@ class SessionSpeakerTracker:
             best_eff_sim = -1.0
 
             for cl in self._clusters.values():
+                # Never assign remote `sys` audio or rejected non-self `mic` audio into `mic_self`.
+                if self.audio_mode == "call" and (cl.is_self or cl.cluster_id == "mic_self"):
+                    continue
                 raw_sim = cl.score(emb)
                 eff_sim = raw_sim + (0.045 if cl.cluster_id == prev_cid else 0.0)
                 if eff_sim > best_eff_sim:
@@ -968,8 +1143,11 @@ class SessionSpeakerTracker:
             for i in range(len(clusters)):
                 for j in range(i + 1, len(clusters)):
                     a, b = clusters[i], clusters[j]
-                    # Never merge two DIFFERENT known named profiles!
+                    # Never merge two DIFFERENT known named profiles, and never merge `mic_self`
+                    # with a non-self cluster (especially in hybrid call+room meetings).
                     if a.profile_id and b.profile_id and a.profile_id != b.profile_id:
+                        continue
+                    if a.is_self != b.is_self:
                         continue
                     c_sim, bridge = self._cluster_pair_similarity(a, b)
                     should_merge = (
