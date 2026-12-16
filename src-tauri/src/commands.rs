@@ -616,10 +616,84 @@ pub async fn enroll_voice_sample(
     .map_err(|e| e.to_string())
 }
 
-/// Assign / rename a speaker on a live or historical meeting, optionally
-/// applying to the whole voice cluster and teaching the persistent voiceprint
-/// database on the private GPU server so they are recognized automatically in
-/// future meetings.
+fn same_visual_speaker_group(a: &Segment, b: &Segment) -> bool {
+    if a.channel != b.channel {
+        return false;
+    }
+    match (&a.speaker_cluster_id, &b.speaker_cluster_id) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => a.speaker == b.speaker && a.is_self == b.is_self,
+    }
+}
+
+/// Resolve which segment IDs should be updated for a speaker reassignment / mid-turn split.
+/// Supported scopes:
+/// - `"single"`: only `segment_id`
+/// - `"from_here"`: from `segment_id` through the end of its contiguous same-speaker turn block
+/// - `"from_here_all"`: `segment_id` and all subsequent segments sharing its cluster
+/// - `"cluster"`: all segments in the meeting sharing its cluster
+fn collect_speaker_assign_ids(
+    segments: &[Segment],
+    segment_id: Uuid,
+    scope: &str,
+) -> Option<(Option<String>, String, HashSet<Uuid>)> {
+    let idx = segments.iter().rposition(|s| s.id == segment_id)?;
+    let target = &segments[idx];
+    let cid = target.speaker_cluster_id.clone();
+    let color = target
+        .speaker_color
+        .clone()
+        .unwrap_or_else(|| "#58b8ff".into());
+
+    let ids: HashSet<Uuid> = match scope {
+        "cluster" => {
+            if let Some(c) = &cid {
+                segments
+                    .iter()
+                    .filter(|s| s.speaker_cluster_id.as_deref() == Some(c.as_str()))
+                    .map(|s| s.id)
+                    .collect()
+            } else {
+                HashSet::from([segment_id])
+            }
+        }
+        "from_here_all" => {
+            if let Some(c) = &cid {
+                segments[idx..]
+                    .iter()
+                    .filter(|s| s.speaker_cluster_id.as_deref() == Some(c.as_str()))
+                    .map(|s| s.id)
+                    .collect()
+            } else {
+                HashSet::from([segment_id])
+            }
+        }
+        "from_here" => {
+            let mut set = HashSet::new();
+            for s in &segments[idx..] {
+                if !s.is_final {
+                    continue;
+                }
+                if s.id == segment_id || same_visual_speaker_group(target, s) {
+                    set.insert(s.id);
+                } else {
+                    break;
+                }
+            }
+            if set.is_empty() {
+                set.insert(segment_id);
+            }
+            set
+        }
+        _ => HashSet::from([segment_id]),
+    };
+
+    Some((cid, color, ids))
+}
+
+/// Assign / rename / split a speaker on a live or historical meeting, supporting
+/// single-line, split-from-here, from-here-all, or whole-cluster scopes, and
+/// teaching the persistent voiceprint database on the private GPU server.
 #[tauri::command]
 pub async fn assign_segment_speaker(
     meeting_id: Option<Uuid>,
@@ -629,8 +703,24 @@ pub async fn assign_segment_speaker(
     is_self: Option<bool>,
     apply_to_cluster: bool,
     remember: bool,
+    scope: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AssignSpeakerResult, String> {
+    let resolved_scope = match scope.as_deref().map(str::trim) {
+        Some("single") => "single",
+        Some("from_here") => "from_here",
+        Some("from_here_all") => "from_here_all",
+        Some("cluster") => "cluster",
+        _ => {
+            if apply_to_cluster {
+                "cluster"
+            } else {
+                "single"
+            }
+        }
+    };
+    let is_whole_cluster = resolved_scope == "cluster";
+
     let is_live = state
         .current()
         .map(|h| meeting_id.map(|id| id == h.meeting.read().id).unwrap_or(true))
@@ -640,30 +730,8 @@ pub async fn assign_segment_speaker(
         if is_live {
             let handle = state.current().ok_or_else(|| "no live meeting".to_string())?;
             let m = handle.meeting.read();
-            let target_seg = m
-                .segments
-                .iter()
-                .rev()
-                .find(|s| s.id == segment_id)
+            let (cid, color, ids) = collect_speaker_assign_ids(&m.segments, segment_id, resolved_scope)
                 .ok_or_else(|| "segment not found".to_string())?;
-            let cid = target_seg.speaker_cluster_id.clone();
-            let color = target_seg
-                .speaker_color
-                .clone()
-                .unwrap_or_else(|| "#58b8ff".into());
-            let ids: HashSet<Uuid> = if apply_to_cluster {
-                if let Some(c) = &cid {
-                    m.segments
-                        .iter()
-                        .filter(|s| s.speaker_cluster_id.as_deref() == Some(c.as_str()))
-                        .map(|s| s.id)
-                        .collect()
-                } else {
-                    HashSet::from([segment_id])
-                }
-            } else {
-                HashSet::from([segment_id])
-            };
             (m.id, cid, color, ids, None)
         } else {
             let Some(mid) = meeting_id else {
@@ -674,40 +742,19 @@ pub async fn assign_segment_speaker(
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-            let target_seg = m
-                .segments
-                .iter()
-                .find(|s| s.id == segment_id)
+            let (cid, color, ids) = collect_speaker_assign_ids(&m.segments, segment_id, resolved_scope)
                 .ok_or_else(|| "segment not found".to_string())?;
-            let cid = target_seg.speaker_cluster_id.clone();
-            let color = target_seg
-                .speaker_color
-                .clone()
-                .unwrap_or_else(|| "#58b8ff".into());
-            let ids: HashSet<Uuid> = if apply_to_cluster {
-                if let Some(c) = &cid {
-                    m.segments
-                        .iter()
-                        .filter(|s| s.speaker_cluster_id.as_deref() == Some(c.as_str()))
-                        .map(|s| s.id)
-                        .collect()
-                } else {
-                    HashSet::from([segment_id])
-                }
-            } else {
-                HashSet::from([segment_id])
-            };
             (m.id, cid, color, ids, Some(m))
         };
 
     // Teach the private GPU server if configured.
     let (server_url, server_token) = settings::read_server_config();
-    let (profile_id, final_name, final_color, final_self, learned_samples) =
+    let (profile_id, final_name, final_color, final_self, learned_samples, server_cluster_id) =
         if !server_url.trim().is_empty() {
             let payload = AssignSpeakerPayload {
                 session_id: Some(resolved_meeting_id.to_string()),
                 segment_ids: affected_ids.iter().map(|id| id.to_string()).collect(),
-                cluster_id: if apply_to_cluster {
+                cluster_id: if is_whole_cluster {
                     cluster_id.clone()
                 } else {
                     None
@@ -727,6 +774,7 @@ pub async fn assign_segment_speaker(
                 resp.speaker.color,
                 resp.speaker.is_self,
                 resp.learned_samples,
+                resp.cluster_id,
             )
         } else {
             let fallback_name = new_name
@@ -739,8 +787,19 @@ pub async fn assign_segment_speaker(
                 target_color,
                 is_self.unwrap_or(false),
                 0,
+                None,
             )
         };
+
+    // When splitting a subset out of an existing cluster, give the split segments their own
+    // distinct cluster ID so future edits/reassignments on the split speaker never touch the old one!
+    let new_cluster_id = if is_whole_cluster {
+        server_cluster_id.or_else(|| cluster_id.clone())
+    } else {
+        server_cluster_id
+            .or_else(|| profile_id.as_ref().map(|pid| format!("profile_{pid}")))
+            .or_else(|| Some(format!("split_{}", Uuid::new_v4().simple())))
+    };
 
     let mut updated_ids: Vec<Uuid> = Vec::with_capacity(affected_ids.len());
     let mut apply_updates = |m: &mut Meeting| {
@@ -748,6 +807,7 @@ pub async fn assign_segment_speaker(
             if affected_ids.contains(&seg.id) {
                 seg.speaker = Some(final_name.clone());
                 seg.speaker_profile_id = profile_id.clone();
+                seg.speaker_cluster_id = new_cluster_id.clone();
                 seg.speaker_color = Some(final_color.clone());
                 seg.is_self = final_self;
                 updated_ids.push(seg.id);
@@ -755,11 +815,7 @@ pub async fn assign_segment_speaker(
         }
     };
 
-    let emit_cluster_id = if apply_to_cluster {
-        cluster_id.clone()
-    } else {
-        None
-    };
+    let emit_cluster_id = new_cluster_id.clone();
 
     if is_live {
         if let Some(handle) = state.current() {

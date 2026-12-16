@@ -536,6 +536,13 @@ class StreamingPipeline:
         if evt and not self._closed:
             await self.send_json(evt)
 
+    async def apply_segment_split(self, segment_ids: List[str], profile: SpeakerProfile) -> str:
+        new_cid, evts = self.tracker.split_segments_to_profile(segment_ids, profile)
+        if not self._closed:
+            for evt in evts:
+                await self.send_json(evt)
+        return new_cid
+
     async def _run_interim(self, ch_name: str, seg_id: str, audio: np.ndarray) -> None:
         ch = self.channels[ch_name]
         try:

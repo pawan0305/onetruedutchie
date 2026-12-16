@@ -394,6 +394,18 @@ class SpeakerStore:
                 (new_cluster_id, session_id, old_cluster_id),
             )
 
+    def reassign_segment_ids_cluster(
+        self, session_id: str, segment_ids: List[str], new_cluster_id: str
+    ) -> None:
+        if not segment_ids:
+            return
+        placeholders = ",".join("?" for _ in segment_ids)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                f"UPDATE segment_embeddings SET cluster_id = ? WHERE session_id = ? AND segment_id IN ({placeholders})",
+                [new_cluster_id, session_id, *segment_ids],
+            )
+
     def get_segment_embeddings(
         self,
         session_id: Optional[str] = None,
@@ -647,32 +659,67 @@ class SessionCluster:
     exemplars: List[np.ndarray] = field(default_factory=list)
     segment_ids: List[str] = field(default_factory=list)
 
-    def score(self, emb: np.ndarray) -> float:
-        """Combined centroid + top-2 exemplar similarity captures vocal range (calm/loud/animated)."""
-        c_sim = float(np.dot(self.centroid, emb))
-        if not self.exemplars:
-            return c_sim
-        sims = sorted((float(np.dot(ex, emb)) for ex in self.exemplars), reverse=True)
-        top_k = sims[: min(2, len(sims))]
-        top_mean = sum(top_k) / len(top_k)
-        return 0.50 * c_sim + 0.50 * top_mean
+    def score(self, emb: np.ndarray, anchor_centroid: Optional[np.ndarray] = None) -> float:
+        """Combined centroid + top-2 exemplar similarity, guarded against Chimera-cluster poisoning.
 
-    def add_observation(self, segment_id: str, emb: np.ndarray, voiced_secs: float) -> None:
+        Never allows a single rogue exemplar to pull a low-centroid-similarity (<0.36) speaker
+        into an existing cluster, and keeps named persistent-profile clusters anchored to their
+        enrolled profile centroid so a different speaker can never hijack a known person's cluster.
+        """
+        c_sim = float(np.dot(self.centroid, emb))
+        p_sim = float(np.dot(anchor_centroid, emb)) if anchor_centroid is not None else None
+
+        if not self.exemplars:
+            base = c_sim
+        elif c_sim < 0.36:
+            # Core centroid disagrees: disallow rogue exemplar boost from hijacking this cluster.
+            sims = sorted((float(np.dot(ex, emb)) for ex in self.exemplars), reverse=True)
+            top_mean = sum(sims[: min(2, len(sims))]) / min(2, len(sims))
+            base = min(0.55 * c_sim + 0.45 * top_mean, c_sim + 0.04)
+        else:
+            sims = sorted((float(np.dot(ex, emb)) for ex in self.exemplars), reverse=True)
+            top_k = sims[: min(2, len(sims))]
+            top_mean = sum(top_k) / len(top_k)
+            base = 0.55 * c_sim + 0.45 * top_mean
+
+        if p_sim is not None:
+            if p_sim < 0.38:
+                return min(base, p_sim)
+            return min(base, p_sim + 0.06)
+        return base
+
+    def add_observation(
+        self,
+        segment_id: str,
+        emb: np.ndarray,
+        voiced_secs: float,
+        anchor_centroid: Optional[np.ndarray] = None,
+    ) -> None:
         self.segment_ids.append(segment_id)
         self.count += 1
-        # Only let clean (>= 1.5s voiced) utterances shift the centroid / exemplar bank,
-        # weighted by voiced duration so long clean utterances anchor the voiceprint.
-        if voiced_secs >= 1.5 or self.total_weight < 1.5:
+        # Only let clean, core-consistent (>= 1.5s voiced, >= 0.52 centroid sim) utterances
+        # shift the centroid / exemplar bank so a borderline mixed-speaker handoff can NEVER
+        # poison the cluster into absorbing another person!
+        c_sim = float(np.dot(self.centroid, emb))
+        p_ok = anchor_centroid is None or float(np.dot(anchor_centroid, emb)) >= 0.48
+        is_core = (self.count <= 2) or (c_sim >= 0.52 and p_ok)
+        if is_core and (voiced_secs >= 1.5 or self.total_weight < 1.5):
             w = min(max(voiced_secs, 0.8), 6.0)
             self.centroid = l2_normalize(
                 (self.centroid * self.total_weight + emb * w) / (self.total_weight + w)
             )
             self.total_weight += w
-            if voiced_secs >= 1.4 or len(self.exemplars) < 2:
+            if voiced_secs >= 1.5 or len(self.exemplars) < 2:
                 if not self.exemplars or max(float(np.dot(ex, emb)) for ex in self.exemplars) < 0.94:
                     self.exemplars.append(emb.copy())
                     if len(self.exemplars) > MAX_CLUSTER_EXEMPLARS:
-                        self.exemplars = [self.exemplars[0]] + self.exemplars[-(MAX_CLUSTER_EXEMPLARS - 1) :]
+                        # Permanently retain the first 3 founding anchor exemplars so the
+                        # original voice can never be FIFO-evicted from its own cluster.
+                        keep_anchors = min(3, MAX_CLUSTER_EXEMPLARS - 2)
+                        self.exemplars = (
+                            self.exemplars[:keep_anchors]
+                            + self.exemplars[-(MAX_CLUSTER_EXEMPLARS - keep_anchors) :]
+                        )
 
     def absorb(self, other: "SessionCluster") -> None:
         """Merge `other` cluster into `self`."""
@@ -1002,7 +1049,9 @@ class SessionSpeakerTracker:
                         )
                         self._clusters[cid] = cluster
                     else:
-                        cluster.add_observation(segment_id, emb, voiced_s)
+                        cluster.add_observation(
+                            segment_id, emb, voiced_s, anchor_centroid=known_profile.centroid
+                        )
 
                     if self.persist:
                         self.store.record_segment_embedding(
@@ -1034,7 +1083,8 @@ class SessionSpeakerTracker:
                 # Never assign remote `sys` audio or rejected non-self `mic` audio into `mic_self`.
                 if self.audio_mode == "call" and (cl.is_self or cl.cluster_id == "mic_self"):
                     continue
-                raw_sim = cl.score(emb)
+                prof_anchor = self.store.get_profile(cl.profile_id) if cl.profile_id else None
+                raw_sim = cl.score(emb, anchor_centroid=prof_anchor.centroid if prof_anchor else None)
                 eff_sim = raw_sim + (0.045 if cl.cluster_id == prev_cid else 0.0)
                 if eff_sim > best_eff_sim:
                     best_eff_sim = eff_sim
@@ -1048,7 +1098,13 @@ class SessionSpeakerTracker:
             match_threshold = self.cfg.speaker_short_threshold if is_short else self.cfg.speaker_cluster_threshold
 
             if best_cluster is not None and best_eff_sim >= match_threshold:
-                best_cluster.add_observation(segment_id, emb, voiced_s)
+                best_prof = self.store.get_profile(best_cluster.profile_id) if best_cluster.profile_id else None
+                best_cluster.add_observation(
+                    segment_id,
+                    emb,
+                    voiced_s,
+                    anchor_centroid=best_prof.centroid if best_prof else None,
+                )
                 if self.persist:
                     self.store.record_segment_embedding(
                         segment_id, self.session_id, best_cluster.cluster_id, channel, emb, voiced_s
@@ -1187,9 +1243,19 @@ class SessionSpeakerTracker:
                     if a.is_self != b.is_self:
                         continue
                     c_sim, bridge = self._cluster_pair_similarity(a, b)
+                    # Guard named profile clusters against absorbing another speaker's cluster via
+                    # a single noisy bridge exemplar.
+                    if a.profile_id and not b.profile_id:
+                        pa = self.store.get_profile(a.profile_id)
+                        if pa is not None and float(np.dot(pa.centroid, b.centroid)) < max(0.46, self.cfg.speaker_merge_threshold):
+                            continue
+                    elif b.profile_id and not a.profile_id:
+                        pb = self.store.get_profile(b.profile_id)
+                        if pb is not None and float(np.dot(pb.centroid, a.centroid)) < max(0.46, self.cfg.speaker_merge_threshold):
+                            continue
                     should_merge = (
-                        c_sim >= self.cfg.speaker_merge_threshold
-                        or (c_sim >= self.cfg.speaker_merge_threshold - 0.07 and bridge >= 0.50)
+                        c_sim >= max(0.46, self.cfg.speaker_merge_threshold)
+                        or (c_sim >= self.cfg.speaker_merge_threshold - 0.03 and bridge >= 0.58)
                     )
                     if should_merge:
                         score = 0.6 * c_sim + 0.4 * bridge
@@ -1358,6 +1424,108 @@ class SessionSpeakerTracker:
                 "is_self": profile.is_self,
                 "segment_ids": list(cl.segment_ids),
             }
+
+    def split_segments_to_profile(
+        self,
+        segment_ids: List[str],
+        profile: SpeakerProfile,
+    ) -> Tuple[str, List[dict]]:
+        """Split a subset of segments (e.g. 'From here in this turn') out of their old cluster
+        into a clean cluster for `profile`, de-contaminating the old cluster's centroid/exemplars
+        so future turns from both speakers are accurately separated."""
+        seg_set = set(segment_ids)
+        if not seg_set:
+            return f"profile_{profile.id}", []
+
+        with self._lock:
+            new_cid = f"profile_{profile.id}"
+            touched_old: List[SessionCluster] = []
+            for cl in list(self._clusters.values()):
+                if cl.cluster_id == new_cid:
+                    continue
+                before_n = len(cl.segment_ids)
+                cl.segment_ids = [sid for sid in cl.segment_ids if sid not in seg_set]
+                if len(cl.segment_ids) < before_n:
+                    cl.count = len(cl.segment_ids)
+                    touched_old.append(cl)
+
+            # Rebuild every touched old cluster from its remaining clean embeddings / profile anchor
+            # so any poisoned exemplars from the split-out speaker are completely purged!
+            for old_cl in touched_old:
+                if not old_cl.segment_ids:
+                    del self._clusters[old_cl.cluster_id]
+                    continue
+                rem_samples = self.store.get_segment_embeddings(
+                    session_id=self.session_id,
+                    segment_ids=old_cl.segment_ids,
+                )
+                old_prof = self.store.get_profile(old_cl.profile_id) if old_cl.profile_id else None
+                clean_embs = select_inlier_embeddings(rem_samples, min_cosine=0.45) if rem_samples else []
+                if old_prof is not None:
+                    old_cl.centroid = old_prof.centroid.copy()
+                    old_cl.exemplars = [e.copy() for e in old_prof.exemplars[:MAX_CLUSTER_EXEMPLARS]]
+                    old_cl.total_weight = max(4.0, float(len(clean_embs)) * 2.0)
+                elif clean_embs:
+                    old_cl.centroid = l2_normalize(np.mean(clean_embs, axis=0))
+                    old_cl.exemplars = [e.copy() for e in clean_embs[:MAX_CLUSTER_EXEMPLARS]]
+                    old_cl.total_weight = max(1.0, float(len(clean_embs)) * 2.0)
+
+            # Create or update target cluster for `profile`.
+            target_cl = self._clusters.get(new_cid)
+            if target_cl is None:
+                target_cl = SessionCluster(
+                    cluster_id=new_cid,
+                    display_name=profile.name,
+                    color=profile.color,
+                    centroid=profile.centroid.copy(),
+                    total_weight=max(4.0, float(len(seg_set)) * 2.0),
+                    count=len(seg_set),
+                    profile_id=profile.id,
+                    is_self=profile.is_self,
+                    exemplars=[e.copy() for e in profile.exemplars[:MAX_CLUSTER_EXEMPLARS]],
+                    segment_ids=list(segment_ids),
+                )
+                self._clusters[new_cid] = target_cl
+            else:
+                target_cl.profile_id = profile.id
+                target_cl.display_name = profile.name
+                target_cl.color = profile.color
+                target_cl.is_self = profile.is_self
+                target_cl.centroid = profile.centroid.copy()
+                target_cl.exemplars = [e.copy() for e in profile.exemplars[:MAX_CLUSTER_EXEMPLARS]]
+                for sid in segment_ids:
+                    if sid not in target_cl.segment_ids:
+                        target_cl.segment_ids.append(sid)
+                target_cl.count = len(target_cl.segment_ids)
+
+            if self.persist:
+                self.store.reassign_segment_ids_cluster(self.session_id, list(seg_set), new_cid)
+
+            # Update _last_by_channel so immediate follow-up speech inherits the newly split speaker!
+            for ch_k, (ts, m) in list(self._last_by_channel.items()):
+                if any(old_cl.cluster_id == m.speaker_cluster_id for old_cl in touched_old):
+                    self._last_by_channel[ch_k] = (
+                        ts,
+                        SpeakerMatch(
+                            speaker=profile.name,
+                            speaker_profile_id=profile.id,
+                            speaker_cluster_id=new_cid,
+                            speaker_color=profile.color,
+                            confidence=0.90,
+                            is_self=profile.is_self,
+                        ),
+                    )
+
+            evt = {
+                "type": "speaker_updated",
+                "speaker_cluster_id": new_cid,
+                "speaker_profile_id": profile.id,
+                "speaker": profile.name,
+                "speaker_color": profile.color,
+                "is_self": profile.is_self,
+                "segment_ids": list(segment_ids),
+            }
+            return new_cid, [evt]
 
     def finalize_replay(self) -> None:
         """Run a final AHC consolidation + persistent profile check after offline session replay."""

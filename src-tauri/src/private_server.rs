@@ -173,6 +173,8 @@ pub struct AssignSpeakerResponse {
     pub speaker: AssignedSpeakerDescriptor,
     #[serde(default)]
     pub learned_samples: u32,
+    #[serde(default)]
+    pub cluster_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -341,7 +341,7 @@ interface SegmentRowProps {
   searchQuery: string;
   isEditing: boolean;
   highlighted: boolean;
-  onClickSpeaker: (seg: Segment, anchor: DOMRect) => void;
+  onClickSpeaker: (seg: Segment, anchor: DOMRect, groupedWithPrev: boolean) => void;
   onToggleBookmark?: (segmentId: string) => void;
   onStartEdit: (segmentId: string) => void;
   onCancelEdit: () => void;
@@ -405,6 +405,27 @@ const SegmentRow = memo(function SegmentRow({
       {!isEditing && (
         <button
           type="button"
+          className="seg-icon-btn seg-spk-btn"
+          onClick={(e) =>
+            onClickSpeaker(
+              seg,
+              e.currentTarget.getBoundingClientRect(),
+              groupedWithPrev,
+            )
+          }
+          title={
+            groupedWithPrev
+              ? "Split turn here & assign a different speaker"
+              : "Reassign or split speaker"
+          }
+          aria-label="Reassign or split speaker"
+        >
+          👤
+        </button>
+      )}
+      {!isEditing && (
+        <button
+          type="button"
           className="seg-icon-btn seg-edit-btn"
           onClick={() => onStartEdit(seg.id)}
           title="Edit text & add new terms to vocabulary"
@@ -443,7 +464,11 @@ const SegmentRow = memo(function SegmentRow({
           <button
             className="speaker-badge"
             onClick={(e) =>
-              onClickSpeaker(seg, e.currentTarget.getBoundingClientRect())
+              onClickSpeaker(
+                seg,
+                e.currentTarget.getBoundingClientRect(),
+                false,
+              )
             }
             title={
               isRecognized
@@ -783,14 +808,20 @@ export const TranscriptPane = memo(function TranscriptPane({
     height: 700,
   });
 
-  // Speaker labeling popover state
+  // Speaker labeling / split popover state
   const [popover, setPopover] = useState<{
     seg: Segment;
     top: number;
     left: number;
+    fromHereCount: number;
+    fromHereAllCount: number;
+    clusterCount: number;
+    isMidTurn: boolean;
   } | null>(null);
   const [popName, setPopName] = useState("");
-  const [popApplyCluster, setPopApplyCluster] = useState(true);
+  const [popScope, setPopScope] = useState<
+    "single" | "from_here" | "from_here_all" | "cluster"
+  >("cluster");
   const [popRemember, setPopRemember] = useState(true);
   const [popIsSelf, setPopIsSelf] = useState(false);
   const [popSaving, setPopSaving] = useState(false);
@@ -1121,21 +1152,78 @@ export const TranscriptPane = memo(function TranscriptPane({
     };
   }, [preparedRows, atBottom, scrollWindow.top, scrollWindow.height]);
 
-  const openSpeakerPopover = useCallback((seg: Segment, rect: DOMRect) => {
-    const maxLeft = Math.max(12, window.innerWidth - 310);
-    const maxTop = Math.max(60, window.innerHeight - 320);
-    setPopover({
-      seg,
-      top: Math.min(rect.bottom + 6, maxTop),
-      left: Math.min(rect.left, maxLeft),
-    });
-    const isAnon =
-      !seg.speaker_profile_id && /^Speaker \d+$/i.test(seg.speaker ?? "");
-    setPopName(isAnon ? "" : seg.speaker || "");
-    setPopApplyCluster(!!seg.speaker_cluster_id);
-    setPopRemember(true);
-    setPopIsSelf(!!seg.is_self);
-  }, []);
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
+
+  const openSpeakerPopover = useCallback(
+    (seg: Segment, rect: DOMRect, groupedWithPrev: boolean) => {
+      const allSegs = segmentsRef.current;
+      const idx = allSegs.findIndex((s) => s.id === seg.id);
+      const sameGroup = (a: Segment, b: Segment) => {
+        if (a.channel !== b.channel) return false;
+        if (a.speaker_cluster_id && b.speaker_cluster_id) {
+          return a.speaker_cluster_id === b.speaker_cluster_id;
+        }
+        return a.speaker === b.speaker && a.is_self === b.is_self;
+      };
+
+      let fromHereCount = 1;
+      let fromHereAllCount = 1;
+      let clusterCount = 1;
+      if (idx >= 0) {
+        fromHereCount = 0;
+        for (let i = idx; i < allSegs.length; i++) {
+          const s = allSegs[i];
+          if (!s.is_final) continue;
+          if (s.id === seg.id || sameGroup(seg, s)) fromHereCount += 1;
+          else break;
+        }
+        if (fromHereCount === 0) fromHereCount = 1;
+        if (seg.speaker_cluster_id) {
+          fromHereAllCount = allSegs
+            .slice(idx)
+            .filter(
+              (s) => s.speaker_cluster_id === seg.speaker_cluster_id,
+            ).length;
+          clusterCount = allSegs.filter(
+            (s) => s.speaker_cluster_id === seg.speaker_cluster_id,
+          ).length;
+        } else {
+          fromHereAllCount = fromHereCount;
+          clusterCount = fromHereCount;
+        }
+      }
+
+      const maxLeft = Math.max(12, window.innerWidth - 325);
+      const maxTop = Math.max(60, window.innerHeight - 400);
+      setPopover({
+        seg,
+        top: Math.min(rect.bottom + 6, maxTop),
+        left: Math.min(rect.left, maxLeft),
+        fromHereCount,
+        fromHereAllCount,
+        clusterCount,
+        isMidTurn: groupedWithPrev,
+      });
+
+      const isAnon =
+        !seg.speaker_profile_id && /^Speaker \d+$/i.test(seg.speaker ?? "");
+      // When splitting mid-turn, clear name so user can immediately type the new speaker!
+      setPopName(groupedWithPrev || isAnon ? "" : seg.speaker || "");
+      setPopScope(
+        groupedWithPrev
+          ? fromHereCount > 1
+            ? "from_here"
+            : "single"
+          : seg.speaker_cluster_id
+            ? "cluster"
+            : "single",
+      );
+      setPopRemember(true);
+      setPopIsSelf(groupedWithPrev ? false : !!seg.is_self);
+    },
+    [],
+  );
 
   const submitSpeaker = async (
     targetProfileId?: string,
@@ -1152,17 +1240,18 @@ export const TranscriptPane = memo(function TranscriptPane({
         targetProfileId,
         newName: targetProfileId ? undefined : nameToUse,
         isSelf: targetProfileId ? undefined : popIsSelf,
-        applyToCluster: popApplyCluster,
+        applyToCluster: popScope === "cluster",
+        scope: popScope,
         remember: popRemember,
       });
       setPopover(null);
       onSpeakerAssigned?.();
       if (res.learned_samples > 0) {
         showToast(
-          `✓ Learned voiceprint for "${res.name}" (${res.learned_samples} samples) — recognized in future meetings`,
+          `✓ Assigned "${res.name}" to ${res.updated_count} line(s) & learned voiceprint (${res.learned_samples} samples)`,
         );
       } else {
-        showToast(`✓ Updated ${res.updated_count} segment(s) to "${res.name}"`);
+        showToast(`✓ Assigned "${res.name}" to ${res.updated_count} line(s)`);
       }
     } catch (err) {
       onError?.(`speaker label: ${err}`);
@@ -1516,7 +1605,9 @@ export const TranscriptPane = memo(function TranscriptPane({
             style={{ top: popover.top, left: popover.left }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="popover-title">Identify Speaker</div>
+            <div className="popover-title">
+              {popover.isMidTurn ? "Split & Identify Speaker Here" : "Identify Speaker"}
+            </div>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1526,7 +1617,7 @@ export const TranscriptPane = memo(function TranscriptPane({
               <input
                 type="text"
                 autoFocus
-                placeholder="Type speaker name (e.g. Klaas)…"
+                placeholder="Type speaker name (e.g. David)…"
                 value={popName}
                 onChange={(e) => setPopName(e.target.value)}
                 disabled={popSaving}
@@ -1556,17 +1647,65 @@ export const TranscriptPane = memo(function TranscriptPane({
                 </div>
               )}
 
-              <div className="popover-checks">
-                {popover.seg.speaker_cluster_id && (
-                  <label className="inline-check">
+              <div className="popover-scope">
+                <div className="popover-sub">Apply to:</div>
+                {popover.fromHereCount > 1 && (
+                  <label className={`scope-option${popScope === "from_here" ? " active" : ""}`}>
                     <input
-                      type="checkbox"
-                      checked={popApplyCluster}
-                      onChange={(e) => setPopApplyCluster(e.target.checked)}
+                      type="radio"
+                      name="spk-scope"
+                      checked={popScope === "from_here"}
+                      onChange={() => setPopScope("from_here")}
                     />
-                    <span>Apply to all segments from this voice</span>
+                    <span>
+                      Split from here in this turn{" "}
+                      <span className="muted">({popover.fromHereCount} lines)</span>
+                    </span>
                   </label>
                 )}
+                {popover.seg.speaker_cluster_id &&
+                  popover.fromHereAllCount > popover.fromHereCount && (
+                    <label
+                      className={`scope-option${popScope === "from_here_all" ? " active" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        name="spk-scope"
+                        checked={popScope === "from_here_all"}
+                        onChange={() => setPopScope("from_here_all")}
+                      />
+                      <span>
+                        From here onward for this voice{" "}
+                        <span className="muted">({popover.fromHereAllCount} lines)</span>
+                      </span>
+                    </label>
+                  )}
+                <label className={`scope-option${popScope === "single" ? " active" : ""}`}>
+                  <input
+                    type="radio"
+                    name="spk-scope"
+                    checked={popScope === "single"}
+                    onChange={() => setPopScope("single")}
+                  />
+                  <span>Only this line</span>
+                </label>
+                {popover.seg.speaker_cluster_id && popover.clusterCount > 1 && (
+                  <label className={`scope-option${popScope === "cluster" ? " active" : ""}`}>
+                    <input
+                      type="radio"
+                      name="spk-scope"
+                      checked={popScope === "cluster"}
+                      onChange={() => setPopScope("cluster")}
+                    />
+                    <span>
+                      All &ldquo;{popover.seg.speaker || "Speaker"}&rdquo; in meeting{" "}
+                      <span className="muted">({popover.clusterCount} lines)</span>
+                    </span>
+                  </label>
+                )}
+              </div>
+
+              <div className="popover-checks">
                 <label className="inline-check">
                   <input
                     type="checkbox"

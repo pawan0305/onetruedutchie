@@ -121,6 +121,7 @@ export const api = {
     isSelf?: boolean;
     applyToCluster: boolean;
     remember: boolean;
+    scope?: "single" | "from_here" | "from_here_all" | "cluster";
   }) =>
     invoke<AssignSpeakerResult>("assign_segment_speaker", {
       meetingId: params.meetingId,
@@ -130,6 +131,7 @@ export const api = {
       isSelf: params.isSelf,
       applyToCluster: params.applyToCluster,
       remember: params.remember,
+      scope: params.scope,
     }),
   updateSpeakerProfile: (params: {
     speakerId: string;

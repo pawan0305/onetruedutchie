@@ -156,7 +156,7 @@ async def lifespan(_app: FastAPI):
         await runtime.translator.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.3.0", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.3.1", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -434,7 +434,12 @@ async def assign_speaker(req: AssignSpeakerReq):
         segment_ids=req.segment_ids or None,
         cluster_id=req.cluster_id,
     )
-    embs = [e for e, _ in samples]
+    # Reject noisy/handoff outliers when learning from 3+ segments so voiceprints stay crisp.
+    embs = (
+        select_inlier_embeddings(samples, min_cosine=0.45)
+        if len(samples) >= 3
+        else [e for e, _ in samples]
+    )
 
     if req.remember and embs:
         profile = runtime.speakers.create_or_update_profile(
@@ -458,16 +463,27 @@ async def assign_speaker(req: AssignSpeakerReq):
                 "sample_count": 0,
             },
             "learned_samples": 0,
+            "cluster_id": req.cluster_id,
         }
 
-    if req.session_id and req.cluster_id:
+    resolved_cluster_id = req.cluster_id or f"profile_{profile.id}"
+    if req.session_id:
         pipe = runtime.active_sessions.get(req.session_id)
-        if pipe is not None:
-            await pipe.apply_profile_update(req.cluster_id, profile)
+        if req.cluster_id:
+            if pipe is not None:
+                await pipe.apply_profile_update(req.cluster_id, profile)
+        elif req.segment_ids:
+            if pipe is not None:
+                resolved_cluster_id = await pipe.apply_segment_split(req.segment_ids, profile)
+            else:
+                runtime.speakers.reassign_segment_ids_cluster(
+                    req.session_id, req.segment_ids, resolved_cluster_id
+                )
 
     return {
         "speaker": profile.to_public_dict(),
         "learned_samples": len(embs) if req.remember else 0,
+        "cluster_id": resolved_cluster_id,
     }
 
 

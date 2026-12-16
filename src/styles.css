@@ -820,13 +820,42 @@ mark.search-hl {
 }
 .speaker-popover {
   position: fixed;
-  width: 295px;
+  width: 312px;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 14px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
   z-index: 121;
+}
+.popover-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 4px;
+}
+.scope-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+.scope-option.active {
+  border-color: var(--accent);
+  background: rgba(88, 184, 255, 0.1);
+}
+.scope-option input[type="radio"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+.seg-spk-btn {
+  font-size: 11px;
 }
 .popover-title {
   font-weight: 700;
