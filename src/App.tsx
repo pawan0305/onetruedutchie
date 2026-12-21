@@ -9,6 +9,7 @@ import { DEFAULT_STT_MODELS } from "./lib/models";
 import type {
   CallDetectedPayload,
   CallPreBriefPayload,
+  ContextPack,
   DgStatus,
   LivePulse,
   Meeting,
@@ -90,6 +91,7 @@ export function App() {
   const [polishStatus, setPolishStatus] = useState<PolishStatus | null>(null);
   const [livePulse, setLivePulse] = useState<LivePulse | null>(null);
   const [liveSlides, setLiveSlides] = useState<MeetingSlide[]>([]);
+  const [contextPack, setContextPack] = useState<ContextPack | null>(null);
   const [autoTitling, setAutoTitling] = useState(false);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -417,6 +419,33 @@ export function App() {
           segments[idx] = segment;
           return { ...prev, segments };
         });
+      }),
+    );
+
+    register(
+      on("segment:repaired", ({ meeting_id, segment_id, dutch, english, ai_corrections }) => {
+        patchMeeting(meeting_id, (prev) => {
+          const idx = findSegmentIndexFromEnd(prev.segments, segment_id);
+          if (idx < 0) return prev;
+          const cur = prev.segments[idx];
+          if (cur.user_edited) return prev;
+          const segments = prev.segments.slice();
+          segments[idx] = {
+            ...cur,
+            raw_dutch: cur.raw_dutch ?? cur.dutch,
+            raw_english: cur.raw_english ?? cur.english ?? null,
+            dutch,
+            ...(english !== undefined ? { english } : {}),
+            ai_corrections,
+          };
+          return { ...prev, segments };
+        });
+      }),
+    );
+
+    register(
+      on("context:pack_ready", (pack) => {
+        setContextPack(pack);
       }),
     );
 
@@ -1037,6 +1066,34 @@ export function App() {
     }
   }, [pushError, showToast]);
 
+  const toggleKeepLocal = useCallback(async () => {
+    const cur = viewedMeetingRef.current;
+    if (!cur) return;
+    const next = !(cur.no_external_llm && cur.no_external_context);
+    try {
+      const res = await api.setMeetingPrivacyFlags({
+        id: cur.id,
+        noExternalLlm: next,
+        noExternalContext: next,
+      });
+      patchMeeting(cur.id, (prev) => ({
+        ...prev,
+        no_external_llm: res.no_external_llm,
+        no_external_context: res.no_external_context,
+      }));
+      showToast(next ? "Keep 100% local enabled" : "External AI & context allowed");
+    } catch (err) {
+      pushError(`Privacy: ${err}`);
+    }
+  }, [patchMeeting, pushError, showToast]);
+
+  const externalAgentActive = Boolean(
+    settings?.agent_provider && settings.agent_provider !== "server",
+  );
+  const currentKeepLocal = Boolean(
+    viewedMeeting?.no_external_llm && viewedMeeting?.no_external_context,
+  );
+
   const sourceLabel = langShort(settings?.source_language, "SRC");
   const targetLabel = langShort(settings?.target_language, "EN");
   const resolvedModel = activeSttModel || settings?.stt_model || serverHealth?.stt_preset || "";
@@ -1074,6 +1131,8 @@ export function App() {
         micMuted={micMuted}
         audioOnly={audioOnly}
         visualCapturing={visualCapturing}
+        keepLocal={currentKeepLocal}
+        externalAgentActive={externalAgentActive}
         settings={settings}
         dgStatus={dgStatus}
         serverState={serverState}
@@ -1088,6 +1147,7 @@ export function App() {
         onToggleMicMute={toggleMicMute}
         onToggleAudioOnly={toggleAudioOnly}
         onToggleVisualOcr={toggleVisualOcr}
+        onToggleKeepLocal={toggleKeepLocal}
         onFlagMoment={flagLatestMoment}
         onRenameMeeting={renameMeeting}
         onToggleTranslate={toggleTranslate}
@@ -1149,6 +1209,8 @@ export function App() {
               notes={viewedMeeting.notes ?? ""}
               slides={liveSlides.length > 0 ? liveSlides : EMPTY_SLIDES}
               pulse={livePulse}
+              contextPack={contextPack?.meeting_id === viewedMeeting.id ? contextPack : null}
+              externalAgentActive={externalAgentActive && !currentKeepLocal}
               showEnglish={settings?.translate ?? true}
               sourceLabel={sourceLabel}
               targetLabel={targetLabel}
@@ -1176,6 +1238,7 @@ export function App() {
             <PostCallView
               meeting={viewedMeeting}
               showEnglish={settings?.translate ?? true}
+              externalAgentActive={externalAgentActive}
               sourceLabel={sourceLabel}
               targetLabel={targetLabel}
               knownSpeakers={speakers}

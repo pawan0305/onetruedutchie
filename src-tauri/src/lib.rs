@@ -1,3 +1,4 @@
+mod agent;
 mod anthropic;
 mod audio;
 mod audio_archive;
@@ -5,6 +6,7 @@ mod calendar;
 mod call_detector;
 mod commands;
 mod compute_router;
+mod copilot_provider;
 mod db;
 mod deepgram;
 mod embeddings;
@@ -164,7 +166,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v2.0.0 starting");
+    tracing::info!("OneTrueDutchie v2.1.0 starting");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -330,6 +332,23 @@ pub fn run() {
             commands::ai::update_summary_text,
             commands::ai::regenerate_summary,
             commands::meetings::set_meeting_title,
+            // v2.1 Personal Agent, Model Picker, Self-Healing Repairs & Context Connectors
+            commands::agent::set_agent_settings,
+            commands::agent::fetch_agent_models,
+            commands::agent::check_copilot_cli_status,
+            commands::agent::agent_ask,
+            commands::agent::revert_segment_correction,
+            commands::agent::confirm_segment_correction,
+            commands::agent::set_meeting_privacy_flags,
+            commands::agent::upsert_mcp_connector,
+            commands::agent::delete_mcp_connector,
+            commands::agent::test_mcp_connector,
+            commands::agent::add_context_folder,
+            commands::agent::remove_context_folder,
+            commands::agent::get_context_folders,
+            commands::agent::reindex_context_folders,
+            commands::agent::get_context_pack,
+            commands::agent::build_context_pack,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

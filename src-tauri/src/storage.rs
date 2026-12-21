@@ -33,6 +33,10 @@ pub struct MeetingSummaryRow {
     #[serde(default)]
     pub no_mcp: bool,
     #[serde(default)]
+    pub no_external_llm: bool,
+    #[serde(default)]
+    pub no_external_context: bool,
+    #[serde(default)]
     pub polish_state: Option<String>,
     #[serde(default)]
     pub dominant_languages: Vec<String>,

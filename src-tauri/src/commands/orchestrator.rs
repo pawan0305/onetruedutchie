@@ -30,7 +30,8 @@ use crate::llm::LlmClient;
 use crate::private_server::{self, PrivateServerConfig, ServerEvent};
 use crate::settings;
 use crate::state::{
-    AppState, LiveSessionControl, Meeting, MeetingHandle, MeetingSlide, PolishStatus, Segment,
+    AiCorrection, AppState, LiveSessionControl, Meeting, MeetingHandle, MeetingSlide,
+    PolishStatus, Segment, WordConfidence,
 };
 use crate::tray;
 
@@ -278,6 +279,9 @@ pub async fn run_private_server(
                     stt_model: settings::read_stt_model(),
                     attendee_names: handle_for_ws.attendee_names.read().clone(),
                     glossary_terms: handle_for_ws.glossary_terms.read().clone(),
+                    auto_repair: settings::read_auto_repair_enabled(),
+                    context_terms: handle_for_ws.context_terms.read().clone(),
+                    repair_denylist: handle_for_ws.repair_denylist.read().clone(),
                 };
 
                 let mut a_rx = bcast_audio.subscribe();
@@ -874,6 +878,12 @@ async fn handle_server_event(
                 manual_speaker_lock: false,
                 offset_ms: Some((now - meeting_started_at).num_milliseconds().max(0)),
                 revision: Some("draft".to_string()),
+                raw_dutch: None,
+                raw_english: None,
+                words: Vec::new(),
+                avg_logprob: None,
+                confidence_source: None,
+                ai_corrections: Vec::new(),
                 is_final: false,
             };
             state.emit_live("segment:pending", seg);
@@ -896,6 +906,9 @@ async fn handle_server_event(
             is_self,
             needs_translation,
             stt_ms,
+            words,
+            avg_logprob,
+            confidence_source,
         } => {
             if text.trim().is_empty() {
                 return (saw_speech, added_final);
@@ -918,10 +931,20 @@ async fn handle_server_event(
                 None
             };
 
+            let mapped_words: Vec<WordConfidence> = words
+                .into_iter()
+                .map(|rw| WordConfidence {
+                    w: rw.w,
+                    s: (rw.start.max(0.0) * 1000.0).round() as i64,
+                    e: (rw.end.max(0.0) * 1000.0).round() as i64,
+                    p: rw.p,
+                })
+                .collect();
+
             let done = Segment {
                 id,
                 started_at: ts,
-                dutch: text,
+                dutch: text.clone(),
                 english,
                 speaker,
                 speaker_id: None,
@@ -938,6 +961,12 @@ async fn handle_server_event(
                 manual_speaker_lock: false,
                 offset_ms: Some((ts - meeting_started_at).num_milliseconds().max(0)),
                 revision: Some("draft".to_string()),
+                raw_dutch: Some(text),
+                raw_english: None,
+                words: mapped_words,
+                avg_logprob,
+                confidence_source,
+                ai_corrections: Vec::new(),
                 is_final: true,
             };
             {
@@ -955,6 +984,92 @@ async fn handle_server_event(
             if will_translate_externally {
                 if let Some(llm) = external_llm {
                     spawn_translate(state.clone(), meeting.clone(), dirty.clone(), llm.clone(), done);
+                }
+            }
+        }
+        ServerEvent::SegmentRepaired {
+            segment_id,
+            edits,
+            repaired_text,
+            english,
+            needs_agent_lookup,
+            flagged_spans,
+        } => {
+            if let Ok(id) = Uuid::parse_str(&segment_id) {
+                let now_s = Utc::now().to_rfc3339();
+                let (mid, emit_opt, raw_for_tier2) = {
+                    let mut m = meeting.write();
+                    let mid = m.id;
+                    if let Some(seg) = m.segments.iter_mut().rev().find(|s| s.id == id) {
+                        // NEVER clobber a human edit.
+                        if seg.user_edited {
+                            (mid, None, None)
+                        } else {
+                            if seg.raw_dutch.is_none() {
+                                seg.raw_dutch = Some(seg.dutch.clone());
+                            }
+                            if seg.raw_english.is_none() && seg.english.is_some() {
+                                seg.raw_english = seg.english.clone();
+                            }
+                            let raw_snap = seg.raw_dutch.clone().unwrap_or_else(|| seg.dutch.clone());
+                            if !repaired_text.trim().is_empty() {
+                                seg.dutch = repaired_text;
+                            }
+                            if let Some(en) = english.filter(|s| !s.trim().is_empty()) {
+                                seg.english = Some(en);
+                            }
+                            for e in edits {
+                                let cid = if e.id.trim().is_empty() {
+                                    Uuid::new_v4().to_string()
+                                } else {
+                                    e.id
+                                };
+                                if !seg.ai_corrections.iter().any(|c| c.id == cid) {
+                                    seg.ai_corrections.push(AiCorrection {
+                                        id: cid,
+                                        from: e.from,
+                                        to: e.to,
+                                        confidence: e.confidence,
+                                        reason: e.reason,
+                                        source: e.source,
+                                        evidence_ref: e.evidence_ref,
+                                        applied_at: now_s.clone(),
+                                        reverted: false,
+                                    });
+                                }
+                            }
+                            let payload = json!({
+                                "meeting_id": mid,
+                                "segment_id": id,
+                                "dutch": seg.dutch,
+                                "english": seg.english,
+                                "ai_corrections": seg.ai_corrections,
+                                "needs_agent_lookup": needs_agent_lookup,
+                            });
+                            (mid, Some(payload), Some(raw_snap))
+                        }
+                    } else {
+                        (mid, None, None)
+                    }
+                };
+                if let Some(payload) = emit_opt {
+                    dirty.store(true, Ordering::Release);
+                    state.emit_live("segment:repaired", payload);
+                }
+                if needs_agent_lookup && !flagged_spans.is_empty() {
+                    if let Some(raw_txt) = raw_for_tier2 {
+                        let st_c = state.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::agent::maybe_escalate_repair(
+                                st_c,
+                                mid,
+                                id,
+                                raw_txt,
+                                flagged_spans,
+                            )
+                            .await;
+                        });
+                    }
                 }
             }
         }
@@ -1120,6 +1235,12 @@ async fn handle_dg_event(
                 manual_speaker_lock: false,
                 offset_ms: Some((*started_at - meeting_started_at).num_milliseconds().max(0)),
                 revision: Some("draft".to_string()),
+                raw_dutch: None,
+                raw_english: None,
+                words: Vec::new(),
+                avg_logprob: None,
+                confidence_source: None,
+                ai_corrections: Vec::new(),
                 is_final: false,
             };
             state.emit_live("segment:pending", seg);
@@ -1141,7 +1262,7 @@ async fn handle_dg_event(
                 id,
                 started_at,
                 dutch: trimmed.clone(),
-                english: if skip_translate { Some(trimmed) } else { None },
+                english: if skip_translate { Some(trimmed.clone()) } else { None },
                 speaker: None,
                 speaker_id: None,
                 speaker_profile_id: None,
@@ -1157,6 +1278,12 @@ async fn handle_dg_event(
                 manual_speaker_lock: false,
                 offset_ms: Some((started_at - meeting_started_at).num_milliseconds().max(0)),
                 revision: Some("draft".to_string()),
+                raw_dutch: Some(trimmed),
+                raw_english: None,
+                words: Vec::new(),
+                avg_logprob: None,
+                confidence_source: None,
+                ai_corrections: Vec::new(),
                 is_final: true,
             };
             meeting.write().segments.push(done.clone());
@@ -1177,7 +1304,7 @@ async fn handle_dg_event(
                         id,
                         started_at,
                         dutch: trimmed.clone(),
-                        english: if translate_on { None } else { Some(trimmed) },
+                        english: if translate_on { None } else { Some(trimmed.clone()) },
                         speaker: None,
                         speaker_id: None,
                         speaker_profile_id: None,
@@ -1193,6 +1320,12 @@ async fn handle_dg_event(
                         manual_speaker_lock: false,
                         offset_ms: Some((started_at - meeting_started_at).num_milliseconds().max(0)),
                         revision: Some("draft".to_string()),
+                        raw_dutch: Some(trimmed),
+                        raw_english: None,
+                        words: Vec::new(),
+                        avg_logprob: None,
+                        confidence_source: None,
+                        ai_corrections: Vec::new(),
                         is_final: true,
                     };
                     meeting.write().segments.push(done.clone());

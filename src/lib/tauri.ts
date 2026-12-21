@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AgentAskResult,
+  AgentTraceStep,
   ArchiveRetention,
   ArchiveStats,
   AssignSpeakerResult,
@@ -10,6 +12,9 @@ import type {
   CallDetectedPayload,
   CallPreBriefPayload,
   ComputeMode,
+  ContextFolderInfo,
+  ContextPack,
+  CopilotCliStatus,
   DgStatusPayload,
   FlagFlashPayload,
   HudOptionHeldPayload,
@@ -18,6 +23,8 @@ import type {
   LiveRescueMode,
   LiveRescueResult,
   McpClientConfig,
+  McpConnectorPreset,
+  McpConnectorTestResult,
   Meeting,
   MeetingAudioInfo,
   MeetingBeat,
@@ -25,10 +32,12 @@ import type {
   MeetingSearchHit,
   MeetingSlide,
   MeetingSummaryRow,
+  ModelOption,
   OverlayHydratePayload,
   PolishAppliedPayload,
   PolishStatus,
   Segment,
+  SegmentRepairedPayload,
   SegmentSpeakerUpdatedPayload,
   SegmentUpdatedPayload,
   ServerHealth,
@@ -348,6 +357,120 @@ export const api = {
       question,
       meetingId,
     }),
+
+  // v2.1 Personal Agent, Model Picker, Self-Healing Repairs & Context Connectors
+  setAgentSettings: (cfg: {
+    llmLiveProvider?: string;
+    agentProvider?: string;
+    agentModel?: string;
+    copilotHost?: string;
+    autoRepairEnabled?: boolean;
+  }) =>
+    invoke<SettingsView>("set_agent_settings", {
+      llmLiveProvider: cfg.llmLiveProvider,
+      agentProvider: cfg.agentProvider,
+      agentModel: cfg.agentModel,
+      copilotHost: cfg.copilotHost,
+      autoRepairEnabled: cfg.autoRepairEnabled,
+    }),
+  fetchAgentModels: (cfg?: {
+    provider?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    copilotHost?: string;
+  }) =>
+    invoke<ModelOption[]>("fetch_agent_models", {
+      provider: cfg?.provider,
+      baseUrl: cfg?.baseUrl,
+      apiKey: cfg?.apiKey,
+      copilotHost: cfg?.copilotHost,
+    }),
+  checkCopilotCliStatus: (host?: string) =>
+    invoke<CopilotCliStatus>("check_copilot_cli_status", { host }),
+  agentAsk: (params: {
+    question: string;
+    mode?: string;
+    meetingId?: string;
+  }) =>
+    invoke<AgentAskResult>("agent_ask", {
+      question: params.question,
+      mode: params.mode,
+      meetingId: params.meetingId,
+    }),
+  revertSegmentCorrection: (params: {
+    meetingId?: string;
+    segmentId: string;
+    correctionId: string;
+  }) =>
+    invoke<Segment>("revert_segment_correction", {
+      meetingId: params.meetingId,
+      segmentId: params.segmentId,
+      correctionId: params.correctionId,
+    }),
+  confirmSegmentCorrection: (params: {
+    meetingId?: string;
+    segmentId: string;
+    correctionId: string;
+    addToVocab?: boolean;
+  }) =>
+    invoke<Segment>("confirm_segment_correction", {
+      meetingId: params.meetingId,
+      segmentId: params.segmentId,
+      correctionId: params.correctionId,
+      addToVocab: params.addToVocab,
+    }),
+  setMeetingPrivacyFlags: (params: {
+    id: string;
+    noExternalLlm?: boolean;
+    noExternalContext?: boolean;
+    noMcp?: boolean;
+  }) =>
+    invoke<{
+      no_external_llm: boolean;
+      no_external_context: boolean;
+      no_mcp: boolean;
+    }>("set_meeting_privacy_flags", {
+      id: params.id,
+      noExternalLlm: params.noExternalLlm,
+      noExternalContext: params.noExternalContext,
+      noMcp: params.noMcp,
+    }),
+  upsertMcpConnector: (cfg: {
+    id?: string;
+    name: string;
+    kind: "http" | "stdio" | string;
+    preset: McpConnectorPreset | string;
+    urlOrCmd: string;
+    args?: string[];
+    authToken?: string;
+    enabled: boolean;
+  }) =>
+    invoke<SettingsView>("upsert_mcp_connector", {
+      id: cfg.id,
+      name: cfg.name,
+      kind: cfg.kind,
+      preset: cfg.preset,
+      urlOrCmd: cfg.urlOrCmd,
+      args: cfg.args,
+      authToken: cfg.authToken,
+      enabled: cfg.enabled,
+    }),
+  deleteMcpConnector: (id: string) =>
+    invoke<SettingsView>("delete_mcp_connector", { id }),
+  testMcpConnector: (id: string) =>
+    invoke<McpConnectorTestResult>("test_mcp_connector", { id }),
+  addContextFolder: (path: string) =>
+    invoke<ContextFolderInfo>("add_context_folder", { path }),
+  removeContextFolder: (path: string) =>
+    invoke<SettingsView>("remove_context_folder", { path }),
+  getContextFolders: () =>
+    invoke<ContextFolderInfo[]>("get_context_folders"),
+  reindexContextFolders: () =>
+    invoke<{ doc_count: number; chunk_count: number }>("reindex_context_folders"),
+  getContextPack: (meetingId: string) =>
+    invoke<ContextPack | null>("get_context_pack", { meetingId }),
+  buildContextPack: (meetingId?: string) =>
+    invoke<ContextPack>("build_context_pack", { meetingId }),
 };
 
 export type EventHandlers = {
@@ -360,6 +483,9 @@ export type EventHandlers = {
   "segment:retract": { id: string };
   "segment:speaker_updated": SegmentSpeakerUpdatedPayload;
   "segment:updated": SegmentUpdatedPayload;
+  "segment:repaired": SegmentRepairedPayload;
+  "agent:trace": AgentTraceStep;
+  "context:pack_ready": ContextPack;
   "summary:update": {
     meeting_id?: string;
     summary: string;

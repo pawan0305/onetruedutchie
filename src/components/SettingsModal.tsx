@@ -22,6 +22,7 @@ import type {
   SttModelsResponse,
   SystemComputeStatus,
 } from "../lib/types";
+import { AgentSettingsSection } from "./AgentSettingsSection";
 import {
   CalendarIcon,
   CheckIcon,
@@ -787,6 +788,36 @@ export function SettingsModal({
               </div>
 
               <div className="settings-group">
+                <div className="settings-group-title">Self-Healing Transcripts</div>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Auto-repair uncertain words</div>
+                    <div className="sr-sub">
+                      Uses calendar, Teams, email, slides &amp; glossary context to fix misheard names and acronyms (always reversible).
+                    </div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.auto_repair_enabled ?? true}
+                      onChange={async (e) => {
+                        try {
+                          onSettingsChanged(
+                            await api.setAgentSettings({
+                              autoRepairEnabled: e.target.checked,
+                            }),
+                          );
+                        } catch (err) {
+                          onError(`auto-repair: ${err}`);
+                        }
+                      }}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+              </div>
+
+              <div className="settings-group">
                 <div className="settings-group-title">Learned Vocabulary</div>
                 <p className="sr-sub" style={{ marginTop: 0 }}>
                   Terms are learned automatically from your slides, calendar, and inline transcript edits.
@@ -827,13 +858,20 @@ export function SettingsModal({
 
           {tab === "privacy" && (
             <>
+              <AgentSettingsSection
+                settings={settings}
+                onSettingsChanged={onSettingsChanged}
+                onFlash={flash}
+                onError={onError}
+              />
+
               <div className="settings-group">
                 <div className="privacy-banner">
                   <ShieldIcon size={16} className="emerald-icon" />
                   <div>
                     <div className="sr-label">Private Self-Hosted Processing</div>
                     <div className="sr-sub">
-                      Tokens are stored in macOS Keychain. Transcripts stay on your Mac and your private server.
+                      Tokens are stored locally (0600). Transcripts stay on your Mac and your private server unless you enable an external model or MCP connector.
                     </div>
                   </div>
                 </div>
@@ -853,7 +891,7 @@ export function SettingsModal({
                   <span>
                     Bearer Token
                     {settings?.server_token_set && (
-                      <em className="muted-inline"> (saved in Keychain)</em>
+                      <em className="muted-inline"> (stored locally, 0600)</em>
                     )}
                   </span>
                   <input
@@ -981,7 +1019,7 @@ export function SettingsModal({
                           type="password"
                           value={dgKey}
                           onChange={(e) => setDgKey(e.target.value)}
-                          placeholder={settings?.deepgram_set ? "Saved in Keychain" : "dg_..."}
+                          placeholder={settings?.deepgram_set ? "Stored locally (0600)" : "dg_..."}
                         />
                       </label>
                     )}
@@ -992,7 +1030,7 @@ export function SettingsModal({
                           type="password"
                           value={anKey}
                           onChange={(e) => setAnKey(e.target.value)}
-                          placeholder={settings?.anthropic_set ? "Saved in Keychain" : "sk-ant-..."}
+                          placeholder={settings?.anthropic_set ? "Stored locally (0600)" : "sk-ant-..."}
                         />
                       </label>
                     )}
@@ -1022,6 +1060,7 @@ export function SettingsModal({
                             type="password"
                             value={openaiKey}
                             onChange={(e) => setOpenaiKey(e.target.value)}
+                            placeholder={settings?.openai_set ? "Stored locally (0600 — leave blank to keep)" : "Optional for local Ollama/vLLM"}
                           />
                         </label>
                       </>

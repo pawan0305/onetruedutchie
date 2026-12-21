@@ -355,6 +355,12 @@ class ServerConfig:
     embed_intra_threads: int = _env_int("EMBED_INTRA_THREADS", 3)
     embed_idle_unload_s: int = _env_int("EMBED_IDLE_UNLOAD_S", 300)
 
+    # Confidence-gated live transcript repair (v2.1.0)
+    auto_repair_enabled: bool = _env_bool("AUTO_REPAIR_ENABLED", True)
+    repair_low_prob_whisper: float = float(os.environ.get("REPAIR_LOW_PROB_WHISPER", "0.55"))
+    repair_low_prob_tdt: float = float(os.environ.get("REPAIR_LOW_PROB_TDT", "0.60"))
+    repair_low_avg_logprob: float = float(os.environ.get("REPAIR_LOW_AVG_LOGPROB", "-0.55"))
+
     # Speaker fingerprinting (WeSpeaker ONNX on CPU, 0 MiB VRAM)
     speaker_model: str = os.environ.get("SPEAKER_MODEL", "wespeaker_en_voxceleb_resnet293_LM.onnx")
     speaker_intra_threads: int = int(os.environ.get("SPEAKER_INTRA_THREADS", "3"))

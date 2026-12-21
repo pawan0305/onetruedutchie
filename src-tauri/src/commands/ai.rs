@@ -42,14 +42,14 @@ pub async fn compute_live_pulse(
     skip_if_busy: bool,
 ) -> Result<LivePulse, String> {
     let target_lang = settings::read_target_language();
-    let (mid, aliased, alias_map, prev_topic, glossary) = if let Some(h) = state.current().filter(|h| {
+    let (mid, aliased, alias_map, prev_topic, glossary, no_external_llm) = if let Some(h) = state.current().filter(|h| {
         meeting_id.map(|id| id == h.meeting.read().id).unwrap_or(true)
     }) {
         let m = h.meeting.read();
         let (a, map) = llm::build_aliased_window(&m.segments, 30);
         let prev = h.last_pulse.read().as_ref().map(|p| p.now_topic.clone());
         let g = h.glossary_terms.read().clone();
-        (m.id, a, map, prev, g)
+        (m.id, a, map, prev, g, m.no_external_llm)
     } else if let Some(mid) = meeting_id {
         let db = Arc::clone(&state.db);
         let m = tokio::task::spawn_blocking(move || db.load_meeting(mid))
@@ -57,7 +57,7 @@ pub async fn compute_live_pulse(
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         let (a, map) = llm::build_aliased_window(&m.segments, 30);
-        (m.id, a, map, None, settings::read_keywords())
+        (m.id, a, map, None, settings::read_keywords(), m.no_external_llm)
     } else {
         return Err("no active meeting".into());
     };
@@ -67,7 +67,7 @@ pub async fn compute_live_pulse(
     }
 
     let (server_url, server_tok) = settings::read_server_config();
-    let use_server = settings::read_llm_provider() == "server"
+    let use_server = (no_external_llm || settings::read_llm_live_provider() == "server")
         && settings::read_compute_mode() != "local"
         && !server_url.trim().is_empty();
 
@@ -119,8 +119,8 @@ pub async fn compute_live_pulse(
             Err(err) => return Err(err.to_string()),
         }
     } else {
-        let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
-        let client = LlmClient::from_settings(an_key, target_lang.clone());
+        let an_key = settings::require_anthropic().unwrap_or_default();
+        let client = LlmClient::from_settings_for_task("live", an_key, target_lang.clone(), no_external_llm, None);
         let parsed = client
             .live_pulse_fallback(&aliased, &target_lang, prev_topic.as_deref(), &glossary)
             .await
@@ -180,7 +180,7 @@ pub async fn live_rescue(
         Some(want) => h.meeting.read().id == want,
     });
 
-    let (mid, aliased, alias_map, history, glossary) = if let Some(h) = &live_handle {
+    let (mid, aliased, alias_map, history, glossary, no_external_llm) = if let Some(h) = &live_handle {
         let m = h.meeting.read();
         let (a, map) = llm::build_aliased_window(&m.segments, max_finals);
         let hist: Vec<(String, String)> = m
@@ -195,7 +195,7 @@ pub async fn live_rescue(
             .map(|c| (c.role, c.content))
             .collect();
         let g = h.glossary_terms.read().clone();
-        (m.id, a, map, hist, g)
+        (m.id, a, map, hist, g, m.no_external_llm)
     } else if let Some(mid) = meeting_id {
         let db = Arc::clone(&state.db);
         let m = tokio::task::spawn_blocking(move || db.load_meeting(mid))
@@ -214,7 +214,7 @@ pub async fn live_rescue(
             .rev()
             .map(|c| (c.role, c.content))
             .collect();
-        (m.id, a, map, hist, settings::read_keywords())
+        (m.id, a, map, hist, settings::read_keywords(), m.no_external_llm)
     } else {
         return Err("no active meeting".into());
     };
@@ -224,7 +224,7 @@ pub async fn live_rescue(
     }
 
     let (server_url, server_tok) = settings::read_server_config();
-    let use_server = settings::read_llm_provider() == "server"
+    let use_server = (no_external_llm || settings::read_agent_provider() == "server")
         && settings::read_compute_mode() != "local"
         && !server_url.trim().is_empty();
 
@@ -254,8 +254,15 @@ pub async fn live_rescue(
             latency_ms: resp.latency_ms.unwrap_or_else(|| t0.elapsed().as_millis() as u64),
         }
     } else {
-        let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
-        let client = LlmClient::from_settings(an_key, target_lang.clone());
+        let an_key = settings::require_anthropic().unwrap_or_default();
+        let agent_model = settings::read_agent_model();
+        let client = LlmClient::from_settings_for_task(
+            "agent",
+            an_key,
+            target_lang.clone(),
+            no_external_llm,
+            Some(&agent_model),
+        );
         let parsed = client
             .live_rescue_fallback(mode_norm, question.as_deref(), &aliased, &target_lang, &glossary)
             .await
@@ -328,15 +335,12 @@ pub async fn run_auto_title(
     id: Option<Uuid>,
     force_overwrite: bool,
 ) -> Result<AutoTitleResult, String> {
-    let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
-    let llm = LlmClient::from_settings(an_key, settings::read_target_language());
-
     let live_handle = state.current().filter(|h| match id {
         None => true,
         Some(want) => h.meeting.read().id == want,
     });
 
-    let (target_id, transcript) = if let Some(handle) = live_handle {
+    let (target_id, transcript, no_external_llm) = if let Some(handle) = live_handle {
         let m = handle.meeting.read();
         if !force_overwrite && m.title_edited {
             return Ok(AutoTitleResult {
@@ -345,7 +349,7 @@ pub async fn run_auto_title(
                 tags: m.tags.clone(),
             });
         }
-        (m.id, m.source_text())
+        (m.id, m.source_text(), m.no_external_llm)
     } else {
         let Some(mid) = id else {
             return Err("no meeting selected".into());
@@ -362,12 +366,20 @@ pub async fn run_auto_title(
                 tags: m.tags,
             });
         }
-        (m.id, m.source_text())
+        (m.id, m.source_text(), m.no_external_llm)
     };
 
     if transcript.trim().is_empty() {
         return Err("transcript is empty".into());
     }
+
+    let llm = LlmClient::from_settings_for_task(
+        "reasoning",
+        settings::require_anthropic().unwrap_or_default(),
+        settings::read_target_language(),
+        no_external_llm,
+        Some(&settings::read_agent_model()),
+    );
 
     let (gen_title, gen_tags) = llm
         .generate_title_and_tags(&transcript)
@@ -429,8 +441,6 @@ pub async fn run_summarize(
     template: Option<String>,
     skip_if_exists: bool,
 ) -> Result<SummaryResult, String> {
-    let an_key = settings::require_llm_credentials().map_err(|e| e.to_string())?;
-    let llm = LlmClient::from_settings(an_key, settings::read_target_language());
     let template_id = llm::normalize_summary_template(template.as_deref()).to_string();
 
     let live_handle = state.current().filter(|h| match id {
@@ -438,7 +448,7 @@ pub async fn run_summarize(
         Some(want) => h.meeting.read().id == want,
     });
 
-    let (target_id, transcript, bookmarks, notes) = if let Some(handle) = live_handle {
+    let (target_id, transcript, bookmarks, notes, no_external_llm) = if let Some(handle) = live_handle {
         let m = handle.meeting.read();
         if skip_if_exists {
             if let Some(rec) = m.summaries_by_template.get(&template_id) {
@@ -458,7 +468,7 @@ pub async fn run_summarize(
                 }
             }
         }
-        (m.id, m.source_text(), m.bookmarked_text(), m.notes.clone())
+        (m.id, m.source_text(), m.bookmarked_text(), m.notes.clone(), m.no_external_llm)
     } else {
         let Some(mid) = id else {
             return Err("no meeting".into());
@@ -486,12 +496,20 @@ pub async fn run_summarize(
                 }
             }
         }
-        (m.id, m.source_text(), m.bookmarked_text(), m.notes)
+        (m.id, m.source_text(), m.bookmarked_text(), m.notes, m.no_external_llm)
     };
 
     if transcript.trim().is_empty() {
         return Err("transcript is empty".into());
     }
+
+    let llm = LlmClient::from_settings_for_task(
+        "reasoning",
+        settings::require_anthropic().unwrap_or_default(),
+        settings::read_target_language(),
+        no_external_llm,
+        Some(&settings::read_agent_model()),
+    );
 
     let (summary_text, usage) =
         summarize_chunked(&llm, &transcript, &template_id, &bookmarks, &notes)
@@ -704,7 +722,14 @@ pub async fn ask_question(
 
     let stream_id = Uuid::new_v4();
     let app_state = state.inner().clone();
-    let llm = LlmClient::from_settings(an_key, settings::read_target_language());
+    let no_ext_llm = meeting_arc.read().no_external_llm;
+    let llm = LlmClient::from_settings_for_task(
+        "agent",
+        an_key,
+        settings::read_target_language(),
+        no_ext_llm,
+        Some(&settings::read_agent_model()),
+    );
 
     let (raw_transcript, summary_opt, history): (String, Option<String>, Vec<(String, String)>) = {
         let m = meeting_arc.read();

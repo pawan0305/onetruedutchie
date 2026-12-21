@@ -4,13 +4,23 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey.svg?style=for-the-badge)](#prerequisites)
-[![v2.0.0](https://img.shields.io/badge/Release-v2.0.0-f07d32?style=for-the-badge)](#quick-start)
+[![v2.1.0](https://img.shields.io/badge/Release-v2.1.0-f07d32?style=for-the-badge)](#quick-start)
 
 Built to keep you effortlessly sharp in real-time multilingual (Dutch ↔ English and beyond) meetings — running privately on your Mac and your self-hosted GPU server over Tailscale, with **zero meeting bots** and **0 MiB idle GPU VRAM**.
 
 ---
 
-## What’s New in v2.0
+## What’s New in v2.1 — Personal Agent & Self-Healing Transcripts
+
+- **Embedded Read-Only Personal Agent Harness**: Replaces simple single-turn chat with a bounded, read-only tool-calling agent (max 4 steps, strict allowlist/denylist blocking all write/send/exec tools, `<untrusted_content>` delimiters).
+- **Per-Task Model Routing & Live Model Picker**: Keep live captions/translation on your private GPU server while routing **Personal Agent, Rescue & Summaries** to your **Private Server**, **OpenAI-compatible / enterprise gateway** (dynamic `GET /models` picker + parameter fallback), **Official GitHub Copilot CLI** (`copilot --server --stdio` for `*.ghe.com` SSO + `models.list`, zero token scraping or header spoofing), or **Anthropic**.
+- **Read-Only Personal Context Connectors**: Attach **Local Context Folders** (indexed locally in SQLite + FTS5 + vectors — zero IT wait) plus generic **HTTP / stdio Read-Only MCP Connectors** (with presets for Microsoft 365 Web Mail+Teams, Slack, Notion, Linear) and a built-in **Test Tools** audit showing allowed read vs blocked write tools.
+- **Confidence-Gated Self-Healing Transcripts**: Uses Whisper DTW / Parakeet TDT token logprobs + fuzzy entity near-miss gating to catch misheard names and acronyms cleanly at the source (emerald dotted underline with click diff, source citation, **Revert (`⌘Z`)**, and **+ Keep in vocab**; zero underlines on the floating overlay).
+- **Honest Privacy Controls**: Per-meeting **`Keep 100% local`** (`no_external_llm` + `no_external_context`) and **`Exclude from MCP`** toggles, amber **External AI** indicator badge whenever a non-local endpoint is active, and honest local token storage copy (`0600`).
+
+---
+
+## Highlights from v2.0
 
 - **Mode-Adaptive Workspace (Zero Cockpit Clutter)**
   - **Pre-Call Home**: Collapsible Library Sidebar (grouped by date, human durations, read-only browsing even while recording!), Calendar opt-in pre-call brief with attendee context, and one-click `Start` (`⌘⇧R`).

@@ -22,6 +22,123 @@ export interface Segment {
   manual_speaker_lock?: boolean;
   offset_ms?: number | null;
   revision?: "draft" | "polished" | null;
+  // v2.1 additive fields
+  raw_dutch?: string | null;
+  raw_english?: string | null;
+  words?: WordTiming[];
+  avg_logprob?: number | null;
+  confidence_source?: "whisper_dtw" | "tdt_logprob" | "segment_only" | string | null;
+  ai_corrections?: AiCorrection[];
+}
+
+export interface WordTiming {
+  w: string;
+  s: number;
+  e: number;
+  p: number;
+}
+
+export interface AiCorrection {
+  id: string;
+  from: string;
+  to: string;
+  confidence: number;
+  reason: string;
+  source: string;
+  evidence_ref?: string | null;
+  applied_at: string;
+  reverted: boolean;
+}
+
+export interface SegmentRepairedPayload {
+  meeting_id: string;
+  segment_id: string;
+  dutch: string;
+  english?: string | null;
+  ai_corrections: AiCorrection[];
+  needs_agent_lookup?: boolean;
+}
+
+export type McpConnectorPreset = "custom" | "m365_web" | "slack" | "notion" | "linear";
+
+export interface McpConnectorConfig {
+  id: string;
+  name: string;
+  kind: "http" | "stdio" | string;
+  preset: McpConnectorPreset | string;
+  url_or_cmd: string;
+  args: string[];
+  enabled: boolean;
+  auth_token_set: boolean;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  owned_by?: string | null;
+  tier?: "fast" | "reasoning" | "general" | string | null;
+}
+
+export interface CopilotCliStatus {
+  installed: boolean;
+  bin_path: string;
+  version?: string | null;
+  host: string;
+  authenticated: boolean;
+  detail?: string | null;
+}
+
+export interface AgentTraceStep {
+  run_id: string;
+  step: number;
+  tool: string;
+  source: string;
+  status: "running" | "ok" | "blocked" | "error" | string;
+  summary: string;
+  ms: number;
+}
+
+export interface AgentCitation {
+  source: string;
+  title: string;
+  ref_id?: string | null;
+  snippet: string;
+}
+
+export interface AgentAskResult {
+  run_id: string;
+  answer: string;
+  cited_segment_ids: string[];
+  citations: AgentCitation[];
+  trace: AgentTraceStep[];
+  model: string;
+  provider: string;
+  latency_ms: number;
+}
+
+export interface McpConnectorTestResult {
+  ok: boolean;
+  connector_id: string;
+  server_name?: string | null;
+  read_only_tools: string[];
+  blocked_write_tools: string[];
+  error?: string | null;
+}
+
+export interface ContextFolderInfo {
+  path: string;
+  doc_count: number;
+  chunk_count: number;
+  last_indexed_at?: string | null;
+}
+
+export interface ContextPack {
+  meeting_id: string;
+  terms: string[];
+  people: string[];
+  brief_md: string;
+  sources: AgentCitation[];
+  created_at: string;
 }
 
 export interface ChatMessage {
@@ -95,6 +212,9 @@ export interface Meeting {
   calendar_event_id?: string | null;
   attendees?: string[];
   summaries_by_template?: Record<string, SummaryRecord>;
+  // v2.1 additive fields
+  no_external_llm?: boolean;
+  no_external_context?: boolean;
 }
 
 export interface IdiomNote {
@@ -300,6 +420,14 @@ export interface SettingsView {
   mcp_token_set?: boolean;
   silence_auto_stop_mins?: number;
   overlay_sharing_hidden?: boolean;
+  // v2.1 additive fields
+  llm_live_provider?: "server" | "openai" | "anthropic" | string;
+  agent_provider?: "server" | "openai" | "copilot_sdk" | "anthropic" | string;
+  agent_model?: string;
+  copilot_host?: string;
+  auto_repair_enabled?: boolean;
+  context_folders?: string[];
+  mcp_connectors?: McpConnectorConfig[];
 }
 
 export interface GpuInfo {
@@ -416,6 +544,9 @@ export interface MeetingSummaryRow {
   no_mcp?: boolean;
   polish_state?: string | null;
   dominant_languages?: string[];
+  // v2.1 additive fields
+  no_external_llm?: boolean;
+  no_external_context?: boolean;
 }
 
 export interface MeetingSearchHit {

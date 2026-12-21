@@ -22,6 +22,7 @@ import {
   PlayIcon,
   SearchIcon,
   SettingsIcon,
+  ShieldIcon,
   SidebarIcon,
   StopIcon,
   UsersIcon,
@@ -40,6 +41,8 @@ interface Props {
   micMuted: boolean;
   audioOnly: boolean;
   visualCapturing: boolean;
+  keepLocal?: boolean;
+  externalAgentActive?: boolean;
   settings: SettingsView | null;
   dgStatus: DgStatus;
   serverState: string;
@@ -54,6 +57,7 @@ interface Props {
   onToggleMicMute: () => void;
   onToggleAudioOnly: () => void;
   onToggleVisualOcr: () => void;
+  onToggleKeepLocal?: () => void;
   onFlagMoment: () => void;
   onRenameMeeting: (title: string) => void;
   onToggleTranslate: (enabled: boolean) => void;
@@ -116,6 +120,8 @@ export const TopBar = memo(function TopBar({
   micMuted,
   audioOnly,
   visualCapturing,
+  keepLocal = false,
+  externalAgentActive = false,
   settings,
   dgStatus,
   serverState,
@@ -130,6 +136,7 @@ export const TopBar = memo(function TopBar({
   onToggleMicMute,
   onToggleAudioOnly,
   onToggleVisualOcr,
+  onToggleKeepLocal,
   onFlagMoment,
   onRenameMeeting,
   onToggleTranslate,
@@ -263,6 +270,16 @@ export const TopBar = memo(function TopBar({
 
               {!isPeekingPast && paused && (
                 <span className="tb-status-pill warn">Paused</span>
+              )}
+
+              {!isPeekingPast && externalAgentActive && !keepLocal && (
+                <span
+                  className="gov-micro-badge"
+                  title="External AI model active — audio & voiceprints remain private"
+                >
+                  <ShieldIcon size={10} />
+                  <span>External AI</span>
+                </span>
               )}
 
               {isPolishing && (
@@ -412,6 +429,21 @@ export const TopBar = memo(function TopBar({
                 <span>Audio only for this call</span>
                 {audioOnly && <CheckIcon size={13} className="menu-check" />}
               </button>
+
+              {meetingId && onToggleKeepLocal && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    onToggleKeepLocal();
+                    setMenuOpen(false);
+                  }}
+                >
+                  <ShieldIcon size={13} />
+                  <span>Keep 100% local (no external AI)</span>
+                  {keepLocal && <CheckIcon size={13} className="menu-check" />}
+                </button>
+              )}
 
               {!audioOnly && settings?.visual_ocr_enabled && running && (
                 <button

@@ -398,3 +398,24 @@ export const AlertIcon = (p: IconProps) => (
     <circle cx="12" cy="17" r="0.8" fill="currentColor" stroke="none" />
   </Base>
 );
+
+export const FolderIcon = (p: IconProps) => (
+  <Base {...p}>
+    <path d="M3 6.5a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.5Z" />
+  </Base>
+);
+
+export const PlugIcon = (p: IconProps) => (
+  <Base {...p}>
+    <path d="M9 3v5M15 3v5" />
+    <path d="M6 8h12v3a6 6 0 0 1-12 0V8Z" />
+    <line x1="12" y1="17" x2="12" y2="21.5" />
+  </Base>
+);
+
+export const PlusIcon = (p: IconProps) => (
+  <Base {...p}>
+    <line x1="12" y1="5" x2="12" y2="19" />
+    <line x1="5" y1="12" x2="19" y2="12" />
+  </Base>
+);

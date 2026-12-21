@@ -5,6 +5,8 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { langShort } from "../lib/lang";
 import { shortModelLabel } from "../lib/models";
 import type {
+  AgentAskResult,
+  AgentTraceStep,
   FlagFlashPayload,
   HudOptionHeldPayload,
   HudRescueTogglePayload,
@@ -14,11 +16,13 @@ import type {
   Meeting,
   OverlayHydratePayload,
   Segment,
+  SegmentRepairedPayload,
   SegmentSpeakerUpdatedPayload,
   ServerReadyPayload,
   ServerStatusPayload,
   SettingsView,
 } from "../lib/types";
+import { AgentTracePill } from "../components/AgentTracePill";
 
 interface TimedSegment extends Segment {
   _updatedAt: number;
@@ -49,6 +53,8 @@ export function Overlay() {
   const [rescueOpen, setRescueOpen] = useState(false);
   const [rescueQuestion, setRescueQuestion] = useState("");
   const [rescueAnswer, setRescueAnswer] = useState<LiveRescueResult | null>(null);
+  const [rescueAgent, setRescueAgent] = useState<AgentAskResult | null>(null);
+  const [rescueTrace, setRescueTrace] = useState<AgentTraceStep[]>([]);
   const [rescueLoading, setRescueLoading] = useState(false);
   const [pulse, setPulse] = useState<LivePulse | null>(null);
   const [flagFlash, setFlagFlash] = useState(false);
@@ -96,22 +102,47 @@ export function Overlay() {
       const clean = q?.trim();
       if (rescueMode === "ask" && !clean) return;
       setRescueLoading(true);
+      setRescueTrace([]);
+      setRescueAgent(null);
       if (rescueMode === "ask") setRescueQuestion("");
       try {
-        const res = await invoke<LiveRescueResult>("live_rescue", {
+        const res = await invoke<AgentAskResult>("agent_ask", {
           mode: rescueMode,
-          question: rescueMode === "ask" ? clean : undefined,
+          question:
+            rescueMode === "ask"
+              ? clean
+              : rescueMode === "catch_up"
+                ? "Catch me up on the last 2 minutes"
+                : rescueMode === "explain_last"
+                  ? "Explain the last point"
+                  : "Draft a concise 1-line reply",
         });
-        setRescueAnswer(res);
-      } catch (err) {
+        setRescueAgent(res);
         setRescueAnswer({
           mode: rescueMode,
-          answer: `Unable to answer: ${err}`,
-          cited_segment_ids: [],
+          answer: res.answer,
+          cited_segment_ids: res.cited_segment_ids,
           source_segment_id: null,
-          source: "local",
-          latency_ms: 0,
+          source: res.provider,
+          latency_ms: res.latency_ms,
         });
+      } catch {
+        try {
+          const fallback = await invoke<LiveRescueResult>("live_rescue", {
+            mode: rescueMode,
+            question: rescueMode === "ask" ? clean : undefined,
+          });
+          setRescueAnswer(fallback);
+        } catch (err) {
+          setRescueAnswer({
+            mode: rescueMode,
+            answer: `Unable to answer: ${err}`,
+            cited_segment_ids: [],
+            source_segment_id: null,
+            source: "local",
+            latency_ms: 0,
+          });
+        }
       } finally {
         setRescueLoading(false);
       }
@@ -223,6 +254,39 @@ export function Overlay() {
           setLastActivityAt(now);
         },
       ),
+    );
+
+    register(
+      listen<SegmentRepairedPayload>("segment:repaired", (e) => {
+        // Overlay shows clean repaired text only — ZERO underlines, %, or diff chips.
+        const { segment_id, dutch, english } = e.payload;
+        setSegments((prev) =>
+          prev.map((s) =>
+            s.id === segment_id
+              ? {
+                  ...s,
+                  dutch,
+                  ...(english !== undefined ? { english } : {}),
+                }
+              : s,
+          ),
+        );
+      }),
+    );
+
+    register(
+      listen<AgentTraceStep>("agent:trace", (e) => {
+        const step = e.payload;
+        setRescueTrace((prev) => {
+          const idx = prev.findIndex((p) => p.run_id === step.run_id && p.step === step.step);
+          if (idx >= 0) {
+            const next = prev.slice();
+            next[idx] = step;
+            return next;
+          }
+          return [...prev.slice(-5), step];
+        });
+      }),
     );
 
     register(
@@ -768,7 +832,21 @@ export function Overlay() {
 
           {(rescueLoading || rescueAnswer) && (
             <div className="rs-answer">
-              {rescueLoading ? "Thinking…" : rescueAnswer?.answer}
+              {rescueLoading ? (
+                <AgentTracePill trace={rescueTrace} running compact />
+              ) : (
+                <>
+                  {rescueAgent && (rescueAgent.trace.length > 0 || rescueAgent.citations.length > 0) && (
+                    <AgentTracePill
+                      trace={rescueAgent.trace}
+                      citations={rescueAgent.citations}
+                      latencyMs={rescueAgent.latency_ms}
+                      compact
+                    />
+                  )}
+                  <div>{rescueAnswer?.answer}</div>
+                </>
+              )}
             </div>
           )}
         </div>

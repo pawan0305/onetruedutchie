@@ -65,6 +65,9 @@ pub async fn set_server_config(
             None,
             None,
             None,
+            None,
+            None,
+            None,
         );
     }
 
@@ -103,6 +106,9 @@ pub async fn set_copilot_settings(
         None,
         None,
         Some(resolved_langs),
+        None,
+        None,
+        None,
         None,
         None,
     );
@@ -283,6 +289,9 @@ pub async fn set_stt_model(
         None,
         None,
         None,
+        None,
+        None,
+        None,
     );
 
     let model_name = if switch_resp.model.is_empty() {
@@ -348,6 +357,9 @@ pub async fn set_translate_enabled(
     send_live_update(
         state.inner(),
         Some(enabled),
+        None,
+        None,
+        None,
         None,
         None,
         None,
@@ -460,6 +472,9 @@ pub async fn set_vocab(
         None,
         None,
         None,
+        None,
+        None,
+        None,
     );
     settings::settings_view().map_err(|e| e.to_string())
 }
@@ -508,6 +523,9 @@ pub async fn set_source_language(
         None,
         None,
         None,
+        None,
+        None,
+        None,
     );
     settings::settings_view().map_err(|e| e.to_string())
 }
@@ -526,6 +544,9 @@ pub async fn set_target_language(
         state.inner(),
         None,
         Some(resolved.clone()),
+        None,
+        None,
+        None,
         None,
         None,
         None,

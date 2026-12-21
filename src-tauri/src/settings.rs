@@ -124,7 +124,63 @@ pub struct ApiKeys {
     /// CSPRNG Bearer token for the embedded MCP server.
     #[serde(default)]
     pub mcp_token: Option<String>,
+    // --- v2.1.0 Personal Agent & Self-Healing fields ---
+    /// Provider for live per-sentence translation ("server" | "openai" | "anthropic").
+    #[serde(default = "default_llm_provider")]
+    pub llm_live_provider: String,
+    /// Provider for Personal Agent, Rescue, Summaries & Tier-2 Repair ("server" | "openai" | "copilot_sdk" | "anthropic").
+    #[serde(default = "default_llm_provider")]
+    pub agent_provider: String,
+    /// Selected model ID for the Personal Agent (from live `GET /models` or `copilot models.list`).
+    #[serde(default)]
+    pub agent_model: String,
+    /// Generic host for official GitHub Copilot CLI (user configures e.g. `github.com` or `*.ghe.com`).
+    #[serde(default)]
+    pub copilot_host: String,
+    /// Confidence-gated live transcript self-healing toggle.
+    #[serde(default = "default_auto_repair_enabled")]
+    pub auto_repair_enabled: bool,
+    /// Local context folders indexed read-only into `context_docs` + FTS5 + embeddings.
+    #[serde(default)]
+    pub context_folders: Vec<String>,
+    /// External read-only MCP connectors (raw `auth_token` never exposed in `SettingsView`).
+    #[serde(default)]
+    pub mcp_connectors: Vec<McpConnectorStored>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectorStored {
+    pub id: String,
+    pub name: String,
+    /// "http" | "stdio"
+    pub kind: String,
+    /// "custom" | "m365_web" | "slack" | "notion" | "linear"
+    #[serde(default = "default_connector_preset")]
+    pub preset: String,
+    pub url_or_cmd: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectorConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub preset: String,
+    pub url_or_cmd: String,
+    pub args: Vec<String>,
+    pub enabled: bool,
+    pub auth_token_set: bool,
+}
+
+fn default_connector_preset() -> String { "custom".to_string() }
+fn default_true() -> bool { true }
+fn default_auto_repair_enabled() -> bool { true }
 
 impl Default for ApiKeys {
     fn default() -> Self {
@@ -170,6 +226,13 @@ impl Default for ApiKeys {
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_token: None,
+            llm_live_provider: default_llm_provider(),
+            agent_provider: default_llm_provider(),
+            agent_model: String::new(),
+            copilot_host: String::new(),
+            auto_repair_enabled: default_auto_repair_enabled(),
+            context_folders: vec![],
+            mcp_connectors: vec![],
         }
     }
 }
@@ -273,6 +336,20 @@ pub struct SettingsView {
     pub mcp_port: u16,
     #[serde(default)]
     pub mcp_token_set: bool,
+    #[serde(default = "default_llm_provider")]
+    pub llm_live_provider: String,
+    #[serde(default = "default_llm_provider")]
+    pub agent_provider: String,
+    #[serde(default)]
+    pub agent_model: String,
+    #[serde(default)]
+    pub copilot_host: String,
+    #[serde(default = "default_auto_repair_enabled")]
+    pub auto_repair_enabled: bool,
+    #[serde(default)]
+    pub context_folders: Vec<String>,
+    #[serde(default)]
+    pub mcp_connectors: Vec<McpConnectorConfig>,
     /// True when BOTH STT and LLM are routed strictly to private / local endpoints.
     pub is_fully_private: bool,
     /// True when the active STT + LLM providers have enough config to start a meeting.
@@ -415,9 +492,30 @@ pub fn settings_view() -> Result<SettingsView> {
 
     let stt_private = (keys.stt_provider == "server" && server_url_set)
         || keys.compute_mode == "local";
-    let llm_private = (keys.llm_provider == "server" && server_url_set)
+    let llm_live_private = (keys.llm_live_provider == "server" && server_url_set)
         || keys.compute_mode == "local"
-        || (keys.llm_provider == "openai" && is_local_or_private_url(&keys.openai_base_url));
+        || (keys.llm_live_provider == "openai" && is_local_or_private_url(&keys.openai_base_url));
+    let agent_private = (keys.agent_provider == "server" && server_url_set)
+        || keys.compute_mode == "local"
+        || (keys.agent_provider == "openai" && is_local_or_private_url(&keys.openai_base_url));
+    let any_external_mcp = keys.mcp_connectors.iter().any(|c| {
+        c.enabled && (c.kind == "stdio" || !is_local_or_private_url(&c.url_or_cmd))
+    });
+    let llm_private = llm_live_private && agent_private && !any_external_mcp;
+    let mcp_connectors_view: Vec<McpConnectorConfig> = keys
+        .mcp_connectors
+        .iter()
+        .map(|c| McpConnectorConfig {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            kind: c.kind.clone(),
+            preset: c.preset.clone(),
+            url_or_cmd: c.url_or_cmd.clone(),
+            args: c.args.clone(),
+            enabled: c.enabled,
+            auth_token_set: c.auth_token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false),
+        })
+        .collect();
 
     Ok(SettingsView {
         deepgram_set,
@@ -456,6 +554,13 @@ pub fn settings_view() -> Result<SettingsView> {
         mcp_enabled: keys.mcp_enabled,
         mcp_port: keys.mcp_port,
         mcp_token_set,
+        llm_live_provider: keys.llm_live_provider,
+        agent_provider: keys.agent_provider,
+        agent_model: keys.agent_model,
+        copilot_host: keys.copilot_host,
+        auto_repair_enabled: keys.auto_repair_enabled,
+        context_folders: keys.context_folders,
+        mcp_connectors: mcp_connectors_view,
         is_fully_private: stt_private && llm_private,
         ready_to_start: stt_ready && llm_ready,
     })
@@ -604,6 +709,152 @@ pub fn set_stt_model(model: &str) -> Result<()> {
 }
 
 pub fn read_llm_provider() -> String { cache().read().llm_provider.clone() }
+pub fn read_llm_live_provider() -> String { cache().read().llm_live_provider.clone() }
+pub fn read_agent_provider() -> String { cache().read().agent_provider.clone() }
+pub fn read_agent_model() -> String { cache().read().agent_model.clone() }
+pub fn read_copilot_host() -> String { cache().read().copilot_host.clone() }
+pub fn read_auto_repair_enabled() -> bool { cache().read().auto_repair_enabled }
+pub fn read_context_folders() -> Vec<String> { cache().read().context_folders.clone() }
+pub fn read_mcp_connectors_stored() -> Vec<McpConnectorStored> {
+    cache().read().mcp_connectors.clone()
+}
+
+pub fn set_agent_settings(
+    llm_live_provider: Option<&str>,
+    agent_provider: Option<&str>,
+    agent_model: Option<&str>,
+    copilot_host: Option<&str>,
+    auto_repair_enabled: Option<bool>,
+) -> Result<()> {
+    update_keys(|keys| {
+        if let Some(p) = llm_live_provider {
+            keys.llm_live_provider = match p.trim() {
+                "anthropic" => "anthropic".to_string(),
+                "openai" => "openai".to_string(),
+                _ => "server".to_string(),
+            };
+            keys.llm_provider = keys.llm_live_provider.clone();
+        }
+        if let Some(p) = agent_provider {
+            keys.agent_provider = match p.trim() {
+                "anthropic" => "anthropic".to_string(),
+                "openai" => "openai".to_string(),
+                "copilot_sdk" | "copilot" => "copilot_sdk".to_string(),
+                _ => "server".to_string(),
+            };
+        }
+        if let Some(m) = agent_model {
+            keys.agent_model = m.trim().to_string();
+        }
+        if let Some(h) = copilot_host {
+            let clean = h
+                .trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .to_string();
+            keys.copilot_host = clean;
+        }
+        if let Some(v) = auto_repair_enabled {
+            keys.auto_repair_enabled = v;
+        }
+    })
+}
+
+pub fn upsert_mcp_connector(
+    id: Option<String>,
+    name: String,
+    kind: String,
+    preset: String,
+    url_or_cmd: String,
+    args: Vec<String>,
+    auth_token: Option<String>,
+    enabled: bool,
+) -> Result<String> {
+    let clean_kind = if kind.trim().eq_ignore_ascii_case("stdio") {
+        "stdio".to_string()
+    } else {
+        "http".to_string()
+    };
+    let clean_url_or_cmd = url_or_cmd.trim().to_string();
+    if clean_url_or_cmd.is_empty() {
+        anyhow::bail!("MCP connector URL or command cannot be empty");
+    }
+    if clean_kind == "http" {
+        let lower = clean_url_or_cmd.to_ascii_lowercase();
+        let is_loopback = lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost")
+            || lower.starts_with("http://[::1]");
+        if !lower.starts_with("https://") && !is_loopback {
+            anyhow::bail!("Non-loopback HTTP MCP endpoints must use https://");
+        }
+    }
+    let clean_preset = match preset.trim().to_ascii_lowercase().as_str() {
+        "m365_web" => "m365_web",
+        "slack" => "slack",
+        "notion" => "notion",
+        "linear" => "linear",
+        _ => "custom",
+    }
+    .to_string();
+    let cid = id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let ret = cid.clone();
+    update_keys(|keys| {
+        if let Some(existing) = keys.mcp_connectors.iter_mut().find(|c| c.id == cid) {
+            existing.name = name.trim().to_string();
+            existing.kind = clean_kind;
+            existing.preset = clean_preset;
+            existing.url_or_cmd = clean_url_or_cmd;
+            existing.args = args;
+            existing.enabled = enabled;
+            // Preserve existing token if omitted/blank so toggling enabled never wipes auth!
+            if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+                existing.auth_token = Some(tok.trim().to_string());
+            }
+        } else {
+            keys.mcp_connectors.push(McpConnectorStored {
+                id: cid,
+                name: name.trim().to_string(),
+                kind: clean_kind,
+                preset: clean_preset,
+                url_or_cmd: clean_url_or_cmd,
+                args,
+                auth_token: auth_token
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty()),
+                enabled,
+            });
+        }
+    })?;
+    Ok(ret)
+}
+
+pub fn delete_mcp_connector(id: &str) -> Result<()> {
+    update_keys(|keys| {
+        keys.mcp_connectors.retain(|c| c.id != id);
+    })
+}
+
+pub fn add_context_folder(path: &str) -> Result<()> {
+    let clean = path.trim().to_string();
+    if clean.is_empty() {
+        anyhow::bail!("folder path cannot be empty");
+    }
+    update_keys(|keys| {
+        if !keys.context_folders.iter().any(|p| p == &clean) {
+            keys.context_folders.push(clean);
+        }
+    })
+}
+
+pub fn remove_context_folder(path: &str) -> Result<()> {
+    let clean = path.trim();
+    update_keys(|keys| {
+        keys.context_folders.retain(|p| p != clean);
+    })
+}
 
 pub fn read_server_config() -> (String, String) {
     let k = cache().read();

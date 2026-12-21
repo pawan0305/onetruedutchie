@@ -205,6 +205,126 @@ pub struct SegmentSpeakerSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordConfidence {
+    pub w: String,
+    /// Start offset in ms relative to segment onset.
+    pub s: i64,
+    /// End offset in ms relative to segment onset.
+    pub e: i64,
+    /// Probability / confidence score (0..1).
+    pub p: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiCorrection {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub confidence: f32,
+    pub reason: String,
+    pub source: String,
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
+    pub applied_at: String,
+    #[serde(default)]
+    pub reverted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTraceStep {
+    pub run_id: String,
+    pub step: usize,
+    pub tool: String,
+    pub source: String,
+    pub status: String,
+    pub summary: String,
+    pub ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCitation {
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentAskResult {
+    pub run_id: String,
+    pub answer: String,
+    #[serde(default)]
+    pub cited_segment_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub citations: Vec<AgentCitation>,
+    #[serde(default)]
+    pub trace: Vec<AgentTraceStep>,
+    pub model: String,
+    pub provider: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub owned_by: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopilotCliStatus {
+    pub installed: bool,
+    pub bin_path: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub host: String,
+    pub authenticated: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectorTestResult {
+    pub ok: bool,
+    pub connector_id: String,
+    #[serde(default)]
+    pub server_name: Option<String>,
+    #[serde(default)]
+    pub read_only_tools: Vec<String>,
+    #[serde(default)]
+    pub blocked_write_tools: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextFolderInfo {
+    pub path: String,
+    pub doc_count: usize,
+    pub chunk_count: usize,
+    #[serde(default)]
+    pub last_indexed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPack {
+    pub meeting_id: Uuid,
+    #[serde(default)]
+    pub terms: Vec<String>,
+    #[serde(default)]
+    pub people: Vec<String>,
+    #[serde(default)]
+    pub brief_md: String,
+    #[serde(default)]
+    pub sources: Vec<AgentCitation>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Segment {
     pub id: Uuid,
     pub started_at: DateTime<Utc>,
@@ -258,6 +378,24 @@ pub struct Segment {
     /// Revision source ("draft" | "polished").
     #[serde(default)]
     pub revision: Option<String>,
+    /// Immutable raw STT text snapshot prior to AI self-healing.
+    #[serde(default)]
+    pub raw_dutch: Option<String>,
+    /// Immutable raw translation snapshot prior to AI self-healing.
+    #[serde(default)]
+    pub raw_english: Option<String>,
+    /// Per-word confidence scores emitted on finals.
+    #[serde(default)]
+    pub words: Vec<WordConfidence>,
+    /// Segment-level Whisper average logprob (free telemetry).
+    #[serde(default)]
+    pub avg_logprob: Option<f32>,
+    /// Confidence provenance ("whisper_dtw" | "tdt_logprob" | "segment_only").
+    #[serde(default)]
+    pub confidence_source: Option<String>,
+    /// Non-destructive reversible AI span corrections applied to this segment.
+    #[serde(default)]
+    pub ai_corrections: Vec<AiCorrection>,
     pub is_final: bool,
 }
 
@@ -312,6 +450,12 @@ pub struct Meeting {
     /// When true, the read-only MCP server hides this meeting completely.
     #[serde(default)]
     pub no_mcp: bool,
+    /// When true, blocks routing any text from this meeting to external/enterprise LLMs.
+    #[serde(default)]
+    pub no_external_llm: bool,
+    /// When true, blocks querying external MCP connectors (M365/Slack/Notion/etc.) for this meeting.
+    #[serde(default)]
+    pub no_external_context: bool,
     #[serde(default)]
     pub has_audio: bool,
     #[serde(default)]
@@ -346,6 +490,8 @@ impl Meeting {
             speaker_names: HashMap::new(),
             cost: MeetingCost::default(),
             no_mcp: false,
+            no_external_llm: false,
+            no_external_context: false,
             has_audio: false,
             audio_duration_ms: None,
             polish_state: None,
@@ -547,6 +693,9 @@ pub enum LiveSessionControl {
         allowed_languages: Option<Vec<String>>,
         attendee_names: Option<Vec<String>>,
         glossary_terms: Option<Vec<String>>,
+        auto_repair: Option<bool>,
+        context_terms: Option<Vec<String>>,
+        repair_denylist: Option<Vec<(String, String)>>,
     },
     Flush,
 }
@@ -569,6 +718,8 @@ pub struct MeetingHandle {
     pub last_pulse: Arc<RwLock<Option<LivePulse>>>,
     pub silence_countdown_active: Arc<AtomicBool>,
     pub silence_extend_notify: Arc<Notify>,
+    pub context_terms: Arc<RwLock<Vec<String>>>,
+    pub repair_denylist: Arc<RwLock<Vec<(String, String)>>>,
 }
 
 impl MeetingHandle {
@@ -610,6 +761,9 @@ impl MeetingHandle {
                     allowed_languages: None,
                     attendee_names: None,
                     glossary_terms: Some(g.clone()),
+                    auto_repair: None,
+                    context_terms: None,
+                    repair_denylist: None,
                 });
             }
         }

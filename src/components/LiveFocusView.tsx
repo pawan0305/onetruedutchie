@@ -1,20 +1,24 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { api } from "../lib/tauri";
+import { api, on } from "../lib/tauri";
 import { MarkdownText } from "../lib/markdown";
 import type {
+  AgentCitation,
+  AgentTraceStep,
+  ContextPack,
   LivePulse,
   LiveRescueMode,
-  LiveRescueResult,
   MeetingSlide,
   Segment,
   SpeakerProfile,
 } from "../lib/types";
 import { TranscriptPane } from "./TranscriptPane";
 import { NotesPane } from "./NotesPane";
+import { AgentTracePill } from "./AgentTracePill";
 import {
   NoteIcon,
   RefreshIcon,
   SendIcon,
+  ShieldIcon,
   SparkleIcon,
 } from "./Icons";
 
@@ -24,6 +28,8 @@ interface Props {
   notes: string;
   slides: MeetingSlide[];
   pulse: LivePulse | null;
+  contextPack?: ContextPack | null;
+  externalAgentActive?: boolean;
   showEnglish: boolean;
   sourceLabel: string;
   targetLabel: string;
@@ -50,6 +56,8 @@ interface RescueTurn {
   mode?: string;
   text: string;
   citedSegmentIds?: string[];
+  citations?: AgentCitation[];
+  trace?: AgentTraceStep[];
   latencyMs?: number;
 }
 
@@ -71,6 +79,8 @@ export const LiveFocusView = memo(function LiveFocusView({
   notes,
   slides,
   pulse,
+  contextPack = null,
+  externalAgentActive = false,
   showEnglish,
   sourceLabel,
   targetLabel,
@@ -94,6 +104,7 @@ export const LiveFocusView = memo(function LiveFocusView({
   const [question, setQuestion] = useState("");
   const [turns, setTurns] = useState<RescueTurn[]>([]);
   const [asking, setAsking] = useState(false);
+  const [liveTrace, setLiveTrace] = useState<AgentTraceStep[]>([]);
   const [refreshingPulse, setRefreshingPulse] = useState(false);
   const [localPulse, setLocalPulse] = useState<LivePulse | null>(pulse);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -105,7 +116,36 @@ export const LiveFocusView = memo(function LiveFocusView({
   useEffect(() => {
     setTurns([]);
     setQuestion("");
+    setLiveTrace([]);
   }, [meetingId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    on("agent:trace", (step) => {
+      if (cancelled) return;
+      setLiveTrace((prev) => {
+        const idx = prev.findIndex(
+          (p) => p.run_id === step.run_id && p.step === step.step,
+        );
+        if (idx >= 0) {
+          const next = prev.slice();
+          next[idx] = step;
+          return next;
+        }
+        return [...prev.slice(-7), step];
+      });
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     const el = threadRef.current;
@@ -117,6 +157,7 @@ export const LiveFocusView = memo(function LiveFocusView({
     const clean = promptText?.trim() ?? "";
     if (mode === "ask" && !clean) return;
     setAsking(true);
+    setLiveTrace([]);
     const label =
       mode === "ask"
         ? clean
@@ -135,9 +176,9 @@ export const LiveFocusView = memo(function LiveFocusView({
     if (mode === "ask") setQuestion("");
 
     try {
-      const res: LiveRescueResult = await api.liveRescue({
+      const res = await api.agentAsk({
         mode,
-        question: mode === "ask" ? clean : undefined,
+        question: label,
         meetingId,
       });
       setTurns((prev) => [
@@ -145,14 +186,35 @@ export const LiveFocusView = memo(function LiveFocusView({
         {
           id: `a-${Date.now()}`,
           role: "assistant",
-          mode: res.mode,
+          mode,
           text: res.answer,
           citedSegmentIds: res.cited_segment_ids,
+          citations: res.citations,
+          trace: res.trace,
           latencyMs: res.latency_ms,
         },
       ]);
-    } catch (err) {
-      onError(`live rescue: ${err}`);
+    } catch {
+      try {
+        const fallback = await api.liveRescue({
+          mode,
+          question: mode === "ask" ? clean : undefined,
+          meetingId,
+        });
+        setTurns((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: "assistant",
+            mode: fallback.mode,
+            text: fallback.answer,
+            citedSegmentIds: fallback.cited_segment_ids,
+            latencyMs: fallback.latency_ms,
+          },
+        ]);
+      } catch (err) {
+        onError(`live rescue: ${err}`);
+      }
     } finally {
       setAsking(false);
     }
@@ -229,16 +291,27 @@ export const LiveFocusView = memo(function LiveFocusView({
           </div>
 
           {railTab === "rescue" && (
-            <button
-              type="button"
-              className={`icon-ghost${refreshingPulse ? " spin" : ""}`}
-              onClick={refreshPulse}
-              disabled={refreshingPulse || segments.length === 0}
-              title="Refresh Live Pulse"
-              aria-label="Refresh Live Pulse"
-            >
-              <RefreshIcon size={13} />
-            </button>
+            <div className="rail-head-right">
+              {externalAgentActive && (
+                <span
+                  className="gov-micro-badge"
+                  title="Text queries use your configured external endpoint. Audio stays private."
+                >
+                  <ShieldIcon size={10} />
+                  <span>External AI</span>
+                </span>
+              )}
+              <button
+                type="button"
+                className={`icon-ghost${refreshingPulse ? " spin" : ""}`}
+                onClick={refreshPulse}
+                disabled={refreshingPulse || segments.length === 0}
+                title="Refresh Live Pulse"
+                aria-label="Refresh Live Pulse"
+              >
+                <RefreshIcon size={13} />
+              </button>
+            </div>
           )}
         </header>
 
@@ -258,6 +331,8 @@ export const LiveFocusView = memo(function LiveFocusView({
               </div>
               {activePulse?.rolling_2m_digest ? (
                 <p className="pulse-digest">{activePulse.rolling_2m_digest}</p>
+              ) : contextPack?.brief_md ? (
+                <p className="pulse-digest">{contextPack.brief_md}</p>
               ) : (
                 <p className="pulse-placeholder">
                   A calm 2-minute summary updates automatically as the conversation progresses.
@@ -295,6 +370,15 @@ export const LiveFocusView = memo(function LiveFocusView({
                 <div key={t.id} className={`rescue-msg ${t.role}`}>
                   {t.role === "assistant" ? (
                     <>
+                      {((t.trace && t.trace.length > 0) ||
+                        (t.citations && t.citations.length > 0)) && (
+                        <AgentTracePill
+                          trace={t.trace ?? []}
+                          citations={t.citations ?? []}
+                          latencyMs={t.latencyMs}
+                          onJumpSegment={onCiteSegment}
+                        />
+                      )}
                       <MarkdownText text={t.text} />
                       {t.citedSegmentIds && t.citedSegmentIds.length > 0 && (
                         <div className="cite-row">
@@ -318,7 +402,9 @@ export const LiveFocusView = memo(function LiveFocusView({
                 </div>
               ))}
               {asking && (
-                <div className="rescue-msg assistant thinking">Thinking…</div>
+                <div className="rescue-msg assistant thinking">
+                  <AgentTracePill trace={liveTrace} running />
+                </div>
               )}
             </div>
 

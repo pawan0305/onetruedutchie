@@ -27,6 +27,21 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::anthropic::{ChatStreamEvent, Usage};
+use crate::copilot_provider;
+use crate::state::ModelOption;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolChatResponse {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+}
 
 pub struct OpenAIClient {
     api_key: String,
@@ -143,6 +158,11 @@ impl OpenAIClient {
         format!("{}/chat/completions", self.base_url)
     }
 
+    #[allow(dead_code)]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let b = builder.header("content-type", "application/json");
         if self.api_key.is_empty() {
@@ -150,6 +170,193 @@ impl OpenAIClient {
         } else {
             b.header("authorization", format!("Bearer {}", self.api_key))
         }
+    }
+
+    /// Fetch live model IDs from any OpenAI-compatible `GET {base_url}/models` endpoint.
+    pub async fn list_models(base_url: &str, api_key: &str) -> Result<Vec<ModelOption>> {
+        let base = if base_url.trim().is_empty() {
+            "https://api.openai.com/v1"
+        } else {
+            base_url.trim().trim_end_matches('/')
+        };
+        let url = format!("{base}/models");
+        let mut req = shared_http_client().get(&url).timeout(Duration::from_secs(15));
+        if !api_key.trim().is_empty() {
+            req = req.header("authorization", format!("Bearer {}", api_key.trim()));
+        }
+        let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("models HTTP {st}: {body}"));
+        }
+        let val: serde_json::Value = resp.json().await.context("decode /models")?;
+        let arr = val
+            .get("data")
+            .and_then(|v| v.as_array())
+            .or_else(|| val.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let owned_by = item
+                .get("owned_by")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let tier = copilot_provider::infer_model_tier(&id);
+            out.push(ModelOption {
+                label: id.clone(),
+                id,
+                owned_by,
+                tier,
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    /// Execute a `/chat/completions` JSON payload with automatic HTTP 400 fallback cascade
+    /// for reasoning models (e.g. `max_tokens` -> `max_completion_tokens`, dropping unsupported
+    /// `temperature` or `response_format`).
+    async fn post_chat_json_with_fallback(
+        &self,
+        mut payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let mut tried_max_completion = false;
+        let mut dropped_temp = false;
+        let mut dropped_response_format = false;
+
+        for _attempt in 0..4 {
+            let resp = self
+                .auth(self.http.post(self.endpoint()))
+                .json(&payload)
+                .send()
+                .await
+                .context("openai: send")?;
+            if resp.status().is_success() {
+                return resp.json().await.context("openai: decode");
+            }
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 400 {
+                let lower = body.to_ascii_lowercase();
+                if let Some(obj) = payload.as_object_mut() {
+                    if !tried_max_completion
+                        && obj.contains_key("max_tokens")
+                        && (lower.contains("max_completion_tokens")
+                            || lower.contains("max_tokens"))
+                    {
+                        if let Some(v) = obj.remove("max_tokens") {
+                            obj.insert("max_completion_tokens".to_string(), v);
+                        }
+                        tried_max_completion = true;
+                        continue;
+                    }
+                    if !dropped_temp
+                        && obj.contains_key("temperature")
+                        && lower.contains("temperature")
+                    {
+                        obj.remove("temperature");
+                        dropped_temp = true;
+                        continue;
+                    }
+                    if !dropped_response_format
+                        && obj.contains_key("response_format")
+                        && (lower.contains("response_format") || lower.contains("json_object"))
+                    {
+                        obj.remove("response_format");
+                        dropped_response_format = true;
+                        continue;
+                    }
+                }
+            }
+            return Err(anyhow!("openai http {status}: {body}"));
+        }
+        Err(anyhow!("openai: exhausted parameter fallback attempts"))
+    }
+
+    /// Execute one chat-completions step with OpenAI-style read-only `tools[]`.
+    pub async fn chat_with_tools(
+        &self,
+        messages: Vec<serde_json::Value>,
+        tools: Vec<serde_json::Value>,
+        max_tokens: u32,
+    ) -> Result<ToolChatResponse> {
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        });
+        if !tools.is_empty() {
+            payload["tools"] = serde_json::Value::Array(tools);
+            payload["tool_choice"] = serde_json::json!("auto");
+        }
+        let val = self.post_chat_json_with_fallback(payload).await?;
+        let msg = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .cloned()
+            .unwrap_or_default();
+        let content = msg
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(crate::llm::strip_think_tags)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let mut tool_calls = Vec::new();
+        if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in arr {
+                let id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args_val = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let arguments = match args_val {
+                    serde_json::Value::String(s) => {
+                        serde_json::from_str(&s).unwrap_or_else(|_| serde_json::json!({}))
+                    }
+                    other => other,
+                };
+                if !name.is_empty() {
+                    tool_calls.push(ToolCall {
+                        id: if id.is_empty() {
+                            uuid::Uuid::new_v4().to_string()
+                        } else {
+                            id
+                        },
+                        name,
+                        arguments,
+                    });
+                }
+            }
+        }
+        Ok(ToolChatResponse {
+            content,
+            tool_calls,
+        })
     }
 
     async fn single_with_format(
@@ -160,33 +367,24 @@ impl OpenAIClient {
         temperature: Option<f32>,
         json_mode: bool,
     ) -> Result<(String, Usage)> {
-        let req = ChatReq {
-            model: &self.model,
-            messages: vec![
-                ChatMsg { role: "system", content: system },
-                ChatMsg { role: "user", content: user },
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
             ],
-            max_tokens,
-            temperature,
-            stream: None,
-            response_format: if json_mode {
-                Some(serde_json::json!({ "type": "json_object" }))
-            } else {
-                None
-            },
-        };
-        let resp = self
-            .auth(self.http.post(self.endpoint()))
-            .json(&req)
-            .send()
-            .await
-            .context("openai: send")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("openai http {status}: {body}"));
+        });
+        if let Some(mt) = max_tokens {
+            payload["max_tokens"] = serde_json::json!(mt);
         }
-        let body: ChatResp = resp.json().await.context("openai: decode")?;
+        if let Some(t) = temperature {
+            payload["temperature"] = serde_json::json!(t);
+        }
+        if json_mode {
+            payload["response_format"] = serde_json::json!({ "type": "json_object" });
+        }
+        let val = self.post_chat_json_with_fallback(payload).await?;
+        let body: ChatResp = serde_json::from_value(val).context("openai: decode ChatResp")?;
         let raw = body
             .choices
             .into_iter()

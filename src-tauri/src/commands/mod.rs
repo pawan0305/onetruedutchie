@@ -1,5 +1,6 @@
 //! Modular Tauri command & orchestrator layer (refactored from v1.3's 3,698-line monolith).
 
+pub mod agent;
 pub mod ai;
 pub mod meetings;
 pub mod orchestrator;
@@ -85,6 +86,7 @@ pub fn set_audio_only_internal(audio_only: bool, state: &Arc<AppState>) -> bool 
     audio_only
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_live_update(
     state: &Arc<AppState>,
     translate: Option<bool>,
@@ -96,6 +98,9 @@ pub(crate) fn send_live_update(
     allowed_languages: Option<Vec<String>>,
     attendee_names: Option<Vec<String>>,
     glossary_terms: Option<Vec<String>>,
+    auto_repair: Option<bool>,
+    context_terms: Option<Vec<String>>,
+    repair_denylist: Option<Vec<(String, String)>>,
 ) {
     if let Some(h) = state.current() {
         if let Some(tx) = &h.control_tx {
@@ -109,6 +114,9 @@ pub(crate) fn send_live_update(
                 allowed_languages,
                 attendee_names,
                 glossary_terms,
+                auto_repair,
+                context_terms,
+                repair_denylist,
             });
         }
     }

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "../lib/tauri";
+import { api, on } from "../lib/tauri";
 import {
   computeMeetingDurationMs,
   formatClock,
@@ -9,6 +9,8 @@ import {
 } from "../lib/format";
 import { MarkdownText, toggleMarkdownTaskLine } from "../lib/markdown";
 import type {
+  AgentAskResult,
+  AgentTraceStep,
   Meeting,
   MeetingAudioInfo,
   MeetingBeat,
@@ -22,6 +24,7 @@ import type {
 } from "../lib/types";
 import { TranscriptPane } from "./TranscriptPane";
 import { NotesPane } from "./NotesPane";
+import { AgentTracePill } from "./AgentTracePill";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -34,6 +37,7 @@ import {
   PlayIcon,
   RefreshIcon,
   SendIcon,
+  ShieldIcon,
   SparkleIcon,
   UsersIcon,
 } from "./Icons";
@@ -41,6 +45,7 @@ import {
 interface Props {
   meeting: Meeting;
   showEnglish: boolean;
+  externalAgentActive?: boolean;
   sourceLabel: string;
   targetLabel: string;
   knownSpeakers: SpeakerProfile[];
@@ -85,6 +90,7 @@ const RECIPES: { id: SummaryTemplateId; label: string; desc: string }[] = [
 export const PostCallView = memo(function PostCallView({
   meeting,
   showEnglish,
+  externalAgentActive = false,
   sourceLabel,
   targetLabel,
   knownSpeakers,
@@ -130,8 +136,15 @@ export const PostCallView = memo(function PostCallView({
   const [editingTitle, setEditingTitle] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [noMcp, setNoMcp] = useState(Boolean(meeting.no_mcp));
+  const [keepLocal, setKeepLocal] = useState(
+    Boolean(meeting.no_external_llm && meeting.no_external_context),
+  );
   const [askInput, setAskInput] = useState("");
   const [asking, setAsking] = useState(false);
+  const [liveTrace, setLiveTrace] = useState<AgentTraceStep[]>([]);
+  const [agentTurns, setAgentTurns] = useState<
+    { question: string; res: AgentAskResult }[]
+  >([]);
   const [playingOffsetMs, setPlayingOffsetMs] = useState<number | null>(null);
   const [localHighlight, setLocalHighlight] = useState<{ id: string; tick: number } | null>(null);
 
@@ -145,6 +158,9 @@ export const PostCallView = memo(function PostCallView({
     let cancelled = false;
     setEditingTitle(null);
     setNoMcp(Boolean(meeting.no_mcp));
+    setKeepLocal(Boolean(meeting.no_external_llm && meeting.no_external_context));
+    setAgentTurns([]);
+    setLiveTrace([]);
     setActiveTemplate(
       (meeting.summary_template as SummaryTemplateId) || "executive",
     );
@@ -325,15 +341,51 @@ export const PostCallView = memo(function PostCallView({
     }
   };
 
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    on("agent:trace", (step) => {
+      if (cancelled) return;
+      setLiveTrace((prev) => {
+        const idx = prev.findIndex((p) => p.run_id === step.run_id && p.step === step.step);
+        if (idx >= 0) {
+          const next = prev.slice();
+          next[idx] = step;
+          return next;
+        }
+        return [...prev.slice(-7), step];
+      });
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   const submitAsk = async () => {
     const q = askInput.trim();
     if (!q || asking) return;
     setAsking(true);
+    setLiveTrace([]);
     setAskInput("");
     try {
-      await onAsk(q);
+      const res = await api.agentAsk({
+        question: q,
+        mode: "ask",
+        meetingId: meeting.id,
+      });
+      setAgentTurns((prev) => [...prev, { question: q, res }]);
     } catch {
-      /* parent surfaces error */
+      try {
+        await onAsk(q);
+      } catch {
+        /* parent surfaces error */
+      }
     } finally {
       setAsking(false);
     }
@@ -437,6 +489,15 @@ export const PostCallView = memo(function PostCallView({
               <span className="doc-state-pill done">
                 <CheckIcon size={11} />
                 <span>Refined</span>
+              </span>
+            )}
+            {externalAgentActive && !keepLocal && (
+              <span
+                className="gov-micro-badge"
+                title="Summaries & Ask route text to your configured external endpoint."
+              >
+                <ShieldIcon size={10} />
+                <span>External AI</span>
               </span>
             )}
           </div>
@@ -606,11 +667,41 @@ export const PostCallView = memo(function PostCallView({
                     type="button"
                     className="menu-item"
                     onClick={async () => {
+                      const next = !keepLocal;
+                      setKeepLocal(next);
+                      setExportOpen(false);
+                      try {
+                        await api.setMeetingPrivacyFlags({
+                          id: meeting.id,
+                          noExternalLlm: next,
+                          noExternalContext: next,
+                        });
+                        onToast(
+                          next
+                            ? "100% local — external AI & context disabled"
+                            : "External AI & context allowed",
+                        );
+                      } catch (err) {
+                        setKeepLocal(!next);
+                        onError(`privacy flag: ${err}`);
+                      }
+                    }}
+                  >
+                    <span>Keep 100% local (no external AI)</span>
+                    {keepLocal && <CheckIcon size={12} className="menu-check" />}
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={async () => {
                       const next = !noMcp;
                       setNoMcp(next);
                       setExportOpen(false);
                       try {
-                        await api.setMeetingNoMcp(meeting.id, next);
+                        await api.setMeetingPrivacyFlags({
+                          id: meeting.id,
+                          noMcp: next,
+                        });
                         onToast(next ? "Hidden from MCP clients" : "Visible to MCP clients");
                       } catch (err) {
                         setNoMcp(!next);
@@ -926,9 +1017,9 @@ export const PostCallView = memo(function PostCallView({
           {inspectorTab === "ask" && (
             <div className="rail-rescue-body">
               <div className="rescue-thread scroll">
-                {meeting.chat.length === 0 && (
+                {meeting.chat.length === 0 && agentTurns.length === 0 && !asking && (
                   <div className="rescue-empty">
-                    Ask anything about this meeting&apos;s decisions, quotes, or details.
+                    Ask anything across this meeting and your connected context.
                   </div>
                 )}
                 {meeting.chat.map((m, i) => (
@@ -940,8 +1031,24 @@ export const PostCallView = memo(function PostCallView({
                     )}
                   </div>
                 ))}
+                {agentTurns.map((t, i) => (
+                  <div key={`ag-${i}`} className="agent-turn-pair">
+                    <div className="rescue-msg user">{t.question}</div>
+                    <div className="rescue-msg assistant">
+                      <AgentTracePill
+                        trace={t.res.trace}
+                        citations={t.res.citations}
+                        latencyMs={t.res.latency_ms}
+                        onJumpSegment={jumpToSegment}
+                      />
+                      <MarkdownText text={t.res.answer} />
+                    </div>
+                  </div>
+                ))}
                 {asking && (
-                  <div className="rescue-msg assistant thinking">Thinking…</div>
+                  <div className="rescue-msg assistant thinking">
+                    <AgentTracePill trace={liveTrace} running />
+                  </div>
                 )}
               </div>
               <form

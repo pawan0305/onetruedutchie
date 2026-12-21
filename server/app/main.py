@@ -34,6 +34,7 @@ from .gpu_manager import ManagedLlamaServer
 from .llm_router import LlmBusyError, LlmPriorityRouter
 from .pipeline import SessionConfig, StreamingPipeline
 from .polish import PolishCancelledError, PolishCoordinator
+from .repair import LiveTranscriptRepairer
 from .smart_turn import SmartTurnV3
 from .speakers import SpeakerEmbedder, SpeakerStore, reidentify_session, select_inlier_embeddings
 from .stt import SttEngine
@@ -76,6 +77,7 @@ class ServerRuntime:
             get_gpu_layers=lambda: self.whisper.active_preset.llm_gpu_layers,
         )
         self.router = LlmPriorityRouter(cfg, self.llama)
+        self.repairer = LiveTranscriptRepairer(cfg, self.router)
         self.translator = LocalTranslator(cfg, self.llama, router=self.router)
         self.polish = PolishCoordinator(
             cfg=cfg,
@@ -192,7 +194,7 @@ async def lifespan(_app: FastAPI):
         await runtime.router.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="2.1.0", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -261,7 +263,7 @@ async def health():
     gpu_state = "active" if (stt_loaded or llm_loaded) else "sleeping"
     return {
         "ok": True,
-        "version": "2.0.0",
+        "version": "2.1.0",
         "gpu_state": gpu_state,
         "stt_loaded": stt_loaded,
         "stt_loading": stt_loading,
@@ -687,6 +689,19 @@ class LiveRescueReq(BaseModel):
     glossary_terms: List[str] = []
 
 
+class LiveRepairReq(BaseModel):
+    session_id: Optional[str] = None
+    raw_text: str
+    words: List[dict] = []
+    avg_logprob: Optional[float] = None
+    confidence_source: Optional[str] = None
+    flagged_spans: List[str] = []
+    context_terms: List[str] = []
+    glossary_terms: List[str] = []
+    prev_lines: List[str] = []
+    denylist: List[dict] = []
+
+
 class EmbedReq(BaseModel):
     texts: List[str]
     model: Optional[str] = None
@@ -727,6 +742,28 @@ async def live_rescue(req: LiveRescueReq):
     except Exception as exc:
         logger.warning("Live rescue failed: %s", exc)
         raise HTTPException(status_code=502, detail=f"Live rescue error: {exc}")
+
+
+@app.post("/v1/live/repair", dependencies=[Depends(require_auth)])
+async def live_repair(req: LiveRepairReq):
+    """P1 confidence-gated exact-span live transcript repair (zero hallucination validator)."""
+    assert runtime is not None
+    try:
+        return await runtime.repairer.repair_segment(
+            raw_text=req.raw_text,
+            words=req.words,
+            avg_logprob=req.avg_logprob,
+            confidence_source=req.confidence_source,
+            flagged_spans=req.flagged_spans,
+            context_terms=req.context_terms,
+            glossary_terms=req.glossary_terms,
+            prev_lines=req.prev_lines,
+            denylist=req.denylist,
+            use_llm=True,
+        )
+    except Exception as exc:
+        logger.warning("Live repair failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"Live repair error: {exc}")
 
 
 @app.post("/v1/embed", dependencies=[Depends(require_auth)])
@@ -949,6 +986,9 @@ async def ws_transcribe(ws: WebSocket):
                 allowed_languages=allowed_languages,
                 attendee_names=list(msg.get("attendee_names") or []),
                 glossary_terms=list(msg.get("glossary_terms") or []),
+                context_terms=list(msg.get("context_terms") or []),
+                auto_repair=bool(msg.get("auto_repair", True)),
+                repair_denylist=[x for x in (msg.get("repair_denylist") or []) if isinstance(x, dict)],
                 stt_model=str(req_model).strip() if req_model else None,
             )
         elif "bytes" in first and first["bytes"]:
@@ -977,6 +1017,7 @@ async def ws_transcribe(ws: WebSocket):
             translator=runtime.translator,
             send_json=send_json,
             smart_turn=runtime.smart_turn,
+            repairer=runtime.repairer,
         )
         runtime.active_sessions[session_id] = pipeline
 

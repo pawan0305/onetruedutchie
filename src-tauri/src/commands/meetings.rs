@@ -100,16 +100,29 @@ pub async fn start_meeting_internal(
         last_pulse: Arc::new(parking_lot::RwLock::new(None)),
         silence_countdown_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         silence_extend_notify: Arc::new(Notify::new()),
+        context_terms: Arc::new(parking_lot::RwLock::new(Vec::new())),
+        repair_denylist: Arc::new(parking_lot::RwLock::new(Vec::new())),
     });
 
     // Save initial meeting row immediately so slides/FKs always find it.
     let db = Arc::clone(&state.db);
     let m_init = meeting.clone();
+    let meeting_id_for_pack = meeting.id;
     let _ = tokio::task::spawn_blocking(move || db.save_meeting(&m_init)).await;
 
     state.set_current(handle.clone());
     tray::sync_tray(&state.app_handle);
     state.emit_live("meeting:started", meeting.clone());
+
+    // Build Pre-Call Context Pack asynchronously so startup stays instant.
+    let state_for_pack = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::agent::context_pack::build_context_pack(
+            &state_for_pack,
+            Some(meeting_id_for_pack),
+        )
+        .await;
+    });
 
     if stt_provider == "server" {
         let stt_preset = settings::read_stt_model();
@@ -577,6 +590,9 @@ pub async fn edit_segment_text(
             None,
             None,
             Some(updated_keywords),
+            None,
+            None,
+            None,
             None,
             None,
             None,

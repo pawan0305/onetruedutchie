@@ -12,6 +12,7 @@ a meeting, switches presets, or the idle watchdog fires, terminating the worker 
 from __future__ import annotations
 
 import logging
+import math
 import multiprocessing as mp
 import re
 import threading
@@ -128,6 +129,8 @@ class TranscriptionResult:
     language_probability: float
     words: List[WordTiming] = field(default_factory=list)
     elapsed_ms: int = 0
+    avg_logprob: Optional[float] = None
+    confidence_source: str = "segment_only"
 
 
 def _build_prompt(keywords: List[str], prev_context: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -147,32 +150,49 @@ def _tokens_to_words(
     tokens: List[str],
     timestamps: List[float],
     audio_dur_s: float,
+    logprobs: Optional[List[float]] = None,
 ) -> List[Tuple[str, float, float, float]]:
-    """Merge SentencePiece/BPE subword tokens + start timestamps into word-level timings."""
+    """Merge SentencePiece/BPE subword tokens + start timestamps + real logprobs into word timings.
+
+    Uses `min(exp(tok_logprob))` across each word's subwords so a single mangled syllable inside
+    a proper noun or acronym immediately surfaces as low confidence.
+    """
     if not tokens or not timestamps or len(tokens) != len(timestamps):
         return []
+    has_lp = logprobs is not None and len(logprobs) == len(tokens)
     words: List[Tuple[str, float, float, float]] = []
     cur_text = ""
     cur_start = float(timestamps[0])
-    for tok, ts in zip(tokens, timestamps):
+    cur_probs: List[float] = []
+
+    def _word_prob() -> float:
+        if not has_lp or not cur_probs:
+            return 0.95
+        return round(max(0.0, min(1.0, min(cur_probs))), 3)
+
+    for idx, (tok, ts) in enumerate(zip(tokens, timestamps)):
         piece = str(tok).replace("▁", " ")
         t_val = float(ts)
+        tok_p = math.exp(max(-15.0, float(logprobs[idx]))) if has_lp and logprobs is not None else 0.95
         if not piece:
             continue
         starts_word = piece.startswith(" ")
         if starts_word and cur_text:
             end_t = max(cur_start + 0.04, t_val)
-            words.append((cur_text, cur_start, end_t, 0.95))
+            words.append((cur_text, cur_start, end_t, _word_prob()))
             cur_text = piece
             cur_start = t_val
+            cur_probs = [tok_p]
         elif not cur_text:
             cur_text = piece
             cur_start = t_val
+            cur_probs = [tok_p]
         else:
             cur_text += piece
+            cur_probs.append(tok_p)
     if cur_text:
         end_t = max(cur_start + 0.05, min(audio_dur_s, cur_start + 0.35))
-        words.append((cur_text, cur_start, end_t, 0.95))
+        words.append((cur_text, cur_start, end_t, _word_prob()))
     return words
 
 
@@ -535,6 +555,7 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                 )
                 texts = []
                 words = []
+                logprobs_acc = []
                 for seg in segments_iter:
                     # Silero VAD v5 already verified speech; only discard high-confidence silence
                     # so fast/quiet/accented speech is never silently dropped.
@@ -546,13 +567,16 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                     if not t or is_hallucination(t):
                         continue
                     texts.append(t)
+                    logprobs_acc.append(float(seg.avg_logprob))
                     if need_wt and seg.words:
                         for w in seg.words:
-                            words.append((w.word, float(w.start), float(w.end), float(w.probability)))
+                            words.append((w.word, float(w.start), float(w.end), round(float(w.probability), 3)))
                 full = " ".join(texts).strip()
                 if is_hallucination(full):
                     full = ""
                     words = []
+                avg_lp = round(sum(logprobs_acc) / len(logprobs_acc), 4) if logprobs_acc else None
+                conf_src = "whisper_dtw" if (need_wt and words) else "segment_only"
                 out_lang = info.language or (lang or (allowed_langs[0] if allowed_langs else "nl"))
                 if lang is None and allowed_langs and out_lang not in allowed_langs:
                     out_lang = allowed_langs[0]
@@ -563,6 +587,8 @@ def _whisper_worker_loop(conn, spec: dict) -> None:
                         "language": out_lang,
                         "language_probability": float(info.language_probability or 0.0),
                         "words": words,
+                        "avg_logprob": avg_lp,
+                        "confidence_source": conf_src,
                         "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
                     }
                 )
@@ -643,15 +669,26 @@ def _onnx_asr_worker_loop(conn, spec: dict) -> None:
             need_wt = bool(req.get("need_word_timestamps", False)) and cmd != "interim"
 
             words: List[Tuple[str, float, float, float]] = []
+            avg_lp: Optional[float] = None
+            conf_src = "segment_only"
             if need_wt:
-                res = model_ts.recognize(audio, sample_rate=16000)
+                # Version-safe request for real TDT token logprobs in onnx-asr (>=0.7+).
+                try:
+                    res = model_ts.recognize(audio, sample_rate=16000, need_logprobs=True)
+                except TypeError:
+                    res = model_ts.recognize(audio, sample_rate=16000)
                 if isinstance(res, str):
                     full = res.strip()
                 else:
                     full = str(getattr(res, "text", "") or "").strip()
                     toks = list(getattr(res, "tokens", None) or [])
                     ts_list = list(getattr(res, "timestamps", None) or [])
-                    words = _tokens_to_words(toks, ts_list, audio_dur_s)
+                    raw_lp = getattr(res, "logprobs", None)
+                    lp_list = [float(x) for x in raw_lp] if raw_lp is not None and len(raw_lp) == len(toks) else None
+                    words = _tokens_to_words(toks, ts_list, audio_dur_s, logprobs=lp_list)
+                    if lp_list:
+                        avg_lp = round(sum(lp_list) / len(lp_list), 4)
+                        conf_src = "tdt_logprob"
             else:
                 res = model.recognize(audio, sample_rate=16000)
                 full = res.strip() if isinstance(res, str) else str(getattr(res, "text", "") or "").strip()
@@ -659,6 +696,7 @@ def _onnx_asr_worker_loop(conn, spec: dict) -> None:
             if is_hallucination(full):
                 full = ""
                 words = []
+                avg_lp = None
 
             det_lang, det_prob = _detect_text_language(
                 detector, full, req_lang, prev_lang, allowed_langs
@@ -670,6 +708,8 @@ def _onnx_asr_worker_loop(conn, spec: dict) -> None:
                     "language": det_lang,
                     "language_probability": float(det_prob),
                     "words": words,
+                    "avg_logprob": avg_lp,
+                    "confidence_source": conf_src,
                     "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
                 }
             )
@@ -994,6 +1034,8 @@ class SttEngine:
             language_probability=resp["language_probability"],
             words=words,
             elapsed_ms=resp["elapsed_ms"],
+            avg_logprob=resp.get("avg_logprob"),
+            confidence_source=str(resp.get("confidence_source") or "segment_only"),
         )
 
     def transcribe_interim(

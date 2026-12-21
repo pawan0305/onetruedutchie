@@ -23,12 +23,43 @@ use uuid::Uuid;
 
 use crate::embeddings;
 use crate::state::{
-    ChatMessage, DossierMeetingRef, Meeting, MeetingBeat, MeetingCost, MeetingSlide, Segment,
-    SpeakerDossier, SummaryRecord, UnknownSpeakerCluster,
+    AiCorrection, AgentCitation, ChatMessage, ContextFolderInfo, ContextPack, DossierMeetingRef,
+    Meeting, MeetingBeat, MeetingCost, MeetingSlide, Segment, SpeakerDossier, SummaryRecord,
+    UnknownSpeakerCluster, WordConfidence,
 };
 use crate::storage::{MeetingSearchHit, MeetingSummaryRow};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
+
+#[derive(Debug, Clone)]
+pub struct ContextDocRecord {
+    pub doc_id: String,
+    pub folder_path: String,
+    pub file_path: String,
+    pub title: String,
+    pub content: String,
+    pub mtime_unix: i64,
+    pub indexed_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextDocChunkRow {
+    pub chunk_id: String,
+    pub doc_id: String,
+    pub folder_path: String,
+    pub model: String,
+    pub text: String,
+    pub vec: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextDocHit {
+    pub doc_id: String,
+    pub file_path: String,
+    pub title: String,
+    pub snippet: String,
+    pub score: f32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolishQueueItem {
@@ -259,6 +290,287 @@ impl Database {
             return Err(anyhow!("meeting not found"));
         }
         Ok(no_mcp)
+    }
+
+    pub fn set_privacy_flags(
+        &self,
+        id: Uuid,
+        no_external_llm: Option<bool>,
+        no_external_context: Option<bool>,
+        no_mcp: Option<bool>,
+    ) -> Result<(bool, bool, bool)> {
+        let mid = id.to_string();
+        let conn = self.writer.lock();
+        let (mut llm, mut ctx, mut mcp): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT no_external_llm, no_external_context, no_mcp FROM meetings WHERE id = ?1",
+                [&mid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .with_context(|| format!("meeting {id} not found"))?;
+        if let Some(v) = no_external_llm {
+            llm = if v { 1 } else { 0 };
+        }
+        if let Some(v) = no_external_context {
+            ctx = if v { 1 } else { 0 };
+        }
+        if let Some(v) = no_mcp {
+            mcp = if v { 1 } else { 0 };
+        }
+        conn.execute(
+            "UPDATE meetings SET no_external_llm = ?1, no_external_context = ?2, no_mcp = ?3 WHERE id = ?4",
+            params![llm, ctx, mcp, mid],
+        )?;
+        Ok((llm != 0, ctx != 0, mcp != 0))
+    }
+
+    // ------- v2.1 context packs & local context docs -------
+
+    pub fn save_context_pack(&self, pack: &ContextPack) -> Result<()> {
+        let mid = pack.meeting_id.to_string();
+        let terms_json = serde_json::to_string(&pack.terms).unwrap_or_else(|_| "[]".into());
+        let people_json = serde_json::to_string(&pack.people).unwrap_or_else(|_| "[]".into());
+        let sources_json = serde_json::to_string(&pack.sources).unwrap_or_else(|_| "[]".into());
+        let conn = self.writer.lock();
+        conn.execute(
+            "INSERT INTO context_packs (meeting_id, terms_json, people_json, brief_md, sources_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(meeting_id) DO UPDATE SET
+               terms_json = excluded.terms_json,
+               people_json = excluded.people_json,
+               brief_md = excluded.brief_md,
+               sources_json = excluded.sources_json,
+               created_at = excluded.created_at",
+            params![
+                mid,
+                terms_json,
+                people_json,
+                pack.brief_md,
+                sources_json,
+                pack.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_context_pack(&self, meeting_id: Uuid) -> Result<Option<ContextPack>> {
+        let conn = self.open_read_only()?;
+        let row = conn
+            .query_row(
+                "SELECT terms_json, people_json, brief_md, sources_json, created_at
+                 FROM context_packs WHERE meeting_id = ?1",
+                [meeting_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(terms_j, people_j, brief_md, sources_j, created_s)| ContextPack {
+            meeting_id,
+            terms: serde_json::from_str(&terms_j).unwrap_or_default(),
+            people: serde_json::from_str(&people_j).unwrap_or_default(),
+            brief_md,
+            sources: serde_json::from_str::<Vec<AgentCitation>>(&sources_j).unwrap_or_default(),
+            created_at: parse_dt(&created_s),
+        }))
+    }
+
+    pub fn replace_folder_docs(
+        &self,
+        folder_path: &str,
+        docs: &[ContextDocRecord],
+        chunks: &[ContextDocChunkRow],
+    ) -> Result<(usize, usize)> {
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction().context("begin replace_folder_docs tx")?;
+        tx.execute("DELETE FROM context_docs_fts WHERE folder_path = ?1", [folder_path])?;
+        tx.execute("DELETE FROM context_doc_embeddings WHERE folder_path = ?1", [folder_path])?;
+        tx.execute("DELETE FROM context_docs WHERE folder_path = ?1", [folder_path])?;
+
+        {
+            let mut ins_doc = tx.prepare_cached(
+                "INSERT INTO context_docs (doc_id, folder_path, file_path, title, content, mtime_unix, indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut ins_fts = tx.prepare_cached(
+                "INSERT INTO context_docs_fts (doc_id, folder_path, title, content)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for d in docs {
+                ins_doc.execute(params![
+                    d.doc_id,
+                    d.folder_path,
+                    d.file_path,
+                    d.title,
+                    d.content,
+                    d.mtime_unix,
+                    d.indexed_at,
+                ])?;
+                ins_fts.execute(params![d.doc_id, d.folder_path, d.title, d.content])?;
+            }
+        }
+        {
+            let mut ins_emb = tx.prepare_cached(
+                "INSERT INTO context_doc_embeddings (chunk_id, doc_id, folder_path, model, dim, text, vec_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for c in chunks {
+                let blob = embeddings::encode_f32_blob(&c.vec);
+                ins_emb.execute(params![
+                    c.chunk_id,
+                    c.doc_id,
+                    c.folder_path,
+                    c.model,
+                    c.vec.len() as i64,
+                    c.text,
+                    blob,
+                ])?;
+            }
+        }
+        tx.commit().context("commit replace_folder_docs tx")?;
+        Ok((docs.len(), chunks.len()))
+    }
+
+    pub fn remove_folder_docs(&self, folder_path: &str) -> Result<()> {
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM context_docs_fts WHERE folder_path = ?1", [folder_path])?;
+        tx.execute("DELETE FROM context_doc_embeddings WHERE folder_path = ?1", [folder_path])?;
+        tx.execute("DELETE FROM context_docs WHERE folder_path = ?1", [folder_path])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn context_folder_stats(&self, folders: &[String]) -> Result<Vec<ContextFolderInfo>> {
+        let conn = self.open_read_only()?;
+        let mut out = Vec::with_capacity(folders.len());
+        for path in folders {
+            let (doc_count, last_indexed_at): (i64, Option<String>) = conn
+                .query_row(
+                    "SELECT COUNT(*), MAX(indexed_at) FROM context_docs WHERE folder_path = ?1",
+                    [path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, None));
+            let chunk_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM context_doc_embeddings WHERE folder_path = ?1",
+                    [path],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            out.push(ContextFolderInfo {
+                path: path.clone(),
+                doc_count: doc_count as usize,
+                chunk_count: chunk_count as usize,
+                last_indexed_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn search_context_docs(&self, query: &str, limit: usize) -> Result<Vec<ContextDocHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        let max_hits = limit.clamp(1, 30);
+        let conn = self.open_read_only()?;
+        let mut hit_map: HashMap<String, ContextDocHit> = HashMap::new();
+        let mut score_map: HashMap<String, f32> = HashMap::new();
+        let q_lower = q.to_lowercase();
+
+        // 1. FTS5 BM25
+        let fts_q = build_fts_query(q);
+        if !fts_q.is_empty() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT f.doc_id, d.file_path, d.title, d.content, bm25(context_docs_fts) AS rank
+                 FROM context_docs_fts f
+                 JOIN context_docs d ON d.doc_id = f.doc_id
+                 WHERE context_docs_fts MATCH ?1
+                 ORDER BY rank ASC
+                 LIMIT 40",
+            ) {
+                if let Ok(rows) = stmt.query_map([&fts_q], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for (idx, row) in rows.flatten().enumerate() {
+                        let (doc_id, file_path, title, content) = row;
+                        let rrf = 1.0 / (60.0 + idx as f32 + 1.0);
+                        *score_map.entry(doc_id.clone()).or_insert(0.0) += rrf * 1.4;
+                        hit_map.entry(doc_id.clone()).or_insert_with(|| ContextDocHit {
+                            doc_id,
+                            file_path,
+                            title,
+                            snippet: truncate_snippet(&content, &q_lower, 220),
+                            score: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Local embedding cosine scan
+        let q_vec = embeddings::embed_local(q);
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT e.doc_id, d.file_path, d.title, e.text, e.vec_blob
+             FROM context_doc_embeddings e
+             JOIN context_docs d ON d.doc_id = e.doc_id
+             WHERE e.model = ?1",
+        ) {
+            let mut scored: Vec<(f32, String, String, String, String)> = Vec::new();
+            if let Ok(rows) = stmt.query_map([embeddings::LOCAL_MODEL_ID], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (doc_id, file_path, title, text, blob) = row;
+                    let sim = embeddings::dot_blob_query(&blob, &q_vec);
+                    if sim >= 0.2 {
+                        scored.push((sim, doc_id, file_path, title, text));
+                    }
+                }
+            }
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (rank, (sim, doc_id, file_path, title, text)) in scored.into_iter().take(25).enumerate() {
+                let rrf = 1.0 / (60.0 + rank as f32 + 1.0);
+                *score_map.entry(doc_id.clone()).or_insert(0.0) += rrf + sim * 0.01;
+                hit_map.entry(doc_id.clone()).or_insert_with(|| ContextDocHit {
+                    doc_id,
+                    file_path,
+                    title,
+                    snippet: truncate_snippet(&text, &q_lower, 220),
+                    score: sim,
+                });
+            }
+        }
+
+        let mut hits: Vec<ContextDocHit> = hit_map
+            .into_values()
+            .map(|mut h| {
+                h.score = *score_map.get(&h.doc_id).unwrap_or(&h.score);
+                h
+            })
+            .collect();
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(max_hits);
+        Ok(hits)
     }
 
     pub fn set_audio_metadata(
@@ -815,9 +1127,85 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             text,
             tokenize='unicode61 remove_diacritics 2'
         );
+
+        CREATE TABLE IF NOT EXISTS context_packs (
+            meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+            terms_json TEXT NOT NULL DEFAULT '[]',
+            people_json TEXT NOT NULL DEFAULT '[]',
+            brief_md TEXT NOT NULL DEFAULT '',
+            sources_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS context_docs (
+            doc_id TEXT PRIMARY KEY,
+            folder_path TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            mtime_unix INTEGER NOT NULL,
+            indexed_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_context_docs_folder ON context_docs(folder_path);
+
+        CREATE TABLE IF NOT EXISTS context_doc_embeddings (
+            chunk_id TEXT PRIMARY KEY,
+            doc_id TEXT NOT NULL REFERENCES context_docs(doc_id) ON DELETE CASCADE,
+            folder_path TEXT NOT NULL,
+            model TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            vec_blob BLOB NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_context_doc_emb_folder ON context_doc_embeddings(folder_path);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS context_docs_fts USING fts5(
+            doc_id UNINDEXED,
+            folder_path UNINDEXED,
+            title,
+            content,
+            tokenize='unicode61 remove_diacritics 2'
+        );
         ",
     )?;
+    migrate_v2_to_v3(conn)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    if !table_has_column(conn, table, column)? {
+        let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {decl}");
+        conn.execute_batch(&sql)
+            .with_context(|| format!("alter {table} add {column}"))?;
+    }
+    Ok(())
+}
+
+/// Idempotent additive schema upgrade from v2 -> v3 (never drops or rewrites existing data).
+fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "segments", "raw_dutch", "TEXT")?;
+    add_column_if_missing(conn, "segments", "raw_english", "TEXT")?;
+    add_column_if_missing(conn, "segments", "words_json", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column_if_missing(conn, "segments", "avg_logprob", "REAL")?;
+    add_column_if_missing(conn, "segments", "confidence_source", "TEXT")?;
+    add_column_if_missing(conn, "segments", "ai_corrections_json", "TEXT NOT NULL DEFAULT '[]'")?;
+
+    add_column_if_missing(conn, "meetings", "no_external_llm", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "meetings", "no_external_context", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(())
 }
 
@@ -846,10 +1234,11 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
         "INSERT INTO meetings (
             id, title, started_at, ended_at, summary, summary_updated_at, summary_template,
             title_edited, notes, tags_json, speaker_names_json, chat_json, cost_json,
-            no_mcp, has_audio, has_slides, audio_duration_ms, polish_state,
+            no_mcp, no_external_llm, no_external_context,
+            has_audio, has_slides, audio_duration_ms, polish_state,
             calendar_event_id, attendees_json, segment_count, has_bookmarks,
             speakers_json, languages_json
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
         ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             started_at = excluded.started_at,
@@ -864,6 +1253,8 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
             chat_json = excluded.chat_json,
             cost_json = excluded.cost_json,
             no_mcp = excluded.no_mcp,
+            no_external_llm = excluded.no_external_llm,
+            no_external_context = excluded.no_external_context,
             has_audio = excluded.has_audio,
             has_slides = MAX(meetings.has_slides, excluded.has_slides),
             audio_duration_ms = COALESCE(excluded.audio_duration_ms, meetings.audio_duration_ms),
@@ -889,6 +1280,8 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
             chat_json,
             cost_json,
             if m.no_mcp { 1 } else { 0 },
+            if m.no_external_llm { 1 } else { 0 },
+            if m.no_external_context { 1 } else { 0 },
             if m.has_audio { 1 } else { 0 },
             if has_slides_existing > 0 { 1 } else { 0 },
             m.audio_duration_ms,
@@ -910,8 +1303,9 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 id, meeting_id, seq, started_at, dutch, english, speaker, speaker_id,
                 speaker_profile_id, speaker_cluster_id, speaker_color, speaker_confidence,
                 channel, language, is_self, bookmarked, user_edited, manual_speaker_lock,
-                offset_ms, revision, is_final
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                offset_ms, revision, raw_dutch, raw_english, words_json, avg_logprob,
+                confidence_source, ai_corrections_json, is_final
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
             ON CONFLICT(id) DO UPDATE SET
                 meeting_id = excluded.meeting_id,
                 seq = excluded.seq,
@@ -930,6 +1324,12 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 manual_speaker_lock = excluded.manual_speaker_lock,
                 offset_ms = excluded.offset_ms,
                 revision = excluded.revision,
+                raw_dutch = COALESCE(segments.raw_dutch, excluded.raw_dutch),
+                raw_english = COALESCE(segments.raw_english, excluded.raw_english),
+                words_json = excluded.words_json,
+                avg_logprob = excluded.avg_logprob,
+                confidence_source = excluded.confidence_source,
+                ai_corrections_json = excluded.ai_corrections_json,
                 is_final = excluded.is_final",
         )?;
         let mut ins_draft = tx.prepare_cached(
@@ -945,6 +1345,9 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 .offset_ms
                 .or_else(|| Some((seg.started_at - m.started_at).num_milliseconds().max(0)));
             let rev = seg.revision.as_deref().unwrap_or("draft");
+            let words_json = serde_json::to_string(&seg.words).unwrap_or_else(|_| "[]".into());
+            let corrections_json =
+                serde_json::to_string(&seg.ai_corrections).unwrap_or_else(|_| "[]".into());
             ins_seg.execute(params![
                 sid,
                 mid,
@@ -966,6 +1369,12 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 if seg.manual_speaker_lock { 1 } else { 0 },
                 offset_ms,
                 rev,
+                seg.raw_dutch,
+                seg.raw_english,
+                words_json,
+                seg.avg_logprob.map(|v| v as f64),
+                seg.confidence_source,
+                corrections_json,
                 if seg.is_final { 1 } else { 0 },
             ])?;
             if is_legacy_import || rev == "draft" {
@@ -1111,7 +1520,8 @@ pub fn load_meeting_from_conn(conn: &Connection, id: Uuid) -> Result<Meeting> {
         .query_row(
             "SELECT id, title, started_at, ended_at, summary, summary_updated_at, summary_template,
                     title_edited, notes, tags_json, speaker_names_json, chat_json, cost_json,
-                    no_mcp, has_audio, audio_duration_ms, polish_state, calendar_event_id, attendees_json
+                    no_mcp, no_external_llm, no_external_context,
+                    has_audio, audio_duration_ms, polish_state, calendar_event_id, attendees_json
              FROM meetings WHERE id = ?1",
             [&mid],
             |r| {
@@ -1123,7 +1533,7 @@ pub fn load_meeting_from_conn(conn: &Connection, id: Uuid) -> Result<Meeting> {
                 let spk_j: String = r.get(10)?;
                 let chat_j: String = r.get(11)?;
                 let cost_j: String = r.get(12)?;
-                let att_j: String = r.get(18)?;
+                let att_j: String = r.get(20)?;
                 Ok(Meeting {
                     id: Uuid::parse_str(&id_s).unwrap_or(id),
                     title: r.get(1)?,
@@ -1140,11 +1550,13 @@ pub fn load_meeting_from_conn(conn: &Connection, id: Uuid) -> Result<Meeting> {
                     chat: serde_json::from_str::<Vec<ChatMessage>>(&chat_j).unwrap_or_default(),
                     cost: serde_json::from_str::<MeetingCost>(&cost_j).unwrap_or_default(),
                     no_mcp: r.get::<_, i64>(13)? != 0,
-                    has_audio: r.get::<_, i64>(14)? != 0,
-                    audio_duration_ms: r.get(15)?,
-                    polish_state: r.get(16)?,
+                    no_external_llm: r.get::<_, i64>(14)? != 0,
+                    no_external_context: r.get::<_, i64>(15)? != 0,
+                    has_audio: r.get::<_, i64>(16)? != 0,
+                    audio_duration_ms: r.get(17)?,
+                    polish_state: r.get(18)?,
                     beats: Vec::new(),
-                    calendar_event_id: r.get(17)?,
+                    calendar_event_id: r.get(19)?,
                     attendees: serde_json::from_str(&att_j).unwrap_or_default(),
                     summaries_by_template: HashMap::new(),
                 })
@@ -1157,12 +1569,15 @@ pub fn load_meeting_from_conn(conn: &Connection, id: Uuid) -> Result<Meeting> {
             "SELECT id, started_at, dutch, english, speaker, speaker_id,
                     speaker_profile_id, speaker_cluster_id, speaker_color, speaker_confidence,
                     channel, language, is_self, bookmarked, user_edited, manual_speaker_lock,
-                    offset_ms, revision, is_final
+                    offset_ms, revision, raw_dutch, raw_english, words_json, avg_logprob,
+                    confidence_source, ai_corrections_json, is_final
              FROM segments WHERE meeting_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map([&mid], |r| {
             let sid: String = r.get(0)?;
             let ts: String = r.get(1)?;
+            let words_j: String = r.get(20)?;
+            let corr_j: String = r.get(23)?;
             Ok(Segment {
                 id: Uuid::parse_str(&sid).unwrap_or_else(|_| Uuid::new_v4()),
                 started_at: parse_dt(&ts),
@@ -1183,7 +1598,14 @@ pub fn load_meeting_from_conn(conn: &Connection, id: Uuid) -> Result<Meeting> {
                 manual_speaker_lock: r.get::<_, i64>(15)? != 0,
                 offset_ms: r.get(16)?,
                 revision: r.get(17)?,
-                is_final: r.get::<_, i64>(18)? != 0,
+                raw_dutch: r.get(18)?,
+                raw_english: r.get(19)?,
+                words: serde_json::from_str::<Vec<WordConfidence>>(&words_j).unwrap_or_default(),
+                avg_logprob: r.get::<_, Option<f64>>(21)?.map(|v| v as f32),
+                confidence_source: r.get(22)?,
+                ai_corrections: serde_json::from_str::<Vec<AiCorrection>>(&corr_j)
+                    .unwrap_or_default(),
+                is_final: r.get::<_, i64>(24)? != 0,
             })
         })?;
         for seg in rows {
@@ -1272,11 +1694,13 @@ pub fn get_slides_from_conn(conn: &Connection, meeting_id: Uuid) -> Result<Vec<M
 fn list_meetings_from_conn(conn: &Connection, exclude_no_mcp: bool) -> Result<Vec<MeetingSummaryRow>> {
     let sql = if exclude_no_mcp {
         "SELECT id, title, started_at, ended_at, segment_count, tags_json, speakers_json,
-                has_bookmarks, no_mcp, has_audio, has_slides, audio_duration_ms, polish_state, languages_json
+                has_bookmarks, no_mcp, no_external_llm, no_external_context,
+                has_audio, has_slides, audio_duration_ms, polish_state, languages_json
          FROM meetings WHERE no_mcp = 0 ORDER BY started_at DESC"
     } else {
         "SELECT id, title, started_at, ended_at, segment_count, tags_json, speakers_json,
-                has_bookmarks, no_mcp, has_audio, has_slides, audio_duration_ms, polish_state, languages_json
+                has_bookmarks, no_mcp, no_external_llm, no_external_context,
+                has_audio, has_slides, audio_duration_ms, polish_state, languages_json
          FROM meetings ORDER BY started_at DESC"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -1286,10 +1710,10 @@ fn list_meetings_from_conn(conn: &Connection, exclude_no_mcp: bool) -> Result<Ve
         let ended_s: Option<String> = r.get(3)?;
         let tags_j: String = r.get(5)?;
         let spk_j: String = r.get(6)?;
-        let langs_j: String = r.get(13)?;
+        let langs_j: String = r.get(15)?;
         let started_at = parse_dt(&started_s);
         let ended_at = ended_s.as_deref().map(parse_dt);
-        let audio_dur: Option<i64> = r.get(11)?;
+        let audio_dur: Option<i64> = r.get(13)?;
         let duration_ms = audio_dur.or_else(|| {
             ended_at.map(|e| (e - started_at).num_milliseconds().max(0))
         });
@@ -1303,10 +1727,12 @@ fn list_meetings_from_conn(conn: &Connection, exclude_no_mcp: bool) -> Result<Ve
             speakers: serde_json::from_str(&spk_j).unwrap_or_default(),
             has_bookmarks: r.get::<_, i64>(7)? != 0,
             duration_ms,
-            has_audio: r.get::<_, i64>(9)? != 0,
-            has_slides: r.get::<_, i64>(10)? != 0,
+            has_audio: r.get::<_, i64>(11)? != 0,
+            has_slides: r.get::<_, i64>(12)? != 0,
             no_mcp: r.get::<_, i64>(8)? != 0,
-            polish_state: r.get(12)?,
+            no_external_llm: r.get::<_, i64>(9)? != 0,
+            no_external_context: r.get::<_, i64>(10)? != 0,
+            polish_state: r.get(14)?,
             dominant_languages: serde_json::from_str(&langs_j).unwrap_or_default(),
         })
     })?;
@@ -1766,6 +2192,11 @@ pub fn merge_polished_segments(
                     next.english = old.english.clone();
                     next.user_edited = true;
                 }
+                next.raw_dutch = old.raw_dutch.clone().or(next.raw_dutch);
+                next.raw_english = old.raw_english.clone().or(next.raw_english);
+                if !old.ai_corrections.is_empty() && next.ai_corrections.is_empty() {
+                    next.ai_corrections = old.ai_corrections.clone();
+                }
                 if old.manual_speaker_lock || !apply_speakers {
                     next.speaker = old.speaker.clone();
                     next.speaker_profile_id = old.speaker_profile_id.clone();
@@ -1880,6 +2311,12 @@ mod tests {
             manual_speaker_lock: false,
             offset_ms: Some(offset_ms),
             revision: Some("draft".into()),
+            raw_dutch: None,
+            raw_english: None,
+            words: Vec::new(),
+            avg_logprob: None,
+            confidence_source: None,
+            ai_corrections: Vec::new(),
             is_final: true,
         }
     }
@@ -1992,5 +2429,158 @@ mod tests {
     fn fts_query_sanitizes_punctuation() {
         assert_eq!(build_fts_query("C++ API: Q3-plan!"), "\"c\"* \"api\"* \"q3\"* \"plan\"*");
         assert_eq!(build_fts_query("   "), "");
+    }
+
+    #[test]
+    fn v2_to_v3_migration_preserves_data_and_supports_context_tables() {
+        let root = std::env::temp_dir().join(format!("otd_v3_mig_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("dutchie.db");
+        let mid = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        let now = Utc::now().to_rfc3339();
+
+        // Build an authentic v2.0 schema database without v3 columns or tables.
+        {
+            let conn = open_rw_connection(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE meetings (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, started_at TEXT NOT NULL,
+                    ended_at TEXT, summary TEXT, summary_updated_at TEXT, summary_template TEXT,
+                    title_edited INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]', speaker_names_json TEXT NOT NULL DEFAULT '{}',
+                    chat_json TEXT NOT NULL DEFAULT '[]', cost_json TEXT NOT NULL DEFAULT '{}',
+                    no_mcp INTEGER NOT NULL DEFAULT 0, has_audio INTEGER NOT NULL DEFAULT 0,
+                    has_slides INTEGER NOT NULL DEFAULT 0, audio_duration_ms INTEGER,
+                    polish_state TEXT, calendar_event_id TEXT, attendees_json TEXT NOT NULL DEFAULT '[]',
+                    segment_count INTEGER NOT NULL DEFAULT 0, has_bookmarks INTEGER NOT NULL DEFAULT 0,
+                    speakers_json TEXT NOT NULL DEFAULT '[]', languages_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE segments (
+                    id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                    seq INTEGER NOT NULL, started_at TEXT NOT NULL, dutch TEXT NOT NULL, english TEXT,
+                    speaker TEXT, speaker_id INTEGER, speaker_profile_id TEXT, speaker_cluster_id TEXT,
+                    speaker_color TEXT, speaker_confidence REAL, channel TEXT, language TEXT,
+                    is_self INTEGER NOT NULL DEFAULT 0, bookmarked INTEGER NOT NULL DEFAULT 0,
+                    user_edited INTEGER NOT NULL DEFAULT 0, manual_speaker_lock INTEGER NOT NULL DEFAULT 0,
+                    offset_ms INTEGER, revision TEXT, is_final INTEGER NOT NULL DEFAULT 1
+                 );
+                 CREATE TABLE draft_segments (
+                    id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                    started_at TEXT NOT NULL, dutch TEXT NOT NULL, english TEXT, speaker TEXT,
+                    speaker_cluster_id TEXT, channel TEXT, language TEXT, offset_ms INTEGER
+                 );
+                 CREATE TABLE summaries (
+                    meeting_id TEXT NOT NULL, template TEXT NOT NULL, summary TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, PRIMARY KEY (meeting_id, template)
+                 );
+                 CREATE TABLE beats (
+                    id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                    title TEXT NOT NULL, summary TEXT NOT NULL, start_ms INTEGER NOT NULL,
+                    cited_segment_ids_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE slides (
+                    id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, offset_ms INTEGER NOT NULL,
+                    captured_at TEXT NOT NULL, app_bundle TEXT NOT NULL DEFAULT '',
+                    window_title TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+                    terms_json TEXT NOT NULL DEFAULT '[]', thumb_path TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE polish_queue (
+                    meeting_id TEXT PRIMARY KEY, priority INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE polish_revisions (
+                    meeting_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE embeddings (
+                    chunk_id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, source TEXT NOT NULL,
+                    segment_id TEXT, offset_ms INTEGER, model TEXT NOT NULL, dim INTEGER NOT NULL,
+                    text TEXT NOT NULL, vec_blob BLOB NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE meetings_fts USING fts5(
+                    meeting_id UNINDEXED, segment_id UNINDEXED, source UNINDEXED, speaker, text,
+                    tokenize='unicode61 remove_diacritics 2'
+                 );
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meetings (id, title, started_at, segment_count) VALUES (?1, 'Legacy V2', ?2, 1)",
+                params![mid.to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO segments (id, meeting_id, seq, started_at, dutch, is_final) VALUES (?1, ?2, 0, ?3, 'Hallo wereld', 1)",
+                params![sid.to_string(), mid.to_string(), now],
+            )
+            .unwrap();
+        }
+
+        // Open with v3 schema migration (run twice to verify idempotency).
+        let db = Database::open_at(&db_path).unwrap();
+        let _db2 = Database::open_at(&db_path).unwrap();
+        let ver: i32 = db
+            .open_read_only()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+
+        let loaded = db.load_meeting(mid).unwrap();
+        assert_eq!(loaded.title, "Legacy V2");
+        assert!(!loaded.no_external_llm);
+        assert!(!loaded.no_external_context);
+        assert_eq!(loaded.segments.len(), 1);
+        assert_eq!(loaded.segments[0].dutch, "Hallo wereld");
+        assert!(loaded.segments[0].ai_corrections.is_empty());
+
+        let (llm, ctx, mcp) = db.set_privacy_flags(mid, Some(true), Some(true), None).unwrap();
+        assert!(llm && ctx && !mcp);
+
+        let pack = ContextPack {
+            meeting_id: mid,
+            terms: vec!["Kubernetes".into()],
+            people: vec!["Alex".into()],
+            brief_md: "Rollout notes".into(),
+            sources: vec![],
+            created_at: Utc::now(),
+        };
+        db.save_context_pack(&pack).unwrap();
+        let got = db.load_context_pack(mid).unwrap().unwrap();
+        assert_eq!(got.terms, vec!["Kubernetes"]);
+
+        let doc_txt = "Sprint migration checklist for Q4 gateway rollout.";
+        let (dc, cc) = db
+            .replace_folder_docs(
+                "/tmp/demo",
+                &[ContextDocRecord {
+                    doc_id: "d1".into(),
+                    folder_path: "/tmp/demo".into(),
+                    file_path: "/tmp/demo/notes.md".into(),
+                    title: "notes.md".into(),
+                    content: doc_txt.into(),
+                    mtime_unix: 100,
+                    indexed_at: now.clone(),
+                }],
+                &[ContextDocChunkRow {
+                    chunk_id: "d1:0".into(),
+                    doc_id: "d1".into(),
+                    folder_path: "/tmp/demo".into(),
+                    model: embeddings::LOCAL_MODEL_ID.into(),
+                    text: doc_txt.into(),
+                    vec: embeddings::embed_local(doc_txt),
+                }],
+            )
+            .unwrap();
+        assert_eq!((dc, cc), (1, 1));
+        let hits = db.search_context_docs("gateway rollout", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "notes.md");
+
+        db.remove_folder_docs("/tmp/demo").unwrap();
+        assert!(db.search_context_docs("gateway rollout", 5).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

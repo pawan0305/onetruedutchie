@@ -23,7 +23,32 @@ pub enum LlmClient {
 
 impl LlmClient {
     pub fn from_settings(anthropic_key: String, target_language: String) -> Self {
-        match settings::read_llm_provider().as_str() {
+        Self::from_settings_for_task("live", anthropic_key, target_language, false, None)
+    }
+
+    /// Route an LLM call by task (`"live"` vs `"reasoning"`/`"agent"`), enforcing the
+    /// per-meeting `no_external_llm` DLP lock and `compute_mode == "local"`.
+    pub fn from_settings_for_task(
+        task: &str,
+        anthropic_key: String,
+        target_language: String,
+        no_external_llm: bool,
+        model_override: Option<&str>,
+    ) -> Self {
+        let provider = if no_external_llm || settings::read_compute_mode() == "local" {
+            "server".to_string()
+        } else if task == "reasoning" || task == "agent" {
+            let p = settings::read_agent_provider();
+            if p == "copilot_sdk" {
+                "server".to_string()
+            } else {
+                p
+            }
+        } else {
+            settings::read_llm_live_provider()
+        };
+
+        match provider.as_str() {
             "server" => {
                 let (server_url, token) = settings::read_server_config();
                 let base = format!("{}/v1", server_url.trim_end_matches('/'));
@@ -35,10 +60,27 @@ impl LlmClient {
                 ))
             }
             "openai" => {
-                let (key, base, model) = settings::read_openai_config();
+                let (key, base, default_model) = settings::read_openai_config();
+                let model = model_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(default_model);
                 LlmClient::OpenAI(OpenAIClient::new(key, base, model, target_language))
             }
             _ => LlmClient::Anthropic(AnthropicClient::new(anthropic_key, target_language)),
+        }
+    }
+
+    pub async fn single_json_text(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+    ) -> Result<String> {
+        match self {
+            LlmClient::OpenAI(c) => Ok(c.single_json(system, user, Some(max_tokens), Some(0.15)).await?.0),
+            LlmClient::Anthropic(c) => Ok(c.summarize_with_template(user, "executive", "", system).await?.0),
         }
     }
 
