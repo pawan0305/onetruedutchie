@@ -1,10 +1,16 @@
 mod anthropic;
 mod audio;
+mod audio_archive;
+mod calendar;
 mod call_detector;
 mod commands;
+mod compute_router;
+mod db;
 mod deepgram;
+mod embeddings;
 mod llm;
 mod macos_window;
+mod mcp;
 mod openai;
 mod private_server;
 mod settings;
@@ -15,6 +21,7 @@ mod tray;
 use std::sync::{Arc, Mutex};
 
 use tauri::{Manager, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
@@ -39,6 +46,109 @@ fn open_log_file() -> Option<std::fs::File> {
         .ok()
 }
 
+fn register_global_hotkeys(app: &tauri::AppHandle, state: Arc<AppState>) {
+    let bindings: &[(&str, Modifiers, Code)] = &[
+        ("rescue", Modifiers::SUPER | Modifiers::SHIFT, Code::Space),
+        ("record", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyR),
+        ("pause", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyP),
+        ("mute", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyM),
+        ("flag", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyB),
+        ("overlay_mode", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyS),
+        ("overlay_lock", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyL),
+    ];
+
+    for &(action, mods, code) in bindings {
+        let sc = Shortcut::new(Some(mods), code);
+        let st = Arc::clone(&state);
+        let app_h = app.clone();
+        let res = app.global_shortcut().on_shortcut(sc, move |_app, _sc, event| {
+            if event.state() != ShortcutState::Pressed {
+                return;
+            }
+            match action {
+                "rescue" => {
+                    let next = !st.is_overlay_rescue_open();
+                    st.set_overlay_rescue_open(next);
+                    if let Some(win) = app_h.get_webview_window("overlay") {
+                        if next {
+                            macos_window::show_overlay_non_activating(&app_h, &win, false);
+                            macos_window::set_overlay_sharing_hidden(
+                                &win,
+                                settings::read_overlay_sharing_hidden(),
+                            );
+                            macos_window::set_overlay_rescue_expanded(&win, true);
+                        } else {
+                            macos_window::set_overlay_rescue_expanded(&win, false);
+                            let locked = settings::read_overlay_locked();
+                            macos_window::set_overlay_locked_native(&win, locked);
+                            if settings::read_overlay_mode() == "off" {
+                                macos_window::hide_overlay(&win);
+                            }
+                        }
+                    }
+                    st.emit_both("hud:rescue_toggle", serde_json::json!({ "open": next }));
+                }
+                "record" => {
+                    let st_c = Arc::clone(&st);
+                    tauri::async_runtime::spawn(async move {
+                        if st_c.current().is_some() {
+                            let _ = commands::stop_meeting_internal(st_c).await;
+                        } else {
+                            let _ = commands::start_meeting_internal(None, st_c).await;
+                        }
+                    });
+                }
+                "pause" => {
+                    if let Some(h) = st.current() {
+                        let next = !h.paused.load(std::sync::atomic::Ordering::Relaxed);
+                        let _ = commands::set_paused_internal(next, &st);
+                    }
+                }
+                "mute" => {
+                    let next = !st.is_mic_muted();
+                    commands::set_mic_muted_internal(next, &st);
+                }
+                "flag" => {
+                    commands::flag_current_moment(&st);
+                }
+                "overlay_mode" => {
+                    let st_c = Arc::clone(&st);
+                    let ah = app_h.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let next = match settings::read_overlay_mode().as_str() {
+                            "off" => "dual",
+                            "dual" => "en",
+                            _ => "off",
+                        };
+                        let _ = commands::set_overlay_mode_internal(next.to_string(), &st_c, &ah)
+                            .await;
+                    });
+                }
+                "overlay_lock" => {
+                    let next = !settings::read_overlay_locked();
+                    let _ = settings::set_overlay_locked(next);
+                    if let Some(win) = app_h.get_webview_window("overlay") {
+                        macos_window::set_overlay_locked_native(&win, next);
+                    }
+                    if let Ok(view) = settings::settings_view() {
+                        st.emit_both(
+                            "overlay:settings",
+                            serde_json::json!({
+                                "font_size": view.overlay_font_size,
+                                "locked": view.overlay_locked
+                            }),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        });
+        if let Err(err) = res {
+            tracing::warn!(?err, action, "global hotkey already owned or unavailable; continuing");
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let env_filter = EnvFilter::try_from_default_env()
@@ -54,9 +164,10 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v1.3.0 starting");
+    tracing::info!("OneTrueDutchie v2.0.0 starting");
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let app_handle = app.handle().clone();
             let data_dir = app
@@ -65,16 +176,33 @@ pub fn run() {
                 .expect("could not resolve app data dir");
             std::fs::create_dir_all(&data_dir).ok();
 
-            let state = Arc::new(AppState::new(app_handle.clone(), data_dir));
+            let database = db::Database::open_and_migrate(&data_dir)
+                .expect("failed to initialize SQLite database");
+
+            let state = Arc::new(AppState::new(app_handle.clone(), data_dir.clone(), database));
             app.manage(state.clone());
+
+            // Sweep expired local `.m4a` archives on startup according to user retention policy.
+            let ret = settings::read_archive_retention();
+            let polished = state.db.completed_polish_ids();
+            let dir_sweep = data_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = audio_archive::sweep_expired(&dir_sweep, &ret, &polished);
+            });
 
             if let Err(err) = tray::setup_tray(&app_handle) {
                 tracing::warn!(?err, "failed to initialize macOS menu bar tray");
             }
-            call_detector::spawn_call_detector(state);
+            call_detector::spawn_call_detector(state.clone());
+            macos_window::spawn_option_key_monitor(state.clone());
+            macos_window::register_sleep_observer(state.clone());
+            compute_router::spawn_polish_worker(state.clone());
+            mcp::start_or_reload(state.clone());
+            register_global_hotkeys(&app_handle, state.clone());
 
             let mode = settings::read_overlay_mode();
             let locked = settings::read_overlay_locked();
+            let sharing_hidden = settings::read_overlay_sharing_hidden();
             if let Some(win) = app.get_webview_window("overlay") {
                 macos_window::restore_overlay_geometry(&app_handle, &win);
                 if mode != "off" {
@@ -82,15 +210,13 @@ pub fn run() {
                 } else {
                     macos_window::configure_overlay_window(&win, locked);
                 }
+                macos_window::set_overlay_sharing_hidden(&win, sharing_hidden);
             }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 match window.label() {
-                    // On macOS, clicking the red close button hides `main` to the Dock
-                    // instead of destroying it (so live recordings survive and clicking
-                    // the Dock icon immediately reopens `main` via RunEvent::Reopen).
                     "main" => {
                         #[cfg(target_os = "macos")]
                         {
@@ -113,62 +239,97 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::get_settings,
-            commands::set_api_keys,
-            commands::set_server_config,
-            commands::set_copilot_settings,
-            commands::dismiss_call_alert,
-            commands::check_server_health,
-            commands::list_server_stt_models,
-            commands::set_stt_model,
-            commands::unload_server_gpu,
-            commands::set_translate_enabled,
-            commands::set_overlay_mode,
-            commands::set_overlay_font_size,
-            commands::set_overlay_locked,
-            commands::resize_overlay,
-            commands::reset_overlay_position,
-            commands::set_vocab,
-            commands::set_target_language,
-            commands::set_source_language,
-            commands::set_llm_provider,
-            commands::set_openai_config,
-            commands::save_overlay_geometry,
-            commands::list_speakers,
-            commands::enroll_voice_sample,
-            commands::enroll_self_from_meeting,
-            commands::reidentify_meeting_speakers,
-            commands::assign_segment_speaker,
-            commands::update_speaker_profile,
-            commands::merge_speaker_profiles,
-            commands::delete_speaker_profile,
-            commands::toggle_segment_bookmark,
-            commands::edit_segment_text,
-            commands::set_meeting_notes,
-            commands::set_meeting_tags,
-            commands::start_meeting,
-            commands::stop_meeting,
-            commands::set_paused,
-            commands::is_paused,
-            commands::set_mic_muted,
-            commands::is_mic_muted,
-            commands::current_meeting,
-            commands::list_meetings,
-            commands::search_meetings,
-            commands::load_meeting,
-            commands::delete_meeting,
-            commands::rename_meeting,
-            commands::merge_meetings,
-            commands::export_english_transcript,
-            commands::export_raw_transcript_file,
-            commands::export_cleaned_translated_transcript_file,
-            commands::export_meeting_json,
-            commands::ask_question,
-            commands::auto_title_meeting,
-            commands::summarize,
-            commands::update_summary_text,
-            commands::regenerate_summary,
-            commands::set_meeting_title,
+            // Settings & Server & v2
+            commands::settings::get_settings,
+            commands::settings::set_api_keys,
+            commands::settings::set_server_config,
+            commands::settings::set_copilot_settings,
+            commands::settings::set_v2_settings,
+            commands::settings::set_mcp_config,
+            commands::settings::get_mcp_client_config,
+            commands::settings::dismiss_call_alert,
+            commands::settings::check_server_health,
+            commands::settings::list_server_stt_models,
+            commands::settings::set_stt_model,
+            commands::settings::unload_server_gpu,
+            commands::settings::set_translate_enabled,
+            commands::settings::set_overlay_mode,
+            commands::settings::set_overlay_font_size,
+            commands::settings::set_overlay_locked,
+            commands::settings::set_overlay_sharing_hidden,
+            commands::settings::set_overlay_rescue_open,
+            commands::settings::resize_overlay,
+            commands::settings::reset_overlay_position,
+            commands::settings::set_vocab,
+            commands::settings::set_target_language,
+            commands::settings::set_source_language,
+            commands::settings::set_llm_provider,
+            commands::settings::set_openai_config,
+            commands::settings::save_overlay_geometry,
+            // Speakers & Dossiers
+            commands::speakers::list_speakers,
+            commands::speakers::enroll_voice_sample,
+            commands::speakers::enroll_self_from_meeting,
+            commands::speakers::reidentify_meeting_speakers,
+            commands::speakers::assign_segment_speaker,
+            commands::speakers::undo_last_speaker_edit,
+            commands::speakers::update_speaker_profile,
+            commands::speakers::merge_speaker_profiles,
+            commands::speakers::delete_speaker_profile,
+            commands::speakers::apply_meeting_polish,
+            commands::speakers::get_unknown_speaker_clusters,
+            commands::speakers::get_speaker_dossier,
+            // Meetings, Archive, Slides, Calendar & Search
+            commands::meetings::toggle_segment_bookmark,
+            commands::meetings::edit_segment_text,
+            commands::meetings::set_meeting_notes,
+            commands::meetings::set_meeting_tags,
+            commands::meetings::set_meeting_no_mcp,
+            commands::meetings::set_meeting_audio_only,
+            commands::meetings::set_visual_ocr_paused,
+            commands::meetings::start_meeting,
+            commands::meetings::stop_meeting,
+            commands::meetings::set_paused,
+            commands::meetings::is_paused,
+            commands::meetings::set_mic_muted,
+            commands::meetings::is_mic_muted,
+            commands::meetings::current_meeting,
+            commands::meetings::list_meetings,
+            commands::meetings::search_meetings,
+            commands::meetings::hybrid_search_meetings,
+            commands::meetings::reindex_embeddings,
+            commands::meetings::load_meeting,
+            commands::meetings::delete_meeting,
+            commands::meetings::rename_meeting,
+            commands::meetings::merge_meetings,
+            commands::meetings::get_meeting_summaries,
+            commands::meetings::get_meeting_beats,
+            commands::meetings::get_meeting_slides,
+            commands::meetings::get_meeting_audio_info,
+            commands::meetings::delete_meeting_audio,
+            commands::meetings::wipe_all_audio,
+            commands::meetings::get_archive_stats,
+            commands::meetings::enqueue_meeting_polish,
+            commands::meetings::cancel_meeting_polish,
+            commands::meetings::get_polish_status,
+            commands::meetings::get_calendar_status,
+            commands::meetings::connect_calendar,
+            commands::meetings::get_upcoming_meetings,
+            commands::meetings::get_system_compute_status,
+            // AI, Live Pulse/Rescue & Exports
+            commands::ai::export_english_transcript,
+            commands::ai::export_raw_transcript_file,
+            commands::ai::export_cleaned_translated_transcript_file,
+            commands::ai::export_meeting_json,
+            commands::ai::export_meeting_markdown,
+            commands::ai::ask_question,
+            commands::ai::request_live_pulse,
+            commands::ai::live_rescue,
+            commands::ai::auto_title_meeting,
+            commands::ai::summarize,
+            commands::ai::update_summary_text,
+            commands::ai::regenerate_summary,
+            commands::meetings::set_meeting_title,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -176,16 +337,16 @@ pub fn run() {
     app.run(|app_handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => {
-            // Always restore, unminimize, and focus `main` on Dock icon click,
-            // regardless of `has_visible_windows` (which can be true when the floating
-            // subtitle overlay is visible, or false when `main` is minimized/hidden).
             macos_window::bring_main_window_to_front(app_handle);
         }
         tauri::RunEvent::Exit => {
-            // Ensure any active meeting and Swift audio sidecar shut down cleanly.
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                 if let Some(handle) = state.current() {
                     handle.cancel.cancel();
+                }
+                state.preempt_polish();
+                if let Some(tok) = state.mcp_cancel.lock().take() {
+                    tok.cancel();
                 }
             }
         }

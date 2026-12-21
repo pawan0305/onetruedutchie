@@ -3,17 +3,11 @@ import { on } from "../lib/tauri";
 
 interface Props {
   active: boolean;
-  /** When true, only render the single Mic meter (e.g. during voice enrollment). */
   micOnly?: boolean;
-  /** When true, microphone input is muted (M bar forced to 0 and visually dimmed). */
   micMuted?: boolean;
 }
 
-/**
- * Self-contained GPU-composited VU meter that subscribes directly to `audio:level`
- * and mutates `transform: scaleX(...)` via DOM refs — ZERO React re-renders of the
- * parent tree on incoming audio frames.
- */
+/** Zero-rerender ref-driven VU meter (mutates transform: scaleX directly in rAF). */
 export const AudioMeter = memo(function AudioMeter({
   active,
   micOnly = false,
@@ -79,7 +73,7 @@ export const AudioMeter = memo(function AudioMeter({
       title={
         micMuted
           ? "Mic muted · System audio active"
-          : "Live audio input levels (Mic / System)"
+          : "Live input levels (Mic / System)"
       }
     >
       <div className={`vu-row${micMuted ? " vu-row-muted" : ""}`}>

@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeys {
@@ -23,6 +24,9 @@ pub struct ApiKeys {
     /// Click-through lock for subtitle overlay.
     #[serde(default = "default_overlay_locked")]
     pub overlay_locked: bool,
+    /// Hide overlay/HUD from macOS screen-sharing & Zoom/Teams capture (`NSWindowSharingType::None`).
+    #[serde(default = "default_overlay_sharing_hidden")]
+    pub overlay_sharing_hidden: bool,
     /// Custom vocabulary boosted in STT (Whisper hotwords/prompt or Deepgram keyterms).
     #[serde(default)]
     pub keywords: Vec<String>,
@@ -46,21 +50,19 @@ pub struct ApiKeys {
     /// STT backend: "server" (private GPU server) or "deepgram" (cloud).
     #[serde(default = "default_stt_provider")]
     pub stt_provider: String,
-    /// Selected private GPU server STT preset ID (e.g. "parakeet-v3" | "whisper-turbo" | "whisper-large-v3"; "" = server default).
+    /// Selected private GPU server STT preset ID ("" = server default).
     #[serde(default)]
     pub stt_model: String,
     /// LLM backend: "server" (private GPU server), "anthropic", or "openai".
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
-    /// Private GPU server base URL (e.g. "https://my-server.ts.net:8448").
+    /// Private GPU server base URL.
     #[serde(default)]
     pub server_url: String,
     /// Private GPU server Bearer auth token.
     #[serde(default)]
     pub server_token: Option<String>,
-    /// Audio mode for speaker identification:
-    ///   "call" = online call (ch0 mic = You, ch1 sys = remote speakers)
-    ///   "room" = in-person room mic (multi-speaker fingerprinting on mic)
+    /// Audio mode for speaker identification: "call" | "room".
     #[serde(default = "default_audio_mode")]
     pub audio_mode: String,
     /// OpenAI-compatible external endpoint settings.
@@ -82,9 +84,46 @@ pub struct ApiKeys {
     /// Minutes of unpaused silence before emitting a silence alert (0 = off).
     #[serde(default = "default_silence_alert_mins")]
     pub silence_alert_mins: u32,
+    /// Minutes of unpaused silence before auto-stopping a runaway recording (0 = off).
+    #[serde(default = "default_silence_auto_stop_mins")]
+    pub silence_auto_stop_mins: u32,
     /// Detect active microphone/call usage when idle via macOS CoreAudio.
     #[serde(default = "default_call_detect_enabled")]
     pub call_detect_enabled: bool,
+    // --- v2.0 fields ---
+    /// Compute mode: "auto" | "server" | "local".
+    #[serde(default = "default_compute_mode")]
+    pub compute_mode: String,
+    /// Allow AC-powered Apple Silicon local synthesis when free RAM permits.
+    #[serde(default = "default_m5_ac_synthesis")]
+    pub m5_ac_synthesis_enabled: bool,
+    /// Optional explicit path to local `llama-server` Metal binary ("" = auto-detect).
+    #[serde(default)]
+    pub local_llm_path: String,
+    /// Optional explicit path to local `.gguf` model file.
+    #[serde(default)]
+    pub local_llm_model_path: String,
+    /// Dual-track `.m4a` local audio archive retention: "off" | "after_polish" | "7d" | "30d" | "forever".
+    #[serde(default = "default_archive_retention")]
+    pub archive_retention: String,
+    /// Diff-gated shared-screen Vision OCR during meetings (allowlisted meeting apps only).
+    #[serde(default = "default_visual_ocr_enabled")]
+    pub visual_ocr_enabled: bool,
+    /// Default new calls to Audio Only (no visual capture).
+    #[serde(default)]
+    pub audio_only_default: bool,
+    /// Progressive opt-in EventKit Calendar pre-call context (never prompts on cold launch).
+    #[serde(default)]
+    pub calendar_enabled: bool,
+    /// Local read-only loopback MCP server toggle.
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// Loopback port for the embedded MCP HTTP JSON-RPC 2.0 server.
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    /// CSPRNG Bearer token for the embedded MCP server.
+    #[serde(default)]
+    pub mcp_token: Option<String>,
 }
 
 impl Default for ApiKeys {
@@ -96,6 +135,7 @@ impl Default for ApiKeys {
             overlay_mode: default_overlay(),
             overlay_font_size: default_overlay_size(),
             overlay_locked: default_overlay_locked(),
+            overlay_sharing_hidden: default_overlay_sharing_hidden(),
             keywords: vec![],
             overlay_x: None,
             overlay_y: None,
@@ -117,15 +157,28 @@ impl Default for ApiKeys {
             auto_summarize: default_auto_summarize(),
             allowed_languages: default_allowed_languages(),
             silence_alert_mins: default_silence_alert_mins(),
+            silence_auto_stop_mins: default_silence_auto_stop_mins(),
             call_detect_enabled: default_call_detect_enabled(),
+            compute_mode: default_compute_mode(),
+            m5_ac_synthesis_enabled: default_m5_ac_synthesis(),
+            local_llm_path: String::new(),
+            local_llm_model_path: String::new(),
+            archive_retention: default_archive_retention(),
+            visual_ocr_enabled: default_visual_ocr_enabled(),
+            audio_only_default: false,
+            calendar_enabled: false,
+            mcp_enabled: false,
+            mcp_port: default_mcp_port(),
+            mcp_token: None,
         }
     }
 }
 
 fn default_translate() -> bool { true }
 fn default_overlay() -> String { "off".to_string() }
-fn default_overlay_size() -> u32 { 24 }
+fn default_overlay_size() -> u32 { 18 }
 fn default_overlay_locked() -> bool { true }
+fn default_overlay_sharing_hidden() -> bool { true }
 fn default_target_language() -> String { "English".to_string() }
 fn default_source_language() -> String { "multi".to_string() }
 fn default_stt_provider() -> String { "server".to_string() }
@@ -135,7 +188,35 @@ fn default_auto_title() -> bool { true }
 fn default_auto_summarize() -> bool { true }
 fn default_allowed_languages() -> Vec<String> { vec!["nl".to_string(), "en".to_string()] }
 fn default_silence_alert_mins() -> u32 { 10 }
+fn default_silence_auto_stop_mins() -> u32 { 15 }
 fn default_call_detect_enabled() -> bool { true }
+fn default_compute_mode() -> String { "auto".to_string() }
+fn default_m5_ac_synthesis() -> bool { true }
+fn default_archive_retention() -> String { "7d".to_string() }
+fn default_visual_ocr_enabled() -> bool { true }
+fn default_mcp_port() -> u16 { 18769 }
+
+pub fn generate_csprng_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+pub fn normalize_compute_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "server" => "server",
+        "local" | "offline" => "local",
+        _ => "auto",
+    }
+}
+
+pub fn normalize_archive_retention(ret: &str) -> &'static str {
+    match ret.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => "off",
+        "after_polish" => "after_polish",
+        "30d" => "30d",
+        "forever" => "forever",
+        _ => "7d",
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsView {
@@ -145,6 +226,7 @@ pub struct SettingsView {
     pub overlay_mode: String,
     pub overlay_font_size: u32,
     pub overlay_locked: bool,
+    pub overlay_sharing_hidden: bool,
     pub keywords: Vec<String>,
     pub target_language: String,
     pub source_language: String,
@@ -165,8 +247,32 @@ pub struct SettingsView {
     pub allowed_languages: Vec<String>,
     #[serde(default = "default_silence_alert_mins")]
     pub silence_alert_mins: u32,
+    #[serde(default = "default_silence_auto_stop_mins")]
+    pub silence_auto_stop_mins: u32,
     #[serde(default = "default_call_detect_enabled")]
     pub call_detect_enabled: bool,
+    #[serde(default = "default_compute_mode")]
+    pub compute_mode: String,
+    #[serde(default = "default_m5_ac_synthesis")]
+    pub m5_ac_synthesis_enabled: bool,
+    #[serde(default)]
+    pub local_llm_path: String,
+    #[serde(default)]
+    pub local_llm_model_path: String,
+    #[serde(default = "default_archive_retention")]
+    pub archive_retention: String,
+    #[serde(default = "default_visual_ocr_enabled")]
+    pub visual_ocr_enabled: bool,
+    #[serde(default)]
+    pub audio_only_default: bool,
+    #[serde(default)]
+    pub calendar_enabled: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    #[serde(default)]
+    pub mcp_token_set: bool,
     /// True when BOTH STT and LLM are routed strictly to private / local endpoints.
     pub is_fully_private: bool,
     /// True when the active STT + LLM providers have enough config to start a meeting.
@@ -186,8 +292,6 @@ fn cache() -> &'static RwLock<ApiKeys> {
     CACHE.get_or_init(|| RwLock::new(load_from_disk().unwrap_or_default()))
 }
 
-/// Serializes read-modify-write + atomic file replacement so concurrent commands
-/// (e.g. `save_overlay_geometry` + `set_overlay_locked`) never clobber updates or collide on `.tmp`.
 fn write_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -203,8 +307,11 @@ fn load_from_disk() -> Result<ApiKeys> {
     let data = fs::read_to_string(&path).context("read keys file")?;
     let mut parsed: ApiKeys = serde_json::from_str(&data).context("parse keys file")?;
     parsed.overlay_font_size = parsed.overlay_font_size.clamp(12, 64);
-    // Backward compatibility: if upgrading from v0.5 where user had Deepgram set
-    // and has not configured a private server URL yet, preserve their working mode.
+    parsed.compute_mode = normalize_compute_mode(&parsed.compute_mode).to_string();
+    parsed.archive_retention = normalize_archive_retention(&parsed.archive_retention).to_string();
+    if parsed.mcp_port == 0 {
+        parsed.mcp_port = default_mcp_port();
+    }
     if parsed.server_url.trim().is_empty()
         && parsed
             .deepgram
@@ -229,6 +336,11 @@ where
     let mut keys = cache().read().clone();
     mutate(&mut keys);
     keys.overlay_font_size = keys.overlay_font_size.clamp(12, 64);
+    keys.compute_mode = normalize_compute_mode(&keys.compute_mode).to_string();
+    keys.archive_retention = normalize_archive_retention(&keys.archive_retention).to_string();
+    if keys.mcp_port == 0 {
+        keys.mcp_port = default_mcp_port();
+    }
 
     let path = keys_path();
     if let Some(parent) = path.parent() {
@@ -281,13 +393,15 @@ pub fn settings_view() -> Result<SettingsView> {
         .as_deref()
         .map(|s| !s.is_empty())
         .unwrap_or(false);
+    let mcp_token = keys.mcp_token.clone().unwrap_or_default();
+    let mcp_token_set = !mcp_token.is_empty();
 
     let stt_ready = match keys.stt_provider.as_str() {
-        "server" => server_url_set,
+        "server" => server_url_set || keys.compute_mode == "local",
         _ => deepgram_set,
     };
     let llm_ready = match keys.llm_provider.as_str() {
-        "server" => server_url_set,
+        "server" => server_url_set || keys.compute_mode == "local",
         "openai" => {
             let base = if keys.openai_base_url.is_empty() {
                 "https://api.openai.com/v1"
@@ -299,8 +413,10 @@ pub fn settings_view() -> Result<SettingsView> {
         _ => anthropic_set,
     };
 
-    let stt_private = keys.stt_provider == "server" && server_url_set;
+    let stt_private = (keys.stt_provider == "server" && server_url_set)
+        || keys.compute_mode == "local";
     let llm_private = (keys.llm_provider == "server" && server_url_set)
+        || keys.compute_mode == "local"
         || (keys.llm_provider == "openai" && is_local_or_private_url(&keys.openai_base_url));
 
     Ok(SettingsView {
@@ -310,6 +426,7 @@ pub fn settings_view() -> Result<SettingsView> {
         overlay_mode: keys.overlay_mode,
         overlay_font_size: keys.overlay_font_size.clamp(12, 64),
         overlay_locked: keys.overlay_locked,
+        overlay_sharing_hidden: keys.overlay_sharing_hidden,
         keywords: keys.keywords,
         target_language: keys.target_language,
         source_language: keys.source_language,
@@ -326,30 +443,125 @@ pub fn settings_view() -> Result<SettingsView> {
         auto_summarize: keys.auto_summarize,
         allowed_languages: keys.allowed_languages,
         silence_alert_mins: keys.silence_alert_mins,
+        silence_auto_stop_mins: keys.silence_auto_stop_mins,
         call_detect_enabled: keys.call_detect_enabled,
+        compute_mode: keys.compute_mode,
+        m5_ac_synthesis_enabled: keys.m5_ac_synthesis_enabled,
+        local_llm_path: keys.local_llm_path,
+        local_llm_model_path: keys.local_llm_model_path,
+        archive_retention: keys.archive_retention,
+        visual_ocr_enabled: keys.visual_ocr_enabled,
+        audio_only_default: keys.audio_only_default,
+        calendar_enabled: keys.calendar_enabled,
+        mcp_enabled: keys.mcp_enabled,
+        mcp_port: keys.mcp_port,
+        mcp_token_set,
         is_fully_private: stt_private && llm_private,
         ready_to_start: stt_ready && llm_ready,
     })
 }
 
-pub fn read_auto_title() -> bool {
-    cache().read().auto_title
+pub fn read_auto_title() -> bool { cache().read().auto_title }
+pub fn read_auto_summarize() -> bool { cache().read().auto_summarize }
+pub fn read_allowed_languages() -> Vec<String> { cache().read().allowed_languages.clone() }
+pub fn read_silence_alert_mins() -> u32 { cache().read().silence_alert_mins }
+pub fn read_silence_auto_stop_mins() -> u32 { cache().read().silence_auto_stop_mins }
+pub fn read_call_detect_enabled() -> bool { cache().read().call_detect_enabled }
+pub fn read_compute_mode() -> String { cache().read().compute_mode.clone() }
+pub fn read_m5_ac_synthesis_enabled() -> bool { cache().read().m5_ac_synthesis_enabled }
+pub fn read_local_llm_path() -> String { cache().read().local_llm_path.clone() }
+#[allow(dead_code)]
+pub fn read_local_llm_model_path() -> String { cache().read().local_llm_model_path.clone() }
+pub fn read_archive_retention() -> String { cache().read().archive_retention.clone() }
+pub fn read_visual_ocr_enabled() -> bool { cache().read().visual_ocr_enabled }
+pub fn read_audio_only_default() -> bool { cache().read().audio_only_default }
+pub fn read_calendar_enabled() -> bool { cache().read().calendar_enabled }
+pub fn read_mcp_config() -> (bool, u16, String) {
+    let k = cache().read();
+    (k.mcp_enabled, k.mcp_port, k.mcp_token.clone().unwrap_or_default())
+}
+pub fn read_overlay_sharing_hidden() -> bool { cache().read().overlay_sharing_hidden }
+
+pub fn set_overlay_sharing_hidden(hidden: bool) -> Result<()> {
+    update_keys(|keys| {
+        keys.overlay_sharing_hidden = hidden;
+    })
 }
 
-pub fn read_auto_summarize() -> bool {
-    cache().read().auto_summarize
+#[derive(Default)]
+pub struct V2SettingsPatch {
+    pub compute_mode: Option<String>,
+    pub m5_ac_synthesis_enabled: Option<bool>,
+    pub local_llm_path: Option<String>,
+    pub local_llm_model_path: Option<String>,
+    pub archive_retention: Option<String>,
+    pub visual_ocr_enabled: Option<bool>,
+    pub audio_only_default: Option<bool>,
+    pub calendar_enabled: Option<bool>,
+    pub silence_auto_stop_mins: Option<u32>,
+    pub overlay_sharing_hidden: Option<bool>,
 }
 
-pub fn read_allowed_languages() -> Vec<String> {
-    cache().read().allowed_languages.clone()
+pub fn set_v2_settings(patch: V2SettingsPatch) -> Result<()> {
+    update_keys(|keys| {
+        if let Some(m) = patch.compute_mode {
+            keys.compute_mode = normalize_compute_mode(&m).to_string();
+        }
+        if let Some(v) = patch.m5_ac_synthesis_enabled {
+            keys.m5_ac_synthesis_enabled = v;
+        }
+        if let Some(v) = patch.local_llm_path {
+            keys.local_llm_path = v.trim().to_string();
+        }
+        if let Some(v) = patch.local_llm_model_path {
+            keys.local_llm_model_path = v.trim().to_string();
+        }
+        if let Some(v) = patch.archive_retention {
+            keys.archive_retention = normalize_archive_retention(&v).to_string();
+        }
+        if let Some(v) = patch.visual_ocr_enabled {
+            keys.visual_ocr_enabled = v;
+        }
+        if let Some(v) = patch.audio_only_default {
+            keys.audio_only_default = v;
+        }
+        if let Some(v) = patch.calendar_enabled {
+            keys.calendar_enabled = v;
+        }
+        if let Some(v) = patch.silence_auto_stop_mins {
+            keys.silence_auto_stop_mins = v.min(240);
+        }
+        if let Some(v) = patch.overlay_sharing_hidden {
+            keys.overlay_sharing_hidden = v;
+        }
+    })
 }
 
-pub fn read_silence_alert_mins() -> u32 {
-    cache().read().silence_alert_mins
-}
-
-pub fn read_call_detect_enabled() -> bool {
-    cache().read().call_detect_enabled
+pub fn set_mcp_config(enabled: bool, port: Option<u16>, rotate_token: bool) -> Result<(bool, u16, String)> {
+    let mut out = (false, default_mcp_port(), String::new());
+    update_keys(|keys| {
+        keys.mcp_enabled = enabled;
+        if let Some(p) = port {
+            if p >= 1024 {
+                keys.mcp_port = p;
+            }
+        }
+        let needs_token = rotate_token
+            || keys
+                .mcp_token
+                .as_deref()
+                .map(|t| t.trim().is_empty())
+                .unwrap_or(true);
+        if needs_token {
+            keys.mcp_token = Some(generate_csprng_token());
+        }
+        out = (
+            keys.mcp_enabled,
+            keys.mcp_port,
+            keys.mcp_token.clone().unwrap_or_default(),
+        );
+    })?;
+    Ok(out)
 }
 
 pub fn normalize_allowed_languages(langs: Vec<String>) -> Vec<String> {
@@ -381,13 +593,8 @@ pub fn set_copilot_settings(
     })
 }
 
-pub fn read_stt_provider() -> String {
-    cache().read().stt_provider.clone()
-}
-
-pub fn read_stt_model() -> String {
-    cache().read().stt_model.clone()
-}
+pub fn read_stt_provider() -> String { cache().read().stt_provider.clone() }
+pub fn read_stt_model() -> String { cache().read().stt_model.clone() }
 
 pub fn set_stt_model(model: &str) -> Result<()> {
     let trimmed = model.trim().to_string();
@@ -396,9 +603,7 @@ pub fn set_stt_model(model: &str) -> Result<()> {
     })
 }
 
-pub fn read_llm_provider() -> String {
-    cache().read().llm_provider.clone()
-}
+pub fn read_llm_provider() -> String { cache().read().llm_provider.clone() }
 
 pub fn read_server_config() -> (String, String) {
     let k = cache().read();
@@ -408,9 +613,7 @@ pub fn read_server_config() -> (String, String) {
     )
 }
 
-pub fn read_audio_mode() -> String {
-    cache().read().audio_mode.clone()
-}
+pub fn read_audio_mode() -> String { cache().read().audio_mode.clone() }
 
 pub fn read_openai_config() -> (String, String, String) {
     let k = cache().read();
@@ -498,9 +701,7 @@ pub fn set_openai_config(
     })
 }
 
-pub fn read_target_language() -> String {
-    cache().read().target_language.clone()
-}
+pub fn read_target_language() -> String { cache().read().target_language.clone() }
 
 pub fn set_target_language(lang: &str) -> Result<()> {
     let trimmed = lang.trim().to_string();
@@ -513,9 +714,7 @@ pub fn set_target_language(lang: &str) -> Result<()> {
     })
 }
 
-pub fn read_source_language() -> String {
-    cache().read().source_language.clone()
-}
+pub fn read_source_language() -> String { cache().read().source_language.clone() }
 
 pub fn set_source_language(code: &str) -> Result<()> {
     let trimmed = code.trim().to_string();
@@ -528,9 +727,7 @@ pub fn set_source_language(code: &str) -> Result<()> {
     })
 }
 
-pub fn read_keywords() -> Vec<String> {
-    cache().read().keywords.clone()
-}
+pub fn read_keywords() -> Vec<String> { cache().read().keywords.clone() }
 
 pub fn set_keywords(words: Vec<String>) -> Result<()> {
     let cleaned: Vec<String> = words
@@ -543,7 +740,6 @@ pub fn set_keywords(words: Vec<String>) -> Result<()> {
     })
 }
 
-/// Add a single custom vocabulary keyword (case-insensitively deduplicated) and return the updated list.
 pub fn add_keyword(word: &str) -> Result<Vec<String>> {
     let trimmed = word.trim().to_string();
     if trimmed.is_empty() {
@@ -585,13 +781,8 @@ pub fn set_overlay_geometry_logical(x: f64, y: f64, w: f64, h: f64) -> Result<()
     })
 }
 
-pub fn read_overlay_mode() -> String {
-    cache().read().overlay_mode.clone()
-}
-
-pub fn read_overlay_locked() -> bool {
-    cache().read().overlay_locked
-}
+pub fn read_overlay_mode() -> String { cache().read().overlay_mode.clone() }
+pub fn read_overlay_locked() -> bool { cache().read().overlay_locked }
 
 pub fn set_overlay_mode(mode: &str) -> Result<()> {
     let mode_str = mode.to_string();
@@ -612,9 +803,7 @@ pub fn set_overlay_locked(locked: bool) -> Result<()> {
     })
 }
 
-pub fn read_translate_enabled() -> bool {
-    cache().read().translate
-}
+pub fn read_translate_enabled() -> bool { cache().read().translate }
 
 pub fn set_translate_enabled(enabled: bool) -> Result<()> {
     update_keys(|keys| {
@@ -643,7 +832,7 @@ pub fn require_deepgram() -> Result<String> {
 pub fn require_server() -> Result<(String, String)> {
     let (url, token) = read_server_config();
     if url.trim().is_empty() {
-        anyhow::bail!("Private GPU Server URL not set. Open Settings → Server & Privacy.");
+        anyhow::bail!("Private GPU Server URL not set. Open Settings → Privacy & Server.");
     }
     Ok((url, token))
 }
@@ -658,6 +847,9 @@ pub fn require_anthropic() -> Result<String> {
 pub fn require_llm_credentials() -> Result<String> {
     match read_llm_provider().as_str() {
         "server" => {
+            if read_compute_mode() == "local" {
+                return Ok(String::new());
+            }
             let (_url, _tok) = require_server()?;
             Ok(String::new())
         }
@@ -679,14 +871,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_keys_json_deserializes_with_v13_defaults() {
+    fn legacy_keys_json_deserializes_with_v2_defaults() {
         let legacy = r#"{"deepgram":null,"anthropic":null,"translate":true,"overlay_mode":"off"}"#;
         let parsed: ApiKeys = serde_json::from_str(legacy).unwrap();
         assert!(parsed.auto_title);
         assert!(parsed.auto_summarize);
         assert_eq!(parsed.allowed_languages, vec!["nl", "en"]);
         assert_eq!(parsed.silence_alert_mins, 10);
+        assert_eq!(parsed.silence_auto_stop_mins, 15);
         assert!(parsed.call_detect_enabled);
+        assert_eq!(parsed.compute_mode, "auto");
+        assert_eq!(parsed.archive_retention, "7d");
+        assert!(parsed.overlay_sharing_hidden);
+        assert!(parsed.visual_ocr_enabled);
+        assert!(!parsed.calendar_enabled);
+        assert!(!parsed.mcp_enabled);
+        assert_eq!(parsed.mcp_port, 18769);
     }
 
     #[test]
@@ -700,5 +900,16 @@ mod tests {
         ]);
         assert_eq!(out, vec!["nl", "en", "de"]);
         assert!(normalize_allowed_languages(vec![]).is_empty());
+    }
+
+    #[test]
+    fn normalize_v2_enums() {
+        assert_eq!(normalize_compute_mode("SERVER"), "server");
+        assert_eq!(normalize_compute_mode("offline"), "local");
+        assert_eq!(normalize_compute_mode("weird"), "auto");
+        assert_eq!(normalize_archive_retention("after_polish"), "after_polish");
+        assert_eq!(normalize_archive_retention("30d"), "30d");
+        assert_eq!(normalize_archive_retention("off"), "off");
+        assert_eq!(normalize_archive_retention("unknown"), "7d");
     }
 }

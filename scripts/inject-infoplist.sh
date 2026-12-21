@@ -17,6 +17,9 @@ fi
 KEYS=(
   NSMicrophoneUsageDescription
   NSScreenCaptureUsageDescription
+  NSAudioCaptureUsageDescription
+  NSCalendarsFullAccessUsageDescription
+  NSCalendarsUsageDescription
   NSAppleEventsUsageDescription
 )
 

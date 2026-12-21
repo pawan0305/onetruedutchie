@@ -51,6 +51,26 @@ MAX_CLUSTER_EXEMPLARS = 16
 EMBEDDING_DIM = 256
 
 
+def _profile_matches_attendees(profile_name: str, attendee_names: Optional[List[str]]) -> bool:
+    """Case-insensitive full or unambiguous first-token match against EventKit attendees."""
+    if not attendee_names or not profile_name:
+        return False
+    p_clean = profile_name.strip().lower()
+    if not p_clean:
+        return False
+    p_tokens = p_clean.split()
+    p_first = p_tokens[0] if p_tokens else ""
+    for raw in attendee_names:
+        a = str(raw or "").strip().lower()
+        if not a:
+            continue
+        if a == p_clean or p_clean in a or a in p_clean:
+            return True
+        if len(p_first) >= 3 and p_first in a.split():
+            return True
+    return False
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -344,28 +364,57 @@ class SpeakerStore:
                     return c
             return SPEAKER_PALETTE[len(self._profiles) % len(SPEAKER_PALETTE)]
 
+    def match_known_ex(
+        self,
+        emb: np.ndarray,
+        threshold: float,
+        attendee_names: Optional[List[str]] = None,
+        soft_prior_boost: float = 0.05,
+        soft_prior_floor: float = 0.46,
+    ) -> Tuple[Optional[SpeakerProfile], float, bool]:
+        """Match embedding against persistent profiles with optional EventKit soft-prior boost.
+
+        Attendees NEVER act as a hard filter (uninvited guests must never hijack a colleague's voice).
+        Boost applies only when raw cosine >= `soft_prior_floor` (0.46), and returns
+        `used_soft_prior=True` so callers avoid auto-enrolling unconfirmed soft-boosted matches.
+        """
+        with self._lock:
+            best_p: Optional[SpeakerProfile] = None
+            best_raw = -1.0
+            best_eff = -1.0
+            second_eff = -1.0
+            best_boosted = False
+            for p in self._profiles.values():
+                raw = p.score(emb)
+                eligible_prior = (
+                    raw >= soft_prior_floor
+                    and _profile_matches_attendees(p.name, attendee_names)
+                )
+                eff = raw + (soft_prior_boost if eligible_prior else 0.0)
+                if eff > best_eff:
+                    second_eff = best_eff
+                    best_eff = eff
+                    best_raw = raw
+                    best_p = p
+                    best_boosted = eligible_prior and raw < threshold
+                elif eff > second_eff:
+                    second_eff = eff
+            if best_p is None or best_eff < threshold:
+                return None, max(0.0, best_raw), False
+            if second_eff > 0 and (best_eff - second_eff) < 0.05 and best_eff < threshold + 0.10:
+                return None, best_raw, False
+            return best_p, best_raw, best_boosted
+
     def match_known(
         self,
         emb: np.ndarray,
         threshold: float,
+        attendee_names: Optional[List[str]] = None,
     ) -> Tuple[Optional[SpeakerProfile], float]:
-        with self._lock:
-            best_p: Optional[SpeakerProfile] = None
-            best_score = -1.0
-            second_score = -1.0
-            for p in self._profiles.values():
-                s = p.score(emb)
-                if s > best_score:
-                    second_score = best_score
-                    best_score = s
-                    best_p = p
-                elif s > second_score:
-                    second_score = s
-            if best_p is None or best_score < threshold:
-                return None, max(0.0, best_score)
-            if second_score > 0 and (best_score - second_score) < 0.05 and best_score < threshold + 0.10:
-                return None, best_score
-            return best_p, best_score
+        prof, raw_score, _boosted = self.match_known_ex(
+            emb, threshold=threshold, attendee_names=attendee_names
+        )
+        return prof, raw_score
 
     def record_segment_embedding(
         self,
@@ -750,6 +799,7 @@ class SessionSpeakerTracker:
         cfg: ServerConfig,
         audio_mode: str = "call",
         persist: bool = True,
+        attendee_names: Optional[List[str]] = None,
     ):
         self.session_id = session_id
         self.store = store
@@ -757,11 +807,16 @@ class SessionSpeakerTracker:
         self.cfg = cfg
         self.audio_mode = audio_mode if audio_mode in ("call", "room") else "call"
         self.persist = persist
+        self.attendee_names: List[str] = [str(n).strip() for n in (attendee_names or []) if str(n).strip()]
         self._clusters: Dict[str, SessionCluster] = {}
         self._next_anon_num = 1
         self._last_by_channel: Dict[str, Tuple[float, SpeakerMatch]] = {}
         self._mic_has_other_speakers: bool = False
         self._lock = threading.RLock()
+
+    def set_attendee_names(self, attendee_names: Optional[List[str]]) -> None:
+        with self._lock:
+            self.attendee_names = [str(n).strip() for n in (attendee_names or []) if str(n).strip()]
 
     @property
     def mic_has_other_speakers(self) -> bool:
@@ -1005,8 +1060,10 @@ class SessionSpeakerTracker:
 
             # 1. Try matching persistent known voiceprints (require >=1.1s voiced so short clips don't false-match).
             if voiced_s >= 1.1:
-                known_profile, known_score = self.store.match_known(
-                    emb, threshold=self.cfg.speaker_known_threshold
+                known_profile, known_score, used_soft_prior = self.store.match_known_ex(
+                    emb,
+                    threshold=self.cfg.speaker_known_threshold,
+                    attendee_names=self.attendee_names,
                 )
                 # In hybrid call-mode mic fallback, never re-match self_prof after rejecting self,
                 # and relax slightly (0.46) for remembered colleagues heard via room mic.
@@ -1018,6 +1075,7 @@ class SessionSpeakerTracker:
                 ):
                     known_profile = None
                     known_score = 0.0
+                    used_soft_prior = False
                 if (
                     known_profile is None
                     and self.audio_mode == "call"
@@ -1030,6 +1088,7 @@ class SessionSpeakerTracker:
                         if sc >= 0.46 and (known_profile is None or sc > known_score):
                             known_profile = p
                             known_score = sc
+                            used_soft_prior = False
                 if known_profile is not None:
                     cid = f"profile_{known_profile.id}"
                     cluster = self._clusters.get(cid)
@@ -1048,6 +1107,10 @@ class SessionSpeakerTracker:
                             segment_ids=[segment_id],
                         )
                         self._clusters[cid] = cluster
+                    elif used_soft_prior:
+                        # Soft-prior match: attach segment ID without drifting centroid/exemplars.
+                        cluster.segment_ids.append(segment_id)
+                        cluster.count += 1
                     else:
                         cluster.add_observation(
                             segment_id, emb, voiced_s, anchor_centroid=known_profile.centroid
@@ -1694,3 +1757,204 @@ def select_inlier_embeddings(
     # Place the cleanest, most prototypical sample first so it anchors exemplar retention.
     inlier_idxs.sort(key=lambda i: (float(sims[i]), float(weights[i])), reverse=True)
     return [embs[i] for i in inlier_idxs]
+
+
+def _kmeans_pp_cosine(points: np.ndarray, k: int, iters: int = 25) -> np.ndarray:
+    """Deterministic farthest-first + k-means clustering on L2-normalized spectral rows."""
+    n = points.shape[0]
+    if k <= 1 or n <= 1:
+        return np.zeros(n, dtype=np.int32)
+    k = min(k, n)
+    norms = np.clip(np.linalg.norm(points, axis=1, keepdims=True), 1e-9, None)
+    x = points / norms
+    centers = [x[0].copy()]
+    for _ in range(1, k):
+        sims = np.max(x @ np.stack(centers, axis=0).T, axis=1)
+        dists = 1.0 - sims
+        idx = int(np.argmax(dists))
+        centers.append(x[idx].copy())
+    c_mat = np.stack(centers, axis=0)
+    labels = np.zeros(n, dtype=np.int32)
+    for _ in range(iters):
+        new_labels = np.argmax(x @ c_mat.T, axis=1).astype(np.int32)
+        if np.array_equal(new_labels, labels):
+            break
+        labels = new_labels
+        for j in range(k):
+            mask = labels == j
+            if np.any(mask):
+                mean = x[mask].mean(axis=0)
+                nrm = float(np.linalg.norm(mean))
+                if nrm > 1e-9:
+                    c_mat[j] = mean / nrm
+    return labels
+
+
+def global_spectral_vbx_cluster(
+    items: List[Tuple[int, np.ndarray, float, int]],
+    store: SpeakerStore,
+    cfg: ServerConfig,
+    attendee_names: Optional[List[str]] = None,
+    max_speakers: int = 18,
+) -> Dict[int, dict]:
+    """Zero-gate pure-numpy global offline diarization + temporal Viterbi smoothing.
+
+    Handles 1..18+ speakers (no 4-speaker Sortformer cap!), eliminates single-pass online drift,
+    smooths brief `<1.6s` backchannels via log-domain HMM Viterbi decoding, and matches final
+    cluster centroids against `SpeakerStore` with EventKit soft-prior boost (`>=0.46` floor).
+
+    `items`: list of `(seg_idx, emb, voiced_secs, start_ms)`.
+    """
+    if not items:
+        return {}
+    items = sorted(items, key=lambda x: x[3])
+    n = len(items)
+    embs = np.stack([l2_normalize(it[1]) for it in items], axis=0).astype(np.float32)
+    weights = np.array([min(max(float(it[2]), 0.6), 6.0) for it in items], dtype=np.float32)
+
+    if n == 1:
+        labels = np.zeros(1, dtype=np.int32)
+    else:
+        sim = np.clip(embs @ embs.T, -1.0, 1.0)
+        # Sparse symmetrized k-NN cosine affinity graph
+        k_nn = min(max(3, int(np.sqrt(n))), n - 1)
+        aff = np.zeros((n, n), dtype=np.float32)
+        for i in range(n):
+            row = sim[i].copy()
+            row[i] = -2.0
+            nbrs = np.argpartition(row, -k_nn)[-k_nn:]
+            for j in nbrs:
+                if row[j] >= 0.24:
+                    aff[i, j] = float(row[j] ** 2)
+        aff = 0.5 * (aff + aff.T)
+        np.fill_diagonal(aff, 1.0)
+
+        deg = np.clip(aff.sum(axis=1), 1e-9, None)
+        inv_sqrt_d = 1.0 / np.sqrt(deg)
+        lap = np.eye(n, dtype=np.float32) - (inv_sqrt_d[:, None] * aff * inv_sqrt_d[None, :])
+        evals, evecs = np.linalg.eigh(lap)
+
+        k_max = min(max_speakers, n)
+        # Eigengap over low-eigenvalue cluster modes
+        best_k = 1
+        best_gap = 0.0
+        for k in range(1, min(k_max, len(evals))):
+            if evals[k - 1] > 0.42:
+                break
+            gap = float(evals[k] - evals[k - 1])
+            if gap > best_gap and evals[k - 1] <= 0.36:
+                best_gap = gap
+                best_k = k
+        if best_gap < 0.04:
+            # Conservative fallback: start with at most min(k_max, 6) if median pairwise sim is low
+            med_sim = float(np.median(sim[np.triu_indices(n, k=1)]))
+            best_k = 1 if med_sim >= 0.44 else min(k_max, 4)
+
+        spec_feats = evecs[:, :best_k]
+        labels = _kmeans_pp_cosine(spec_feats, best_k)
+
+        # Merge over-split clusters whose duration-weighted centroids agree above threshold.
+        merge_thresh = max(0.45, cfg.speaker_merge_threshold)
+        while True:
+            uniq = sorted(set(labels.tolist()))
+            if len(uniq) <= 1:
+                break
+            centroids = {}
+            for u in uniq:
+                m = labels == u
+                centroids[u] = l2_normalize((embs[m] * weights[m, None]).sum(axis=0))
+            best_pair = None
+            best_csim = merge_thresh
+            for a_i in range(len(uniq)):
+                for b_i in range(a_i + 1, len(uniq)):
+                    ua, ub = uniq[a_i], uniq[b_i]
+                    cs = float(np.dot(centroids[ua], centroids[ub]))
+                    if cs >= best_csim:
+                        best_csim = cs
+                        best_pair = (ua, ub)
+            if best_pair is None:
+                break
+            keep, drop = best_pair
+            labels[labels == drop] = keep
+
+    # Re-index cluster labels 0..C-1 and compute centroids.
+    uniq = sorted(set(labels.tolist()))
+    remap = {u: idx for idx, u in enumerate(uniq)}
+    labels = np.array([remap[int(u)] for u in labels], dtype=np.int32)
+    num_c = len(uniq)
+    centroids = np.stack(
+        [l2_normalize((embs[labels == c] * weights[labels == c, None]).sum(axis=0)) for c in range(num_c)],
+        axis=0,
+    )
+
+    # Log-domain HMM Viterbi temporal smoothing (prevents brief backchannel flips!).
+    if num_c >= 2 and n >= 3:
+        dp = np.full((n, num_c), -1e9, dtype=np.float32)
+        bt = np.zeros((n, num_c), dtype=np.int32)
+        emit = (embs @ centroids.T) * 6.0
+        dp[0] = emit[0]
+        for t in range(1, n):
+            # Shorter clips get stronger self-transition stickiness.
+            stay = 1.65 if items[t][2] < 1.6 else 0.95
+            for c in range(num_c):
+                scores = dp[t - 1].copy()
+                scores[c] += stay
+                prev_c = int(np.argmax(scores))
+                dp[t, c] = scores[prev_c] + emit[t, c]
+                bt[t, c] = prev_c
+        path = np.zeros(n, dtype=np.int32)
+        path[-1] = int(np.argmax(dp[-1]))
+        for t in range(n - 2, -1, -1):
+            path[t] = bt[t + 1, path[t + 1]]
+        labels = path
+
+    # Match surviving clusters against persistent SpeakerStore (with EventKit soft-prior boost).
+    cluster_meta: Dict[int, dict] = {}
+    anon_num = 1
+    match_thresh = max(0.46, cfg.speaker_known_threshold - 0.03)
+    for c in range(num_c):
+        m = labels == c
+        if not np.any(m):
+            continue
+        cent = l2_normalize((embs[m] * weights[m, None]).sum(axis=0))
+        prof, raw_score, _used_prior = store.match_known_ex(
+            cent,
+            threshold=match_thresh,
+            attendee_names=attendee_names,
+        )
+        if prof is not None:
+            cluster_meta[c] = {
+                "speaker": prof.name,
+                "speaker_profile_id": prof.id,
+                "speaker_cluster_id": f"profile_{prof.id}",
+                "speaker_color": prof.color,
+                "is_self": bool(prof.is_self),
+                "centroid": cent,
+            }
+        else:
+            cid = f"cluster_{anon_num}"
+            color = SPEAKER_PALETTE[(anon_num - 1) % len(SPEAKER_PALETTE)]
+            cluster_meta[c] = {
+                "speaker": f"Speaker {anon_num}",
+                "speaker_profile_id": None,
+                "speaker_cluster_id": cid,
+                "speaker_color": color,
+                "is_self": False,
+                "centroid": cent,
+            }
+            anon_num += 1
+
+    out: Dict[int, dict] = {}
+    for idx, (seg_idx, emb, _vs, _ms) in enumerate(items):
+        c = int(labels[idx])
+        meta = cluster_meta[c]
+        conf = max(0.0, float(np.dot(emb, meta["centroid"])))
+        out[seg_idx] = {
+            "speaker": meta["speaker"],
+            "speaker_profile_id": meta["speaker_profile_id"],
+            "speaker_cluster_id": meta["speaker_cluster_id"],
+            "speaker_color": meta["speaker_color"],
+            "speaker_confidence": round(conf, 3),
+            "is_self": meta["is_self"],
+        }
+    return out

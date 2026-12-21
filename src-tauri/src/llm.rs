@@ -3,13 +3,18 @@
 //!   - "anthropic" -> Anthropic Claude Haiku 4.5
 //!   - "openai"    -> Any external OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio...)
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use serde::Deserialize;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::anthropic::{AnthropicClient, ChatStreamEvent, Usage};
 use crate::openai::OpenAIClient;
+use crate::private_server::AliasedSegment;
 use crate::settings;
+use crate::state::Segment;
 
 pub enum LlmClient {
     Anthropic(AnthropicClient),
@@ -96,6 +101,225 @@ impl LlmClient {
             LlmClient::OpenAI(c) => c.chat_stream(transcript, history, question, tx).await,
         }
     }
+
+    pub async fn live_pulse_fallback(
+        &self,
+        segments: &[AliasedSegment],
+        target_language: &str,
+        prev_topic: Option<&str>,
+        glossary_terms: &[String],
+    ) -> Result<ParsedPulse> {
+        let system = live_pulse_system(target_language);
+        let user = live_pulse_user_prompt(segments, prev_topic, glossary_terms);
+        let raw = match self {
+            LlmClient::OpenAI(c) => c.single_json(&system, &user, Some(380), Some(0.2)).await?.0,
+            LlmClient::Anthropic(c) => c.summarize_with_template(&user, "executive", "", &system).await?.0,
+        };
+        Ok(parse_live_pulse_json(&raw))
+    }
+
+    pub async fn live_rescue_fallback(
+        &self,
+        mode: &str,
+        question: Option<&str>,
+        segments: &[AliasedSegment],
+        target_language: &str,
+        glossary_terms: &[String],
+    ) -> Result<ParsedRescue> {
+        let system = live_rescue_system(target_language, mode);
+        let user = live_rescue_user_prompt(mode, question, segments, glossary_terms);
+        let raw = match self {
+            LlmClient::OpenAI(c) => c.single_json(&system, &user, Some(420), Some(0.25)).await?.0,
+            LlmClient::Anthropic(c) => c.summarize_with_template(&user, "executive", "", &system).await?.0,
+        };
+        Ok(parse_live_rescue_json(&raw))
+    }
+}
+
+/// Build a capped `[S1..SN]` alias window over recent final segments plus deterministic `alias -> Uuid` map.
+pub fn build_aliased_window(
+    segments: &[Segment],
+    max_finals: usize,
+) -> (Vec<AliasedSegment>, HashMap<String, Uuid>) {
+    let finals: Vec<&Segment> = segments
+        .iter()
+        .rev()
+        .filter(|s| s.is_final && (!s.dutch.trim().is_empty() || s.english.as_deref().map(|e| !e.trim().is_empty()).unwrap_or(false)))
+        .take(max_finals)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let mut out = Vec::with_capacity(finals.len());
+    let mut map = HashMap::with_capacity(finals.len());
+    for (idx, seg) in finals.iter().enumerate() {
+        let alias = format!("S{}", idx + 1);
+        map.insert(alias.clone(), seg.id);
+        out.push(AliasedSegment {
+            alias,
+            speaker: seg.speaker.clone(),
+            text: seg.dutch.clone(),
+            english: seg.english.clone(),
+            is_self: seg.is_self,
+            started_at: Some(seg.started_at.to_rfc3339()),
+        });
+    }
+    (out, map)
+}
+
+pub fn resolve_aliases(aliases: &[String], map: &HashMap<String, Uuid>) -> Vec<Uuid> {
+    let mut out = Vec::new();
+    for a in aliases {
+        let clean = a.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_uppercase();
+        if let Some(&id) = map.get(&clean) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ParsedIdiom {
+    #[serde(default)]
+    pub term: String,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub seg_alias: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ParsedPulse {
+    #[serde(default)]
+    pub now_topic: String,
+    #[serde(default)]
+    pub rolling_2m_digest: String,
+    #[serde(default)]
+    pub open_question_for_me: Option<String>,
+    #[serde(default)]
+    pub idiom_notes: Vec<ParsedIdiom>,
+    #[serde(default)]
+    pub cited_aliases: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ParsedRescue {
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub cited_aliases: Vec<String>,
+    #[serde(default)]
+    pub source_alias: Option<String>,
+}
+
+fn extract_json_object(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}')) {
+        if end > start {
+            return Some(&s[start..=end]);
+        }
+    }
+    None
+}
+
+pub fn parse_live_pulse_json(raw: &str) -> ParsedPulse {
+    let no_think = strip_think_tags(raw);
+    let unfenced = strip_code_fences(&no_think);
+    if let Some(cand) = extract_json_object(&unfenced) {
+        if let Ok(parsed) = serde_json::from_str::<ParsedPulse>(cand) {
+            return parsed;
+        }
+    }
+    ParsedPulse {
+        now_topic: "Live conversation".to_string(),
+        rolling_2m_digest: unfenced.chars().take(240).collect(),
+        ..Default::default()
+    }
+}
+
+pub fn parse_live_rescue_json(raw: &str) -> ParsedRescue {
+    let no_think = strip_think_tags(raw);
+    let unfenced = strip_code_fences(&no_think);
+    if let Some(cand) = extract_json_object(&unfenced) {
+        if let Ok(parsed) = serde_json::from_str::<ParsedRescue>(cand) {
+            if !parsed.answer.trim().is_empty() {
+                return parsed;
+            }
+        }
+    }
+    ParsedRescue {
+        answer: unfenced.trim().to_string(),
+        cited_aliases: vec![],
+        source_alias: None,
+    }
+}
+
+fn live_pulse_system(target: &str) -> String {
+    format!(
+        "Output ONLY valid JSON in {target} summarizing the live meeting right now:\n\
+{{\"now_topic\":\"3-6 word topic\",\"rolling_2m_digest\":\"1-2 crisp sentences\",\"open_question_for_me\":null,\"idiom_notes\":[{{\"term\":\"\",\"explanation\":\"\",\"seg_alias\":\"S1\"}}],\"cited_aliases\":[\"S1\"]}}\n\
+Cite ONLY provided [S#] aliases. Never invent quotes."
+    )
+}
+
+fn live_pulse_user_prompt(
+    segments: &[AliasedSegment],
+    prev_topic: Option<&str>,
+    glossary_terms: &[String],
+) -> String {
+    let mut out = String::new();
+    if let Some(t) = prev_topic.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("Previous topic: {t}\n"));
+    }
+    if !glossary_terms.is_empty() {
+        out.push_str(&format!("Glossary terms: {}\n", glossary_terms.join(", ")));
+    }
+    out.push_str("\nRecent transcript:\n");
+    for s in segments {
+        let spk = s.speaker.as_deref().unwrap_or("Speaker");
+        out.push_str(&format!("[{}] {}: {}\n", s.alias, spk, s.text));
+    }
+    out
+}
+
+fn live_rescue_system(target: &str, mode: &str) -> String {
+    let task = match mode {
+        "catch_up" => "Summarize what happened in the last ~2 minutes in 2-3 crisp sentences.",
+        "explain_last" => "Explain/clarify the last utterance (meaning, Dutch idiom, or technical context) in 1-2 crisp sentences.",
+        "draft_reply" => "Draft ONE concise, natural reply sentence the user can say next.",
+        _ => "Answer the user's question about the meeting in 1-2 direct sentences.",
+    };
+    format!(
+        "{task} Reply in {target}. Output ONLY valid JSON:\n\
+{{\"answer\":\"...\",\"cited_aliases\":[\"S1\"],\"source_alias\":\"S1\"}}\n\
+Cite ONLY provided [S#] aliases."
+    )
+}
+
+fn live_rescue_user_prompt(
+    mode: &str,
+    question: Option<&str>,
+    segments: &[AliasedSegment],
+    glossary_terms: &[String],
+) -> String {
+    let mut out = String::new();
+    if !glossary_terms.is_empty() {
+        out.push_str(&format!("Glossary: {}\n", glossary_terms.join(", ")));
+    }
+    out.push_str("Transcript:\n");
+    for s in segments {
+        let spk = s.speaker.as_deref().unwrap_or("Speaker");
+        out.push_str(&format!("[{}] {}: {}\n", s.alias, spk, s.text));
+    }
+    if let Some(q) = question.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("\nUser question ({mode}): {q}\n"));
+    } else {
+        out.push_str(&format!("\nMode: {mode}\n"));
+    }
+    out
 }
 
 /// Normalize any requested summary template ID to one of the 5 supported templates.

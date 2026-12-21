@@ -9,7 +9,13 @@
   <key>NSMicrophoneUsageDescription</key>
   <string>OneTrueDutchie captures your microphone so it can transcribe and translate what you say in meetings.</string>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>OneTrueDutchie captures system audio so it can transcribe and translate Teams, Zoom, and other meetings.</string>
+  <string>OneTrueDutchie captures system audio (and optionally shared slides when Visual OCR is enabled) so it can transcribe and assist in meetings.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>OneTrueDutchie captures system audio from meeting apps for live transcription and speaker identification.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>OneTrueDutchie reads upcoming calendar events locally to auto-title meetings, show pre-call briefs, and improve speaker recognition. Calendar data never leaves your Mac.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>OneTrueDutchie reads upcoming calendar events locally to auto-title meetings and improve speaker recognition.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>OneTrueDutchie uses system audio for live transcription.</string>
 </dict>

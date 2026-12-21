@@ -1,86 +1,58 @@
 # OneTrueDutchie
 
-**Private, GPU-accelerated real-time meeting transcription, speaker fingerprinting, translation, and AI assistant for macOS.**
+**Sovereign, Apple Silicon + private GPU live meeting copilot for macOS.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey.svg?style=for-the-badge)](#prerequisites)
-[![v1.3.0](https://img.shields.io/badge/Release-v1.3.0-f97316?style=for-the-badge)](#quick-start)
+[![v2.0.0](https://img.shields.io/badge/Release-v2.0.0-f07d32?style=for-the-badge)](#quick-start)
 
-Built originally to translate Dutch standups into English — now a complete, privacy-first live meeting copilot running **100% on your own GPU server** over Tailscale (or optionally with cloud providers).
-
----
-
-## What’s New in v1.3 — Meeting Copilot
-
-- **Auto-Title, Auto-Tags & Auto-Summarize on Stop**: Automatically names meetings and extracts topic tags mid-meeting and on stop, optionally generates a summary right after you stop while the GPU is still warm, and adds 1-click **`✨ Auto-Title`** in the top bar and Summary pane.
-- **Allowed-Languages Filter**: Restrict multilingual auto-detection to your working languages (`NL`, `EN`, `DE`, `FR`, `ES`, `IT`, `PT`, or `All`) in **Settings (`⌘,`) → Copilot & Languages** across both Whisper and Parakeet v3 — eliminating phantom language tags on short clips and updating live mid-meeting.
-- **One-Click Speaker Re-ID & Learn My Voice from Meeting**: Re-identify speakers across any live or saved meeting against your latest voiceprints via **`🔄 Re-ID`** (100% CPU, 0 MiB VRAM), or enroll your self voiceprint in one click from your microphone segments via **Voices → ✨ Learn My Voice from Current Meeting**.
-- **Native macOS Menu Bar Tray & Silence Guard**: Live `● MM:SS` / `⏸ MM:SS` / `📞` menu bar indicator with Start/Stop, Pause/Resume, Subtitles toggle, and Free GPU Now — plus a configurable **Silence Guard** (`Off / 5m / 10m / 15m / 20m`) that prompts to keep recording, pause, or stop & summarize if speech stops.
-- **Global Cross-Meeting Search & Speaker History**: Search across every saved transcript, summary, note, and tag in **History** with highlighted snippets, match counts, speaker filter chips, `★` bookmark indicators, and click-to-jump directly to the exact matching segment.
-- **Live Bookmarks (`⌘B`), 5 Summary Templates, Interactive Checkboxes & Copy Markdown**:
-  - Press **`⌘B`** (or click `★`) to bookmark key moments and filter with **`★ Starred`**.
-  - Switch between **Executive**, **Actions**, **1:1**, **Tech**, and **Email** summary templates — each automatically highlighting your bookmarked moments and private notes.
-  - Toggle interactive `- [ ]` / `- [x]` action-item checkboxes directly in the Summary pane (persisted automatically) and copy Notion/Obsidian/Slack-ready Markdown with **`Copy MD`**.
-- **Inline Transcript Edit → Auto-Vocabulary**: Double-click any transcript line (or click `✎`) to correct text; newly entered words surface a 1-click **`+ Add "<term>" to vocabulary`** button that adds the term to custom STT hotwords live.
-- **Active Call Detection**: Zero-subprocess macOS CoreAudio monitoring detects when your microphone becomes active while idle (Zoom, Teams, Meet) and offers a dismissible 1-click **Start Recording** banner and menu bar indicator.
+Built to keep you effortlessly sharp in real-time multilingual (Dutch ↔ English and beyond) meetings — running privately on your Mac and your self-hosted GPU server over Tailscale, with **zero meeting bots** and **0 MiB idle GPU VRAM**.
 
 ---
 
-## Core Highlights
+## What’s New in v2.0
 
-- **3 Selectable STT Models in Settings (Hot-Switchable)**: Pick speed vs accuracy right from **Settings (`⌘,`) → Private GPU Server** without restarting or waking an idle GPU:
-
-  | Preset | Tier | Backend | Interim / Final | STT VRAM | LLM GPU Offload | Languages & Notes |
-  |---|---|---|---|---:|---:|---|
-  | **Parakeet TDT v3** | ⚡ Ultra-Fast | ONNX INT8 CPU (AVX-512) + Lingua LID | ~185 ms / ~450 ms | **0 MiB** | Full GPU (`ngl=36`, ~660 ms) | 25 EU languages (NL, EN, DE, FR…) — leaves 100% of VRAM for instant local translation |
-  | **Whisper Large-v3 Turbo** *(default)* | ⚖ Balanced | CUDA `int8_float16`, 1-pass LID | ~440 ms / ~500 ms | ~1.1 GB | High (`ngl=24`) | 99+ languages + NL/EN code-switching + custom vocab hotwords |
-  | **Whisper Large-v3** | 🎯 Max Accuracy | CUDA `int8_float16`, 1-pass LID | ~635 ms / ~820 ms | ~2.0 GB | Safe (`ngl=10`) | 99+ languages + custom vocab hotwords — best for heavy accents & tough jargon |
-
-- **0 MiB Idle GPU Footprint & Cold-Wake UX**: Models run inside isolated worker processes, wake on demand with clear **`Waking GPU…`** status banners in the top bar and transcript, and automatically unload back to **0 MiB VRAM** after inactivity (including silent abandoned sessions, plus a manual **Free GPU Now** button).
-- **Ultra-Fast, Zero-OOM Streaming Pipeline**:
-  - Single-pass Whisper encoder reuse during auto language detection (~390 ms saved per utterance), final-priority locking with pre-flight stale-interim cancellation, and dynamic local LLM GPU offload sized to the active STT model (zero OOMs inside 4 GB VRAM).
-  - Dual-channel **stereo audio capture** (`Mic` + `System Audio` kept separate) with hard-gated cross-channel speaker-bleed suppression before VAD, automatic ScreenCaptureKit stream recovery on display changes, and debounced AirPods/audio-route recovery.
-  - Context-aware live translation with automatic same-language skipping.
-- **Persistent Speaker Detection & Voice Fingerprinting**:
-  - Separates **You** (microphone) from **Remote speakers** (system audio) in Online Call mode, or clusters multiple voices on the mic in In-Person Room mode.
-  - Extracts 256-dim WeSpeaker ResNet293-LM voiceprints (never stores raw audio!) in SQLite on your server, overlapping speaker-change analysis concurrently with STT.
-  - Click any speaker badge once (e.g. `Speaker 2` → `Klaas`) — retroactively updates the meeting and **automatically recognizes Klaas in all future meetings**.
-  - Built-in **Voices manager** with 5-second `"Enroll My Voice"`, speaker renaming, merging, color tags, and safe two-step deletion.
-- **Native macOS Windowing & Rock-Solid Floating Subtitle Overlay**:
-  - **Dock click always opens the main window** (`RunEvent::Reopen` restores/unminimizes/focuses `main` even after closing with the red `×` or when subtitles are floating on another Space).
-  - **Fullscreen-aware floating overlay** (`NSStatusWindowLevel` + `FullScreenAuxiliary | CanJoinAllSpaces | Stationary | IgnoresCycle`) floats above fullscreen Zoom/Teams/Meet without stealing focus or cluttering Mission Control / `⌘~`.
-  - Smooth drag bar, custom macOS corner resizing, `⌖` one-click position reset, monitor-bounds clamping across mixed-DPI displays, per-channel live previews without flicker, dynamic height-aware caption slotting, and automatic silence fade.
-- **120 fps Zero-Jank UI & Targeted IPC**:
-  - Isolated zero-parent-rerender `AudioMeter`, per-channel `LivePendingSection`, and `ChatPane` token streaming; virtualized long transcripts (>150 segments); GPU-composited animations; deferred live search (`⌘F`); speaker filter chips; and Markdown rendering in **Summary** and **Ask Meeting**.
-  - Targeted per-window Rust IPC (`emit_to`), delta speaker updates, bounded WebSocket queues with reconnect watchdogs, race-free atomic persistence, **Notes** with flush-on-switch safety, **History** with drag-to-merge, and Raw / Cleaned / JSON exports.
+- **Mode-Adaptive Workspace (Zero Cockpit Clutter)**
+  - **Pre-Call Home**: Collapsible Library Sidebar (grouped by date, human durations, read-only browsing even while recording!), Calendar opt-in pre-call brief with attendee context, and one-click `Start` (`⌘⇧R`).
+  - **Live Focus (62 / 38)**: Target-first live transcript paired with a calm **Live Rescue Rail** — a lazy 2–3 line *Right Now* pulse, instant chips (*Catch up 2m*, *Explain last*, *Draft reply*), multi-turn Q&A, and an opt-in Notes tab.
+  - **Post-Call Editorial Canvas**: Clean 68ch recap document, collapsible key chapters, `/` Recipes (Executive Recap, Follow-up Email, Action List, 1:1, Tech Brief — cached separately per template in SQLite!), Top-3 unknown voice cluster triage, hover-only snippet audio replay, and a collapsible Transcript/Ask/Slides Inspector (`⌘\`).
+- **Global Ambient HUD & Rescue Sheet (`⌘⇧Space`)**
+  - Click-through target-first floating captions hidden from screen sharing by default (`NSWindowSharingType::None`).
+  - Hold **`⌥`** (or press **`⌘⇧L`**) to move, resize, mute, flag, or hide captions without leaving Zoom/Teams/Meet.
+  - Press **`⌘⇧Space`** from anywhere to summon the non-activating **Live Rescue Sheet** directly under your captions.
+- **Universal `⌘K` Command Palette & Hybrid Cross-Meeting Memory**
+  - Backed by **SQLite (WAL) + FTS5 + local vector embeddings**, searching transcripts, summaries, notes, and OCR'd slides in milliseconds.
+- **Opt-In / Auto-Expiring Local `.m4a` Audio Archive (Privacy-Honest)**
+  - Dual-track local `.m4a` recording (`0o600`, excluded from Time Machine) with configurable retention (**Off**, **Delete after polish**, **7 days** default rolling window, **30 days**, **Keep**) and a **1-click Wipe** control. Powers hover snippet replay, non-destructive post-call refinement, and retroactive voiceprint learning.
+  - Note: Unlike v1.x (which never persisted audio), v2.0 keeps a **local-only, auto-expiring** rolling buffer by default — set **Local Audio Archive → Off** in Settings anytime to disable disk recording completely.
+- **Shared-Screen Slide Recognition (Allowlisted On-Device Vision OCR)**
+  - Captures visual diffs strictly from allowlisted meeting windows (paused instantly via **Audio only for this call**), indexes slide text locally, and automatically enriches terminology for translation and search.
+- **Hybrid Compute Mode (`Automatic` | `Server Only` | `On-Device`)**
+  - Uses your private GPU server for zero-battery-drain live calls and optionally bursts to Apple Silicon (`llama-server` Metal) when plugged in for deeper post-call synthesis.
+- **Read-Only Local MCP Server**
+  - Loopback-only (`127.0.0.1`), Bearer-authed, `SQLITE_OPEN_READ_ONLY` JSON-RPC server honoring per-meeting `no_mcp` flags — with 1-click **Copy Claude / Cursor Config** in Settings. *(External cloud MCP clients may transmit retrieved snippets to their API.)*
+- **Global macOS Shortcuts & Runaway Protection**
+  - System-wide Carbon hotkeys (`⌘⇧Space`, `⌘⇧R`, `⌘⇧P`, `⌘⇧M`, `⌘⇧B`, `⌘⇧S`, `⌘⇧L`), silence auto-stop countdown, sleep observer, macOS Keychain secret storage, and strict CSP.
 
 ---
 
-## Architecture
+## Keyboard Shortcuts
 
-```
-┌────────────────────────────────────────────────────────────────────┐
-│  macOS Tauri App (React + Rust + Swift ScreenCaptureKit sidecar)   │
-│  Auto-recovering Stereo 16 kHz PCM: Ch0 = Mic · Ch1 = System       │
-│  Menu Bar Tray · CoreAudio Call Detect · Fullscreen Overlay        │
-└─────────────────────────────────┬──────────────────────────────────┘
-                                  │ WSS / HTTPS (Tailscale WireGuard + TLS + Bearer)
-                                  ▼
-┌────────────────────────────────────────────────────────────────────┐
-│  Your Private GPU Server (server/docker-compose.yml — 0 MiB idle!) │
-│  └── dutchie-api (FastAPI + WebSocket, 127.0.0.1:18765)            │
-│       ├── Hard-Gated Echo-Bleed Suppressor + Semantic Dedup        │
-│       ├── Silero VAD v5 (ONNX CPU, 0 MiB VRAM)                     │
-│       ├── WeSpeaker ResNet293-LM (ONNX CPU, AHC + Re-ID + Enroll)  │
-│       ├── Hot-Switchable STT Worker (Allowed-Languages LID filter) │
-│       │    • Parakeet TDT v3 (ONNX CPU, 0 MiB VRAM)                │
-│       │    • Whisper Large-v3 Turbo (CUDA int8_float16, ~1.1 GB)   │
-│       │    • Whisper Large-v3 (CUDA int8_float16, ~2.0 GB)         │
-│       └── On-Demand llama-server (Qwen3-4B, dynamic GPU offload)   │
-└────────────────────────────────────────────────────────────────────┘
-```
-
-Occupies **0 MiB VRAM** when idle, wakes on demand in ~2–5 s, and fits comfortably inside **4 GB VRAM** (~2.8–3.2 GB peak depending on preset) during simultaneous Dutch→English transcription and translation.
+| Shortcut | Scope | Action |
+|---|---|---|
+| `⌘⇧Space` | Global | Open / close Live Rescue Sheet |
+| `⌘⇧R` | Global | Start / End meeting |
+| `⌘⇧P` | Global | Pause / Resume recording |
+| `⌘⇧M` | Global | Mute / Unmute your mic |
+| `⌘⇧B` | Global | Flag key moment |
+| `⌘⇧S` | Global | Cycle floating captions (`Off → Dual → Target`) |
+| `⌘⇧L` | Global | Unlock / Lock floating captions (or hold `⌥`) |
+| `⌘K` | App | Command Palette & hybrid search |
+| `⌘[` | App | Toggle Library Sidebar |
+| `⌘\` | App | Toggle Post-Call Inspector |
+| `⌘F` | App | Filter transcript |
+| `⌘Z` | App | Undo last speaker edit |
+| `⌘,` | App | Open Settings |
 
 ---
 
@@ -88,15 +60,11 @@ Occupies **0 MiB VRAM** when idle, wakes on demand in ~2–5 s, and fits comfort
 
 ### 1. Deploy the Private GPU Server
 
-On any Linux machine with an NVIDIA GPU (4 GB+ VRAM), Docker + NVIDIA Container Toolkit, and Tailscale:
-
 ```bash
 git clone https://github.com/pawan0305/onetruedutchie.git
 cd onetruedutchie
 bash server/deploy.sh <your-ssh-host> 8448
 ```
-
-This syncs `server/`, generates a secure Bearer token at `/etc/onetruedutchie/api_token`, downloads the quantized local LLM, builds and starts the GPU containers bound strictly to `127.0.0.1:18765`, and exposes them privately over Tailscale Serve HTTPS (`https://<your-server>.<your-tailnet>.ts.net:8448`).
 
 ### 2. Build & Install the macOS App
 
@@ -104,41 +72,19 @@ This syncs `server/`, generates a secure Bearer token at `/etc/onetruedutchie/ap
 bash scripts/install.sh
 ```
 
-Launch `/Applications/OneTrueDutchie.app`:
-1. Open **Settings (`⌘,`) → Private GPU Server**
-2. Paste your Tailscale Serve URL + Bearer token and click **⚡ Test Connection**
-3. Pick your preferred **Transcription Model** (`Parakeet TDT v3`, `Whisper Large-v3 Turbo`, or `Whisper Large-v3`)
-4. Open **Voices** → **🎙 Record 5s** (or **✨ Learn My Voice from Current Meeting** after your first call) to enroll your own voiceprint
-5. Optional: open **Settings (`⌘,`) → Copilot & Languages** to set your **Allowed Languages**, **Auto-Title / Auto-Summarize**, **Active Call Detection**, and **Silence Guard**
-6. Press **Start (`⌘⇧R`)** and grant macOS **Screen Recording** + **Microphone** permissions (quit `⌘Q` and relaunch once after first TCC grant)
-
-*(Optional cloud fallback for Deepgram Nova-3 + Anthropic Claude / OpenAI / Ollama remains available under Settings → Cloud / External Fallback.)*
-
----
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| `⌘⇧R` | Start / Stop meeting |
-| `⌘⇧P` | Pause / Resume recording |
-| `⌘⇧M` | Mute / Unmute your mic (remote call audio stays recorded) |
-| `⌘⇧S` | Cycle floating subtitle overlay (`Off → Dual → Target`) |
-| `⌘B` | Bookmark latest finalized transcript segment |
-| `⌘F` | Search transcript |
-| `⌘,` | Open Settings |
+Launch `/Applications/OneTrueDutchie.app`, open **Settings (`⌘,`) → Privacy & Integrations**, paste your Tailscale Serve URL and Bearer token (saved in macOS Keychain), grant Screen Recording + Microphone permissions when prompted, and press **`⌘⇧R`** to start.
 
 ---
 
 ## Prerequisites
 
 | Tool | Min version |
-|------|-------------|
+|---|---|
 | macOS | 13 Ventura (Apple Silicon recommended) |
 | Xcode Command Line Tools | `xcode-select --install` |
-| Rust | stable (auto-installed by `scripts/setup.sh`) |
+| Rust | stable |
 | Node.js | 20+ |
-| GPU Server (optional for cloud mode) | Linux + NVIDIA GPU (4 GB+ VRAM) + Docker + NVIDIA Container Toolkit |
+| GPU Server (optional for local/cloud mode) | Linux + NVIDIA GPU (4 GB+ VRAM) + Docker + NVIDIA Container Toolkit |
 
 ---
 

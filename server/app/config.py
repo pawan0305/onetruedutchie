@@ -49,6 +49,47 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+_GLOSSARY_STOPWORDS = frozenset({
+    "mute", "unmute", "share", "share screen", "participants", "participant", "chat",
+    "leave", "end", "record", "recording", "settings", "more", "reactions", "raise hand",
+    "zoom", "microsoft teams", "teams", "google meet", "meet", "slack", "huddle",
+    "video", "audio", "camera", "microphone", "screen", "window", "view", "gallery",
+    "speaker", "you", "host", "co-host", "file", "edit", "help", "cancel", "ok", "save",
+    "copy", "paste", "close", "open", "menu", "home", "back", "next", "loading",
+})
+
+
+def filter_glossary_terms(raw_terms: Iterable[str], max_terms: int = 30) -> List[str]:
+    """Filter OCR/EventKit vocabulary hints aggressively to prevent UI-chrome hallucinations."""
+    out: List[str] = []
+    seen = set()
+    for raw in raw_terms or []:
+        t = " ".join(str(raw or "").strip().split())
+        if not t or len(t) < 2 or len(t) > 48:
+            continue
+        low = t.lower()
+        if low in _GLOSSARY_STOPWORDS:
+            continue
+        if "http://" in low or "https://" in low or "www." in low or "@" in low:
+            continue
+        if not any(ch.isalpha() for ch in t):
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(t)
+        if len(out) >= max_terms:
+            break
+    return out
+
+
 def build_stt_presets() -> Dict[str, SttPreset]:
     compute_override = os.environ.get("WHISPER_COMPUTE_TYPE", "").strip()
     gpu_compute = compute_override if compute_override in ("int8_float16", "float16", "int8") else "int8_float16"
@@ -291,14 +332,28 @@ class ServerConfig:
     llm_threads: int = int(os.environ.get("LLM_THREADS", "6"))
     llm_base_url: str = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:18766/v1")
     llm_concurrency: int = int(os.environ.get("LLM_CONCURRENCY", "2"))
+    llm_spec_type: str = os.environ.get("LLM_SPEC_TYPE", "ngram-mod").strip()
+    llm_spec_ngram_match: int = _env_int("LLM_SPEC_NGRAM_MATCH", 24)
+    llm_spec_ngram_min: int = _env_int("LLM_SPEC_NGRAM_MIN", 48)
+    llm_spec_ngram_max: int = _env_int("LLM_SPEC_NGRAM_MAX", 64)
+    llm_cache_reuse: int = _env_int("LLM_CACHE_REUSE", 256)
 
-    # Streaming VAD & snappy sentence-boundary segmentation
+    # Streaming VAD & snappy sentence-boundary segmentation + Smart Turn v3 (Dutch SOV fix)
     vad_threshold: float = float(os.environ.get("VAD_THRESHOLD", "0.45"))
     vad_min_silence_ms: int = int(os.environ.get("VAD_MIN_SILENCE_MS", "450"))
+    vad_smart_max_silence_ms: int = _env_int("VAD_SMART_MAX_SILENCE_MS", 1400)
     vad_min_speech_ms: int = int(os.environ.get("VAD_MIN_SPEECH_MS", "160"))
     vad_soft_utterance_s: float = float(os.environ.get("VAD_SOFT_UTTERANCE_S", "3.8"))
     vad_max_utterance_s: float = float(os.environ.get("VAD_MAX_UTTERANCE_S", "7.5"))
     interim_interval_ms: int = int(os.environ.get("INTERIM_INTERVAL_MS", "350"))
+    smart_turn_enabled: bool = _env_bool("SMART_TURN_ENABLED", True)
+    smart_turn_threshold: float = float(os.environ.get("SMART_TURN_THRESHOLD", "0.50"))
+    smart_turn_intra_threads: int = _env_int("SMART_TURN_INTRA_THREADS", 2)
+
+    # Ungated CPU ONNX multilingual text embedder (0 MiB VRAM fallback for /v1/embed)
+    embed_model_repo: str = os.environ.get("EMBED_MODEL_REPO", "Xenova/multilingual-e5-small").strip()
+    embed_intra_threads: int = _env_int("EMBED_INTRA_THREADS", 3)
+    embed_idle_unload_s: int = _env_int("EMBED_IDLE_UNLOAD_S", 300)
 
     # Speaker fingerprinting (WeSpeaker ONNX on CPU, 0 MiB VRAM)
     speaker_model: str = os.environ.get("SPEAKER_MODEL", "wespeaker_en_voxceleb_resnet293_LM.onnx")
@@ -317,6 +372,14 @@ class ServerConfig:
     @property
     def silero_vad_path(self) -> Path:
         return self.models_dir / "silero_vad_v5.onnx"
+
+    @property
+    def smart_turn_path(self) -> Path:
+        return self.models_dir / "smart_turn_v3.2.onnx"
+
+    @property
+    def embed_dir(self) -> Path:
+        return self.models_dir / "embed"
 
     @property
     def wespeaker_path(self) -> Path:
@@ -338,4 +401,5 @@ def load_config() -> ServerConfig:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
     cfg.onnx_asr_dir.mkdir(parents=True, exist_ok=True)
+    cfg.embed_dir.mkdir(parents=True, exist_ok=True)
     return cfg

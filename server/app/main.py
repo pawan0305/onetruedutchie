@@ -7,14 +7,17 @@ import base64
 import hmac
 import json
 import logging
+import os
 import subprocess
+import tempfile
 import time
 from contextlib import asynccontextmanager
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Dict, List, Literal, Optional
 
 import httpx
 import numpy as np
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -26,8 +29,12 @@ from .config import (
     normalize_allowed_languages,
     resolve_stt_preset_id,
 )
+from .embedder import MultilingualTextEmbedder
 from .gpu_manager import ManagedLlamaServer
+from .llm_router import LlmBusyError, LlmPriorityRouter
 from .pipeline import SessionConfig, StreamingPipeline
+from .polish import PolishCancelledError, PolishCoordinator
+from .smart_turn import SmartTurnV3
 from .speakers import SpeakerEmbedder, SpeakerStore, reidentify_session, select_inlier_embeddings
 from .stt import SttEngine
 from .translator import LocalTranslator
@@ -43,12 +50,23 @@ logger = logging.getLogger("dutchie.server")
 class ServerRuntime:
     def __init__(self, cfg: ServerConfig):
         self.cfg = cfg
-        # CPU-only ONNX models (~130 MB RAM, 0 MiB GPU VRAM): always ready instantly.
+        # CPU-only ONNX models (~140 MB RAM, 0 MiB GPU VRAM): always ready instantly.
         self.vad = SileroVadModel(cfg.silero_vad_path)
+        self.smart_turn = SmartTurnV3(
+            cfg.smart_turn_path,
+            enabled=cfg.smart_turn_enabled,
+            intra_threads=cfg.smart_turn_intra_threads,
+        )
         self.embedder = SpeakerEmbedder(
             cfg.wespeaker_path,
             self.vad,
             intra_threads=cfg.speaker_intra_threads,
+        )
+        self.text_embedder = MultilingualTextEmbedder(
+            cfg.embed_dir,
+            repo=cfg.embed_model_repo,
+            intra_threads=cfg.embed_intra_threads,
+            idle_unload_s=cfg.embed_idle_unload_s,
         )
         self.speakers = SpeakerStore(cfg.db_path, model_name=self.embedder.model_name)
         # STT + LLM start sleeping (0 MiB VRAM) and wake automatically on use!
@@ -57,7 +75,17 @@ class ServerRuntime:
             cfg,
             get_gpu_layers=lambda: self.whisper.active_preset.llm_gpu_layers,
         )
-        self.translator = LocalTranslator(cfg, self.llama)
+        self.router = LlmPriorityRouter(cfg, self.llama)
+        self.translator = LocalTranslator(cfg, self.llama, router=self.router)
+        self.polish = PolishCoordinator(
+            cfg=cfg,
+            vad=self.vad,
+            stt=self.whisper,
+            embedder=self.embedder,
+            speakers=self.speakers,
+            llama=self.llama,
+            router=self.router,
+        )
         self.active_sessions: Dict[str, StreamingPipeline] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -131,6 +159,12 @@ async def gpu_idle_watchdog() -> None:
             await asyncio.to_thread(runtime.whisper.unload)
         if runtime.llama.is_running and (now - runtime.llama.last_used) >= idle_limit:
             await runtime.llama.stop()
+        if (
+            runtime.text_embedder.is_loaded
+            and runtime.cfg.embed_idle_unload_s > 0
+            and (now - runtime.text_embedder.last_used) >= runtime.cfg.embed_idle_unload_s
+        ):
+            await asyncio.to_thread(runtime.text_embedder.unload)
 
 
 @asynccontextmanager
@@ -152,11 +186,13 @@ async def lifespan(_app: FastAPI):
     watchdog.cancel()
     if runtime:
         await asyncio.to_thread(runtime.whisper.unload)
+        await asyncio.to_thread(runtime.text_embedder.unload)
         await runtime.llama.stop()
         await runtime.translator.close()
+        await runtime.router.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="1.3.1", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="2.0.0", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -225,7 +261,7 @@ async def health():
     gpu_state = "active" if (stt_loaded or llm_loaded) else "sleeping"
     return {
         "ok": True,
-        "version": "1.3.0",
+        "version": "2.0.0",
         "gpu_state": gpu_state,
         "stt_loaded": stt_loaded,
         "stt_loading": stt_loading,
@@ -237,6 +273,9 @@ async def health():
         "llm_gpu_layers": runtime.llama.active_ngl if llm_loaded else runtime.llama.target_gpu_layers(),
         "idle_unload_s": runtime.cfg.gpu_idle_unload_s,
         "speaker_model": runtime.cfg.speaker_model,
+        "smart_turn_enabled": runtime.smart_turn.available,
+        "embed_model": runtime.cfg.embed_model_repo,
+        "polish_active": runtime.polish.active_meeting_id,
         "llm_ok": True,
         "llm_model": runtime.cfg.llm_model_name,
         "gpu": gpu,
@@ -627,6 +666,160 @@ async def delete_speaker(speaker_id: str):
     return {"deleted": True}
 
 
+# ---------- v2.0 Live Pulse, Live Rescue, Preemptible Polish & CPU Embeddings ----------
+
+
+class LivePulseReq(BaseModel):
+    session_id: Optional[str] = None
+    segments: List[dict] = []
+    target_language: str = "English"
+    prev_topic: Optional[str] = None
+    glossary_terms: List[str] = []
+
+
+class LiveRescueReq(BaseModel):
+    session_id: Optional[str] = None
+    mode: str = "ask"
+    question: Optional[str] = None
+    segments: List[dict] = []
+    history: List[dict] = []
+    target_language: str = "English"
+    glossary_terms: List[str] = []
+
+
+class EmbedReq(BaseModel):
+    texts: List[str]
+    model: Optional[str] = None
+    input_type: Literal["none", "query", "passage"] = "none"
+
+
+@app.post("/v1/live/pulse", dependencies=[Depends(require_auth)])
+async def live_pulse(req: LivePulseReq):
+    """P2 abortable lazy rolling 2-3 line live pulse (yields immediately to P0/P1 with HTTP 429)."""
+    assert runtime is not None
+    try:
+        return await runtime.router.live_pulse(
+            segments=req.segments,
+            target_language=req.target_language,
+            prev_topic=req.prev_topic,
+            glossary_terms=req.glossary_terms,
+        )
+    except LlmBusyError:
+        raise HTTPException(status_code=429, detail="llm_busy_higher_priority")
+    except Exception as exc:
+        logger.warning("Live pulse failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"Live pulse error: {exc}")
+
+
+@app.post("/v1/live/rescue", dependencies=[Depends(require_auth)])
+async def live_rescue(req: LiveRescueReq):
+    """P0 Slot-0 pinned interactive rescue (`catch_up` | `explain_last` | `draft_reply` | `ask`)."""
+    assert runtime is not None
+    try:
+        return await runtime.router.live_rescue(
+            mode=req.mode,
+            segments=req.segments,
+            target_language=req.target_language,
+            question=req.question,
+            history=req.history,
+            glossary_terms=req.glossary_terms,
+        )
+    except Exception as exc:
+        logger.warning("Live rescue failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"Live rescue error: {exc}")
+
+
+@app.post("/v1/embed", dependencies=[Depends(require_auth)])
+async def embed_texts(req: EmbedReq):
+    """Ungated CPU ONNX multilingual text embeddings (384-dim L2-normalized, 0 MiB VRAM)."""
+    assert runtime is not None
+    if not req.texts:
+        return {"model": runtime.cfg.embed_model_repo, "dim": 384, "vectors": []}
+    if len(req.texts) > 256:
+        raise HTTPException(status_code=400, detail="Maximum 256 texts per /v1/embed request")
+    try:
+        model_name, dim, vectors = await asyncio.to_thread(
+            runtime.text_embedder.embed,
+            req.texts,
+            req.input_type,
+        )
+        return {"model": model_name, "dim": dim, "vectors": vectors}
+    except Exception as exc:
+        logger.warning("Embedding request failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Embedding error: {exc}")
+
+
+@app.post("/v1/meetings/{meeting_id}/polish", dependencies=[Depends(require_auth)])
+async def polish_meeting(
+    meeting_id: str,
+    metadata: str = Form(default="{}"),
+    audio: Optional[UploadFile] = File(default=None),
+):
+    """Preemptible post-call polish (streams upload directly to tempfile, 0 MiB idle VRAM)."""
+    assert runtime is not None
+    if runtime.active_sessions:
+        raise HTTPException(status_code=409, detail="live_session_active")
+    try:
+        meta_obj = json.loads(metadata or "{}")
+        if not isinstance(meta_obj, dict):
+            meta_obj = {}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid metadata JSON: {exc}")
+
+    tmp_path: Optional[Path] = None
+    try:
+        if audio is not None:
+            raw_name = audio.filename or "audio.m4a"
+            suffix = Path(raw_name).suffix.lower() or ".m4a"
+            if suffix not in (".m4a", ".mp4", ".opus", ".ogg", ".wav", ".flac", ".mp3", ".webm"):
+                suffix = ".m4a"
+            fd, tmp_name = tempfile.mkstemp(prefix="dutchie_upload_", suffix=suffix)
+            tmp_path = Path(tmp_name)
+            total_written = 0
+            max_bytes = 250 * 1024 * 1024  # 250 MiB safety cap (~10+ hrs Opus / ~6+ hrs AAC)
+            with os.fdopen(fd, "wb") as out_f:
+                while True:
+                    chunk = await audio.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > max_bytes:
+                        raise HTTPException(status_code=413, detail="Uploaded audio exceeds 250 MiB cap")
+                    out_f.write(chunk)
+            await audio.close()
+
+        return await runtime.polish.run_polish(
+            meeting_id=meeting_id,
+            audio_path=tmp_path,
+            metadata=meta_obj,
+            has_live_sessions=bool(runtime.active_sessions),
+        )
+    except PolishCancelledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except RuntimeError as exc:
+        code = 409 if str(exc) in ("live_session_active", "polish_already_running") else 500
+        raise HTTPException(status_code=code, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Polish failed for %s: %s", meeting_id, exc)
+        raise HTTPException(status_code=500, detail=f"Polish error: {exc}")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+@app.delete("/v1/meetings/{meeting_id}/polish", dependencies=[Depends(require_auth)])
+async def cancel_polish(meeting_id: str):
+    """Cancel an in-flight polish job cleanly."""
+    assert runtime is not None
+    cancelled = runtime.polish.cancel(meeting_id, reason="cancelled_by_client")
+    return {"ok": True, "meeting_id": meeting_id, "cancelled": cancelled}
+
+
 # ---------- On-Demand OpenAI-Compatible Local GPU LLM Proxy ----------
 
 
@@ -754,10 +947,15 @@ async def ws_transcribe(ws: WebSocket):
                 translate=bool(msg.get("translate", True)),
                 keywords=list(msg.get("keywords") or []),
                 allowed_languages=allowed_languages,
+                attendee_names=list(msg.get("attendee_names") or []),
+                glossary_terms=list(msg.get("glossary_terms") or []),
                 stt_model=str(req_model).strip() if req_model else None,
             )
         elif "bytes" in first and first["bytes"]:
             initial_audio = first["bytes"]
+
+        # Preempt any in-flight post-call polish immediately so live meetings ALWAYS win!
+        runtime.polish.preempt_all(reason="live_session_started")
 
         # Apply requested STT preset before waking worker (fallback cleanly if invalid).
         if scfg.stt_model:
@@ -778,6 +976,7 @@ async def ws_transcribe(ws: WebSocket):
             embedder=runtime.embedder,
             translator=runtime.translator,
             send_json=send_json,
+            smart_turn=runtime.smart_turn,
         )
         runtime.active_sessions[session_id] = pipeline
 

@@ -14,6 +14,7 @@ RUN mkdir -p /opt/llama && mv /app/* /opt/llama/
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    ffmpeg \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 

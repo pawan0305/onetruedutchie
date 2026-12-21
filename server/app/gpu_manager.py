@@ -40,6 +40,7 @@ class ManagedLlamaServer:
         self._starting = False
         self._ready = False
         self._active_ngl: Optional[int] = None
+        self._spec_supported: bool = bool(cfg.llm_spec_type and cfg.llm_spec_type.lower() != "none")
         self._stderr_tail: Deque[str] = deque(maxlen=80)
         self._stderr_thread: Optional[threading.Thread] = None
 
@@ -116,14 +117,19 @@ class ManagedLlamaServer:
                 return True
             return False
 
-    async def ensure_running(self) -> None:
-        """Start llama-server if not already healthy; takes ~1.5-2.5s from SSD cache."""
+    async def ensure_running(self, override_ngl: Optional[int] = None) -> None:
+        """Start llama-server if not already healthy; takes ~1.5-2.5s from SSD cache.
+
+        When `override_ngl` is provided (e.g. post-call polish with STT unloaded -> 36 layers),
+        restarts with full GPU offload and upgrades KV cache to q8_0 when headroom allows.
+        """
         self.touch()
-        if self.is_ready:
+        desired_ngl = max(0, int(override_ngl)) if override_ngl is not None else self.target_gpu_layers()
+        if self.is_ready and (override_ngl is None or self._active_ngl == desired_ngl):
             return
         async with self._lock:
             self.touch()
-            if self.is_ready:
+            if self.is_ready and (override_ngl is None or self._active_ngl == desired_ngl):
                 return
             if self.is_running:
                 await self._kill_proc_locked()
@@ -133,75 +139,102 @@ class ManagedLlamaServer:
             if not os.path.exists(self.cfg.llm_bin):
                 raise RuntimeError(f"llama-server binary missing at {self.cfg.llm_bin}")
 
-            ngl = self.target_gpu_layers()
-            cmd = [
-                self.cfg.llm_bin,
-                "--model", str(model_path),
-                "--alias", self.cfg.llm_model_name,
-                "--host", "127.0.0.1",
-                "--port", str(self.cfg.llm_port),
-                "--n-gpu-layers", str(ngl),
-                "--ctx-size", str(self.cfg.llm_ctx_size),
-                "--parallel", str(self.cfg.llm_parallel),
-                "--kv-unified",
-                "--flash-attn", "on",
-                "--cache-type-k", "q4_0",
-                "--cache-type-v", "q4_0",
-                "--cache-reuse", "256",
-                "--threads", str(self.cfg.llm_threads),
-            ]
+            ngl = desired_ngl
+            # Upgrade KV cache precision to q8_0 when GPU has full headroom (Parakeet CPU / standalone polish),
+            # keeping q4_0 when co-resident with CUDA Whisper inside 4 GB VRAM.
+            kv_type = "q8_0" if ngl >= 32 else "q4_0"
+
+            def _build_cmd(with_spec: bool) -> list[str]:
+                base = [
+                    self.cfg.llm_bin,
+                    "--model", str(model_path),
+                    "--alias", self.cfg.llm_model_name,
+                    "--host", "127.0.0.1",
+                    "--port", str(self.cfg.llm_port),
+                    "--n-gpu-layers", str(ngl),
+                    "--ctx-size", str(self.cfg.llm_ctx_size),
+                    "--parallel", str(self.cfg.llm_parallel),
+                    "--kv-unified",
+                    "--flash-attn", "on",
+                    "--cache-type-k", kv_type,
+                    "--cache-type-v", kv_type,
+                    "--cache-reuse", str(max(0, self.cfg.llm_cache_reuse)),
+                    "--threads", str(self.cfg.llm_threads),
+                ]
+                if with_spec and self.cfg.llm_spec_type.lower() == "ngram-mod":
+                    base.extend([
+                        "--spec-type", "ngram-mod",
+                        "--spec-ngram-mod-n-match", str(self.cfg.llm_spec_ngram_match),
+                        "--spec-ngram-mod-n-min", str(self.cfg.llm_spec_ngram_min),
+                        "--spec-ngram-mod-n-max", str(self.cfg.llm_spec_ngram_max),
+                    ])
+                return base
+
             env = os.environ.copy()
             llama_dir = os.path.dirname(self.cfg.llm_bin)
             prev_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{llama_dir}:{prev_ld}" if prev_ld else llama_dir
 
-            logger.info(
-                "Waking local GPU LLM (%s, ngl=%d, ctx=%d)...",
-                self.cfg.llm_model_name,
-                ngl,
-                self.cfg.llm_ctx_size,
-            )
-            t0 = time.perf_counter()
-            self._starting = True
-            self._active_ngl = ngl
-            try:
-                self._proc = subprocess.Popen(
-                    cmd,
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
+            for attempt in range(2):
+                use_spec = self._spec_supported and attempt == 0
+                cmd = _build_cmd(use_spec)
+                logger.info(
+                    "Waking local GPU LLM (%s, ngl=%d, ctx=%d, kv=%s, spec=%s)...",
+                    self.cfg.llm_model_name,
+                    ngl,
+                    self.cfg.llm_ctx_size,
+                    kv_type,
+                    "ngram-mod" if use_spec else "off",
                 )
-                if self._proc.stderr is not None:
-                    self._start_stderr_drain(self._proc.stderr)
-                health_url = f"http://127.0.0.1:{self.cfg.llm_port}/health"
-                async with httpx.AsyncClient(timeout=2.0) as client:
-                    deadline = time.monotonic() + 45.0
-                    while time.monotonic() < deadline:
-                        if self._proc.poll() is not None:
-                            await asyncio.sleep(0.05)
-                            err_tail = self.recent_stderr(600)
-                            self._proc = None
-                            self._active_ngl = None
-                            raise RuntimeError(f"llama-server exited early: {err_tail}")
-                        try:
-                            r = await client.get(health_url)
-                            if r.status_code == 200:
-                                self._ready = True
-                                logger.info(
-                                    "Local GPU LLM awake in %.2fs (ngl=%d)",
-                                    time.perf_counter() - t0,
-                                    ngl,
-                                )
-                                self.touch()
-                                return
-                        except Exception:
-                            pass
-                        await asyncio.sleep(0.15)
-                await self._kill_proc_locked()
-                raise RuntimeError("Timed out waiting for llama-server to wake")
-            finally:
-                self._starting = False
+                t0 = time.perf_counter()
+                self._starting = True
+                self._active_ngl = ngl
+                try:
+                    self._proc = subprocess.Popen(
+                        cmd,
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        start_new_session=True,
+                    )
+                    if self._proc.stderr is not None:
+                        self._start_stderr_drain(self._proc.stderr)
+                    health_url = f"http://127.0.0.1:{self.cfg.llm_port}/health"
+                    async with httpx.AsyncClient(timeout=2.0) as client:
+                        deadline = time.monotonic() + 45.0
+                        while time.monotonic() < deadline:
+                            if self._proc.poll() is not None:
+                                await asyncio.sleep(0.05)
+                                err_tail = self.recent_stderr(600)
+                                self._proc = None
+                                self._active_ngl = None
+                                # Auto-fallback cleanly if container's llama-server doesn't support --spec-type ngram-mod.
+                                if use_spec and ("invalid argument" in err_tail.lower() or "unknown" in err_tail.lower() or "spec" in err_tail.lower()):
+                                    logger.warning("llama-server rejected ngram-mod flags; retrying without speculative decoding")
+                                    self._spec_supported = False
+                                    break
+                                raise RuntimeError(f"llama-server exited early: {err_tail}")
+                            try:
+                                r = await client.get(health_url)
+                                if r.status_code == 200:
+                                    self._ready = True
+                                    logger.info(
+                                        "Local GPU LLM awake in %.2fs (ngl=%d, kv=%s, spec=%s)",
+                                        time.perf_counter() - t0,
+                                        ngl,
+                                        kv_type,
+                                        "ngram-mod" if use_spec else "off",
+                                    )
+                                    self.touch()
+                                    return
+                            except Exception:
+                                pass
+                            await asyncio.sleep(0.15)
+                        else:
+                            await self._kill_proc_locked()
+                            raise RuntimeError("Timed out waiting for llama-server to wake")
+                finally:
+                    self._starting = False
 
     async def _kill_proc_locked(self) -> None:
         self._ready = False

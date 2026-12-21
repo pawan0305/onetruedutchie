@@ -1,16 +1,33 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ArchiveRetention,
+  ArchiveStats,
   AssignSpeakerResult,
   AudioLevel,
   AutoTitleResult,
+  CalendarStatusResult,
   CallDetectedPayload,
+  CallPreBriefPayload,
+  ComputeMode,
   DgStatusPayload,
+  FlagFlashPayload,
+  HudOptionHeldPayload,
+  HudRescueTogglePayload,
+  LivePulse,
+  LiveRescueMode,
+  LiveRescueResult,
+  McpClientConfig,
   Meeting,
+  MeetingAudioInfo,
+  MeetingBeat,
   MeetingCost,
   MeetingSearchHit,
+  MeetingSlide,
   MeetingSummaryRow,
   OverlayHydratePayload,
+  PolishAppliedPayload,
+  PolishStatus,
   Segment,
   SegmentSpeakerUpdatedPayload,
   SegmentUpdatedPayload,
@@ -20,12 +37,19 @@ import type {
   ServerStatusPayload,
   SettingsView,
   SilenceAlertPayload,
+  SilenceCountdownPayload,
+  SpeakerDossier,
   SpeakerProfile,
   SttModelsResponse,
   SttModelSwitchResult,
   SummarizeResult,
+  SummaryRecord,
   SummaryTemplateId,
+  SystemComputeStatus,
   TrayActionPayload,
+  UnknownSpeakerCluster,
+  UpcomingMeeting,
+  VisualStatePayload,
 } from "./types";
 
 export const api = {
@@ -46,6 +70,47 @@ export const api = {
       serverToken: cfg.serverToken,
       audioMode: cfg.audioMode,
     }),
+  setV2Settings: (cfg: {
+    computeMode?: ComputeMode;
+    m5AcSynthesisEnabled?: boolean;
+    localLlmPath?: string;
+    localLlmModelPath?: string;
+    archiveRetention?: ArchiveRetention;
+    visualOcrEnabled?: boolean;
+    audioOnlyDefault?: boolean;
+    calendarEnabled?: boolean;
+    silenceAutoStopMins?: number;
+    overlaySharingHidden?: boolean;
+  }) =>
+    invoke<SettingsView>("set_v2_settings", {
+      computeMode: cfg.computeMode,
+      m5AcSynthesisEnabled: cfg.m5AcSynthesisEnabled,
+      localLlmPath: cfg.localLlmPath,
+      localLlmModelPath: cfg.localLlmModelPath,
+      archiveRetention: cfg.archiveRetention,
+      visualOcrEnabled: cfg.visualOcrEnabled,
+      audioOnlyDefault: cfg.audioOnlyDefault,
+      calendarEnabled: cfg.calendarEnabled,
+      silenceAutoStopMins: cfg.silenceAutoStopMins,
+      overlaySharingHidden: cfg.overlaySharingHidden,
+    }),
+  setMcpConfig: (cfg: { enabled: boolean; port?: number; rotateToken?: boolean }) =>
+    invoke<SettingsView>("set_mcp_config", {
+      enabled: cfg.enabled,
+      port: cfg.port,
+      rotateToken: cfg.rotateToken,
+    }),
+  getMcpClientConfig: () => invoke<McpClientConfig>("get_mcp_client_config"),
+  setMeetingNoMcp: (id: string, noMcp: boolean) =>
+    invoke<boolean>("set_meeting_no_mcp", { id, noMcp }),
+  setMeetingAudioOnly: (audioOnly: boolean) =>
+    invoke<boolean>("set_meeting_audio_only", { audioOnly }),
+  setVisualOcrPaused: (paused: boolean) =>
+    invoke<boolean>("set_visual_ocr_paused", { paused }),
+  setOverlaySharingHidden: (hidden: boolean) =>
+    invoke<SettingsView>("set_overlay_sharing_hidden", { hidden }),
+  setOverlayRescueOpen: (open: boolean) =>
+    invoke<boolean>("set_overlay_rescue_open", { open }),
   checkServerHealth: (serverUrl?: string, serverToken?: string) =>
     invoke<ServerHealth>("check_server_health", { serverUrl, serverToken }),
   listServerSttModels: () =>
@@ -99,8 +164,31 @@ export const api = {
     }),
   dismissCallAlert: () => invoke<void>("dismiss_call_alert"),
 
-  // Persistent speaker voiceprints
+  // Live Pulse & Rescue
+  requestLivePulse: (meetingId?: string) =>
+    invoke<LivePulse>("request_live_pulse", { meetingId }),
+  liveRescue: (params: {
+    mode: LiveRescueMode;
+    question?: string;
+    meetingId?: string;
+  }) =>
+    invoke<LiveRescueResult>("live_rescue", {
+      mode: params.mode,
+      question: params.question,
+      meetingId: params.meetingId,
+    }),
+
+  // Persistent speaker voiceprints & dossiers
   listSpeakers: () => invoke<SpeakerProfile[]>("list_speakers"),
+  getSpeakerDossier: (params: { profileId?: string; name?: string }) =>
+    invoke<SpeakerDossier>("get_speaker_dossier", {
+      profileId: params.profileId,
+      name: params.name,
+    }),
+  getUnknownSpeakerClusters: (id: string) =>
+    invoke<UnknownSpeakerCluster[]>("get_unknown_speaker_clusters", { id }),
+  undoLastSpeakerEdit: (meetingId: string) =>
+    invoke<Meeting | null>("undo_last_speaker_edit", { meetingId }),
   enrollVoiceSample: (params: {
     name: string;
     isSelf: boolean;
@@ -154,7 +242,7 @@ export const api = {
   enrollSelfFromMeeting: (id?: string, name?: string) =>
     invoke<SpeakerProfile>("enroll_self_from_meeting", { id, name }),
 
-  // Meetings
+  // Meetings, Summaries, Beats, Slides & Audio Archive
   setMeetingNotes: (id: string | undefined, notes: string) =>
     invoke<void>("set_meeting_notes", { id, notes }),
   setMeetingTags: (id: string | undefined, tags: string[]) =>
@@ -175,6 +263,30 @@ export const api = {
     invoke<void>("rename_meeting", { id, title }),
   mergeMeetings: (source: string, target: string) =>
     invoke<void>("merge_meetings", { source, target }),
+  getMeetingSummaries: (id: string) =>
+    invoke<SummaryRecord[]>("get_meeting_summaries", { id }),
+  getMeetingBeats: (id: string) =>
+    invoke<MeetingBeat[]>("get_meeting_beats", { id }),
+  getMeetingSlides: (id: string) =>
+    invoke<MeetingSlide[]>("get_meeting_slides", { id }),
+  getMeetingAudioInfo: (id: string) =>
+    invoke<MeetingAudioInfo>("get_meeting_audio_info", { id }),
+  deleteMeetingAudio: (id: string) =>
+    invoke<void>("delete_meeting_audio", { id }),
+  wipeAllAudio: () => invoke<{ freed_bytes: number }>("wipe_all_audio"),
+  getArchiveStats: () => invoke<ArchiveStats>("get_archive_stats"),
+
+  // Post-call Polish
+  enqueueMeetingPolish: (id: string, priority?: number) =>
+    invoke<PolishStatus>("enqueue_meeting_polish", { id, priority }),
+  cancelMeetingPolish: (id?: string) =>
+    invoke<PolishStatus>("cancel_meeting_polish", { id }),
+  getPolishStatus: (id?: string) =>
+    invoke<PolishStatus>("get_polish_status", { id }),
+  applyMeetingPolish: (id: string, applyText: boolean, applySpeakers: boolean) =>
+    invoke<Meeting>("apply_meeting_polish", { id, applyText, applySpeakers }),
+
+  // Export & Search
   exportEnglishTranscript: (id?: string) =>
     invoke<string>("export_english_transcript", { id }),
   exportRawTranscriptFile: (id?: string) =>
@@ -183,6 +295,8 @@ export const api = {
     invoke<string>("export_cleaned_translated_transcript_file", { id }),
   exportMeetingJson: (id?: string) =>
     invoke<string>("export_meeting_json", { id }),
+  exportMeetingMarkdown: (id?: string) =>
+    invoke<string>("export_meeting_markdown", { id }),
   regenerateSummary: (id?: string) =>
     invoke<void>("regenerate_summary", { id }),
   summarize: (id?: string, template?: SummaryTemplateId | string) =>
@@ -196,6 +310,23 @@ export const api = {
       query,
       speaker: speaker || undefined,
     }),
+  hybridSearchMeetings: (query: string, speaker?: string, limit?: number) =>
+    invoke<MeetingSearchHit[]>("hybrid_search_meetings", {
+      query,
+      speaker: speaker || undefined,
+      limit,
+    }),
+  reindexEmbeddings: () =>
+    invoke<{ indexed_chunks: number; model: string }>("reindex_embeddings"),
+
+  // Calendar & Compute Status
+  getCalendarStatus: () => invoke<CalendarStatusResult>("get_calendar_status"),
+  connectCalendar: () => invoke<CalendarStatusResult>("connect_calendar"),
+  getUpcomingMeetings: (windowMins?: number) =>
+    invoke<UpcomingMeeting[]>("get_upcoming_meetings", { windowMins }),
+  getSystemComputeStatus: () =>
+    invoke<SystemComputeStatus>("get_system_compute_status"),
+
   toggleSegmentBookmark: (meetingId: string | undefined, segmentId: string) =>
     invoke<boolean>("toggle_segment_bookmark", { meetingId, segmentId }),
   editSegmentText: (params: {
@@ -236,8 +367,18 @@ export type EventHandlers = {
     template?: string | null;
   };
   "meeting:silence_alert": SilenceAlertPayload;
+  "meeting:silence_countdown": SilenceCountdownPayload;
+  "meeting:visual_state": VisualStatePayload;
+  "meeting:flag_flash": FlagFlashPayload;
+  "meeting:polish_applied": PolishAppliedPayload;
   "call:detected": CallDetectedPayload;
+  "call:pre_brief": CallPreBriefPayload;
   "tray:action": TrayActionPayload;
+  "live:pulse": LivePulse;
+  "slide:captured": MeetingSlide;
+  "polish:status": PolishStatus;
+  "hud:rescue_toggle": HudRescueTogglePayload;
+  "hud:option_held": HudOptionHeldPayload;
   "chat:user": { stream_id: string; question: string };
   "chat:delta": { stream_id: string; delta: string };
   "chat:done": { stream_id: string; answer: string };

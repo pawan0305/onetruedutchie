@@ -5,6 +5,12 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { langShort } from "../lib/lang";
 import { shortModelLabel } from "../lib/models";
 import type {
+  FlagFlashPayload,
+  HudOptionHeldPayload,
+  HudRescueTogglePayload,
+  LivePulse,
+  LiveRescueMode,
+  LiveRescueResult,
   Meeting,
   OverlayHydratePayload,
   Segment,
@@ -25,37 +31,48 @@ interface PendingEntry {
 
 const MAX_STORED_SEGMENTS = 6;
 const PENDING_STALE_MS = 6_000;
-const CAPTION_IDLE_FADE_MS = 18_000;
-const MIN_FONT_SIZE = 12;
-const MAX_FONT_SIZE = 64;
-const MIN_OVERLAY_W = 320;
-const MIN_OVERLAY_H = 96;
-const MAX_OVERLAY_W = 1920;
-const MAX_OVERLAY_H = 720;
+const CAPTION_IDLE_DIM_MS = 14_000;
+const MIN_FONT_SIZE = 14;
+const MAX_FONT_SIZE = 48;
+const MIN_OVERLAY_W = 340;
+const MIN_OVERLAY_H = 88;
+const MAX_OVERLAY_W = 2400;
+const MAX_OVERLAY_H = 900;
 
 export function Overlay() {
   const [segments, setSegments] = useState<TimedSegment[]>([]);
   const [pendingMap, setPendingMap] = useState<Record<string, PendingEntry>>({});
-  const [mode, setMode] = useState<string>("dual");
-  const [fontSize, setFontSize] = useState<number>(24);
-  const [locked, setLocked] = useState<boolean>(true);
-  const [targetLang, setTargetLang] = useState<string>("English");
-  const [running, setRunning] = useState<boolean>(false);
-  const [paused, setPaused] = useState<boolean>(false);
-  const [isPrivate, setIsPrivate] = useState<boolean>(true);
-  const [serverState, setServerState] = useState<string>("idle");
-  const [activeModel, setActiveModel] = useState<string>("");
-  const [lastActivityAt, setLastActivityAt] = useState<number>(0);
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [linesHeight, setLinesHeight] = useState<number>(170);
+  const [mode, setMode] = useState("dual");
+  const [fontSize, setFontSize] = useState(18);
+  const [locked, setLocked] = useState(true);
+  const [optionHeld, setOptionHeld] = useState(false);
+  const [rescueOpen, setRescueOpen] = useState(false);
+  const [rescueQuestion, setRescueQuestion] = useState("");
+  const [rescueAnswer, setRescueAnswer] = useState<LiveRescueResult | null>(null);
+  const [rescueLoading, setRescueLoading] = useState(false);
+  const [pulse, setPulse] = useState<LivePulse | null>(null);
+  const [flagFlash, setFlagFlash] = useState(false);
+  const [targetLang, setTargetLang] = useState("English");
+  const [running, setRunning] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
+  const [serverState, setServerState] = useState("idle");
+  const [activeModel, setActiveModel] = useState("");
+  const [lastActivityAt, setLastActivityAt] = useState(0);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [linesHeight, setLinesHeight] = useState(160);
 
   const linesRef = useRef<HTMLDivElement>(null);
-  const lockedRef = useRef<boolean>(locked);
-  lockedRef.current = locked;
+  const rescueInputRef = useRef<HTMLInputElement>(null);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const runRescueRef = useRef<(m: LiveRescueMode, q?: string) => void>(() => {});
+  const interactiveRef = useRef(false);
+  const interactive = !locked || optionHeld || rescueOpen;
+  interactiveRef.current = interactive;
   const stopClearTimerRef = useRef<number | null>(null);
+  const flagTimerRef = useRef<number | null>(null);
 
-  // Track container height so caption count fits cleanly without top-slicing.
-  // Re-attach whenever overlay switches between hidden ("off") and visible modes.
   const isVisibleMode = mode !== "off";
   useEffect(() => {
     if (!isVisibleMode) return;
@@ -73,11 +90,45 @@ export function Overlay() {
     return () => ro.disconnect();
   }, [isVisibleMode]);
 
-  // StrictMode-safe Tauri event subscriptions + initial hydration.
+  const runRescue = useCallback(
+    async (rescueMode: LiveRescueMode, q?: string) => {
+      if (rescueLoading) return;
+      const clean = q?.trim();
+      if (rescueMode === "ask" && !clean) return;
+      setRescueLoading(true);
+      if (rescueMode === "ask") setRescueQuestion("");
+      try {
+        const res = await invoke<LiveRescueResult>("live_rescue", {
+          mode: rescueMode,
+          question: rescueMode === "ask" ? clean : undefined,
+        });
+        setRescueAnswer(res);
+      } catch (err) {
+        setRescueAnswer({
+          mode: rescueMode,
+          answer: `Unable to answer: ${err}`,
+          cited_segment_ids: [],
+          source_segment_id: null,
+          source: "local",
+          latency_ms: 0,
+        });
+      } finally {
+        setRescueLoading(false);
+      }
+    },
+    [rescueLoading],
+  );
+  runRescueRef.current = runRescue;
+
+  const closeRescue = useCallback(() => {
+    setRescueOpen(false);
+    setRescueAnswer(null);
+    invoke("set_overlay_rescue_open", { open: false }).catch(() => {});
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const unlisteners: UnlistenFn[] = [];
-
     const register = (p: Promise<UnlistenFn>) => {
       p.then((fn) => {
         if (cancelled) fn();
@@ -89,12 +140,10 @@ export function Overlay() {
       .then((s) => {
         if (cancelled) return;
         setMode(s.overlay_mode || "dual");
-        if (s.overlay_font_size) {
-          setFontSize(Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, s.overlay_font_size)));
-        }
+        const sz = s.overlay_font_size && s.overlay_font_size >= 14 ? s.overlay_font_size : 18;
+        setFontSize(Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, sz)));
         if (typeof s.overlay_locked === "boolean") setLocked(s.overlay_locked);
         if (s.target_language) setTargetLang(s.target_language);
-        setIsPrivate(!!s.is_fully_private);
         if (s.stt_model) setActiveModel(s.stt_model);
       })
       .catch(() => {});
@@ -115,11 +164,8 @@ export function Overlay() {
       })
       .catch(() => {});
 
-    invoke<boolean>("is_paused")
-      .then((p) => {
-        if (!cancelled) setPaused(!!p);
-      })
-      .catch(() => {});
+    invoke<boolean>("is_paused").then((p) => !cancelled && setPaused(!!p)).catch(() => {});
+    invoke<boolean>("is_mic_muted").then((m) => !cancelled && setMicMuted(!!m)).catch(() => {});
 
     register(
       listen<Segment>("segment:pending", (e) => {
@@ -127,10 +173,7 @@ export function Overlay() {
         if (!seg.dutch?.trim()) return;
         const ch = seg.channel || "default";
         const now = Date.now();
-        setPendingMap((prev) => ({
-          ...prev,
-          [ch]: { seg, updatedAt: now },
-        }));
+        setPendingMap((prev) => ({ ...prev, [ch]: { seg, updatedAt: now } }));
         setLastActivityAt(now);
         setServerState((st) => (st === "waking" || st === "downloading" ? "ready" : st));
       }),
@@ -145,23 +188,19 @@ export function Overlay() {
           let changed = false;
           const next: Record<string, PendingEntry> = {};
           for (const [k, entry] of Object.entries(prev)) {
-            if (entry.seg.id === seg.id || k === ch) {
-              changed = true;
-            } else {
-              next[k] = entry;
-            }
+            if (entry.seg.id === seg.id || k === ch) changed = true;
+            else next[k] = entry;
           }
           return changed ? next : prev;
         });
         setSegments((prev) => {
           const item: TimedSegment = { ...seg, _updatedAt: now };
           const idx = prev.findIndex((s) => s.id === seg.id);
-          let next =
+          const next =
             idx >= 0 ? prev.map((s, i) => (i === idx ? item : s)) : [...prev, item];
-          if (next.length > MAX_STORED_SEGMENTS) {
-            next = next.slice(next.length - MAX_STORED_SEGMENTS);
-          }
-          return next;
+          return next.length > MAX_STORED_SEGMENTS
+            ? next.slice(next.length - MAX_STORED_SEGMENTS)
+            : next;
         });
         setLastActivityAt(now);
         setServerState((st) => (st === "waking" || st === "downloading" ? "ready" : st));
@@ -174,20 +213,13 @@ export function Overlay() {
         (e) => {
           const { id, english, error } = e.payload;
           const now = Date.now();
-          setSegments((prev) => {
-            let found = false;
-            const next = prev.map((s) => {
-              if (s.id !== id) return s;
-              found = true;
-              return {
-                ...s,
-                english,
-                translation_error: !!error && !english,
-                _updatedAt: now,
-              };
-            });
-            return found ? next : prev;
-          });
+          setSegments((prev) =>
+            prev.map((s) =>
+              s.id === id
+                ? { ...s, english, translation_error: !!error && !english, _updatedAt: now }
+                : s,
+            ),
+          );
           setLastActivityAt(now);
         },
       ),
@@ -197,8 +229,8 @@ export function Overlay() {
       listen<{ id: string }>("segment:retract", (e) => {
         const id = e.payload.id;
         setPendingMap((prev) => {
-          let changed = false;
           const next: Record<string, PendingEntry> = {};
+          let changed = false;
           for (const [k, entry] of Object.entries(prev)) {
             if (entry.seg.id === id) changed = true;
             else next[k] = entry;
@@ -213,53 +245,22 @@ export function Overlay() {
       listen<SegmentSpeakerUpdatedPayload>("segment:speaker_updated", (e) => {
         const p = e.payload;
         const idSet = new Set(p.segment_ids);
-        setSegments((prev) => {
-          let changed = false;
-          const next = prev.map((s) => {
+        setSegments((prev) =>
+          prev.map((s) => {
             const matched =
               idSet.size > 0
                 ? idSet.has(s.id)
-                : !!p.speaker_cluster_id &&
-                  s.speaker_cluster_id === p.speaker_cluster_id;
-            if (!matched) return s;
-            changed = true;
-            return {
-              ...s,
-              speaker: p.speaker,
-              speaker_profile_id: p.speaker_profile_id ?? s.speaker_profile_id,
-              speaker_cluster_id: p.speaker_cluster_id ?? s.speaker_cluster_id,
-              speaker_color: p.speaker_color ?? s.speaker_color,
-              speaker_confidence: p.speaker_confidence ?? s.speaker_confidence,
-              is_self: p.is_self,
-            };
-          });
-          return changed ? next : prev;
-        });
-      }),
-    );
-
-    // Fallback sync if a full meeting:update is emitted (e.g. speaker relabel).
-    register(
-      listen<Meeting>("meeting:update", (e) => {
-        const byId = new Map(e.payload.segments.map((s) => [s.id, s]));
-        setSegments((prev) => {
-          if (prev.length === 0) return prev;
-          let changed = false;
-          const next = prev.map((s) => {
-            const fresh = byId.get(s.id);
-            if (!fresh) return s;
-            if (
-              fresh.speaker === s.speaker &&
-              fresh.speaker_color === s.speaker_color &&
-              fresh.english === s.english
-            ) {
-              return s;
-            }
-            changed = true;
-            return { ...fresh, _updatedAt: s._updatedAt };
-          });
-          return changed ? next : prev;
-        });
+                : !!p.speaker_cluster_id && s.speaker_cluster_id === p.speaker_cluster_id;
+            return matched
+              ? {
+                  ...s,
+                  speaker: p.speaker,
+                  speaker_color: p.speaker_color ?? s.speaker_color,
+                  is_self: p.is_self,
+                }
+              : s;
+          }),
+        );
       }),
     );
 
@@ -273,8 +274,8 @@ export function Overlay() {
         setPaused(false);
         setSegments([]);
         setPendingMap({});
-        // Rely on `server:status` ("waking") emitted exclusively for private GPU server
-        // so Deepgram cloud mode never flashes "Waking GPU…".
+        setPulse(null);
+        setRescueAnswer(null);
         setServerState("idle");
         setLastActivityAt(Date.now());
       }),
@@ -285,87 +286,87 @@ export function Overlay() {
         setRunning(false);
         setPaused(false);
         setPendingMap({});
+        setRescueOpen(false);
         setServerState("idle");
-        if (stopClearTimerRef.current) {
-          window.clearTimeout(stopClearTimerRef.current);
-        }
-        // Let the final line linger briefly (~4s) then clear completely so no stale text sticks.
+        if (stopClearTimerRef.current) window.clearTimeout(stopClearTimerRef.current);
         stopClearTimerRef.current = window.setTimeout(() => {
           stopClearTimerRef.current = null;
           setSegments([]);
           setLastActivityAt(0);
-        }, 4_000);
+        }, 3_500);
+      }),
+    );
+
+    register(listen<{ paused: boolean }>("meeting:paused", (e) => {
+      setPaused(e.payload.paused);
+      if (e.payload.paused) setPendingMap({});
+    }));
+    register(listen<{ muted: boolean }>("meeting:mic_muted", (e) => setMicMuted(!!e.payload.muted)));
+    register(listen<LivePulse>("live:pulse", (e) => setPulse(e.payload)));
+
+    register(
+      listen<FlagFlashPayload>("meeting:flag_flash", () => {
+        setFlagFlash(true);
+        if (flagTimerRef.current) window.clearTimeout(flagTimerRef.current);
+        flagTimerRef.current = window.setTimeout(() => {
+          flagTimerRef.current = null;
+          setFlagFlash(false);
+        }, 900);
       }),
     );
 
     register(
-      listen<{ paused: boolean }>("meeting:paused", (e) => {
-        setPaused(e.payload.paused);
-        if (e.payload.paused) {
-          setPendingMap({});
-        }
+      listen<HudOptionHeldPayload>("hud:option_held", (e) => {
+        setOptionHeld(Boolean(e.payload.held));
       }),
     );
 
     register(
-      listen<ServerReadyPayload>("server:ready", (e) => {
-        if (e.payload.stt_loaded !== false) setServerState("ready");
-        if (e.payload.stt_preset || e.payload.stt_model) {
-          setActiveModel(e.payload.stt_preset || e.payload.stt_model);
-        }
-      }),
-    );
-
-    register(
-      listen<ServerStatusPayload>("server:status", (e) => {
-        setServerState((prev) => {
-          if (
-            e.payload.state === "connected" &&
-            (prev === "waking" || prev === "downloading")
-          ) {
-            return prev;
+      listen<HudRescueTogglePayload>("hud:rescue_toggle", (e) => {
+        const nextOpen = Boolean(e.payload.open);
+        setRescueOpen(nextOpen);
+        if (nextOpen) {
+          if (modeRef.current === "off") setMode("dual");
+          window.setTimeout(() => rescueInputRef.current?.focus(), 40);
+          if (e.payload.initial_mode) {
+            runRescueRef.current(e.payload.initial_mode as LiveRescueMode);
           }
-          return prev === e.payload.state ? prev : e.payload.state;
-        });
-        if (e.payload.stt_preset || e.payload.stt_model) {
-          const nextModel = e.payload.stt_preset || e.payload.stt_model || "";
-          setActiveModel((prev) => (prev === nextModel ? prev : nextModel));
         }
       }),
     );
 
-    register(
-      listen<{ preset: string; model: string }>("server:model", (e) => {
-        const nextModel = e.payload.preset || e.payload.model || "";
-        if (nextModel) {
-          setActiveModel((prev) => (prev === nextModel ? prev : nextModel));
-        }
-      }),
-    );
+    register(listen<ServerReadyPayload>("server:ready", (e) => {
+      if (e.payload.stt_loaded !== false) setServerState("ready");
+      if (e.payload.stt_preset || e.payload.stt_model) {
+        setActiveModel(e.payload.stt_preset || e.payload.stt_model);
+      }
+    }));
 
-    register(
-      listen<{ mode: string }>("overlay:mode", (e) => {
-        setMode(e.payload.mode);
-      }),
-    );
+    register(listen<ServerStatusPayload>("server:status", (e) => {
+      setServerState((prev) =>
+        e.payload.state === "connected" && (prev === "waking" || prev === "downloading")
+          ? prev
+          : e.payload.state,
+      );
+      if (e.payload.stt_preset || e.payload.stt_model) {
+        setActiveModel(e.payload.stt_preset || e.payload.stt_model || "");
+      }
+    }));
 
+    register(listen<{ mode: string }>("overlay:mode", (e) => setMode(e.payload.mode)));
     register(
       listen<{ font_size: number; locked: boolean }>("overlay:settings", (e) => {
         if (e.payload.font_size) {
-          setFontSize(
-            Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, e.payload.font_size)),
-          );
+          setFontSize(Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, e.payload.font_size)));
         }
         if (typeof e.payload.locked === "boolean") setLocked(e.payload.locked);
       }),
     );
-
     register(
       listen<{ target_language: string }>("overlay:target_language", (e) => {
         if (e.payload.target_language) setTargetLang(e.payload.target_language);
       }),
     );
-
     register(
       listen<OverlayHydratePayload>("overlay:hydrate", (e) => {
         const h = e.payload;
@@ -374,38 +375,44 @@ export function Overlay() {
         setPaused(h.paused);
         if (h.mode) setMode(h.mode);
         if (h.target_language) setTargetLang(h.target_language);
-        setIsPrivate(h.is_private);
         if (!h.running) {
           setSegments([]);
           setPendingMap({});
-          setServerState("idle");
           setLastActivityAt(0);
         } else {
-          const finals = h.segments
-            .filter((s) => s.is_final)
-            .slice(-MAX_STORED_SEGMENTS)
-            .map((s) => ({ ...s, _updatedAt: now }));
-          setSegments(finals);
-          if (finals.length > 0) setLastActivityAt(now);
+          setSegments(
+            h.segments
+              .filter((s) => s.is_final)
+              .slice(-MAX_STORED_SEGMENTS)
+              .map((s) => ({ ...s, _updatedAt: now })),
+          );
+          setLastActivityAt(now);
         }
       }),
     );
 
     return () => {
       cancelled = true;
-      if (stopClearTimerRef.current) {
-        window.clearTimeout(stopClearTimerRef.current);
-        stopClearTimerRef.current = null;
-      }
+      if (stopClearTimerRef.current) window.clearTimeout(stopClearTimerRef.current);
+      if (flagTimerRef.current) window.clearTimeout(flagTimerRef.current);
       unlisteners.forEach((fn) => fn());
     };
   }, []);
 
-  // Periodic 1s timer to expire stale pending utterances (6s) and fade idle captions (18s).
-  const hasAnyContent =
-    segments.length > 0 || Object.keys(pendingMap).length > 0;
+  // Dismiss Rescue Sheet on Esc.
   useEffect(() => {
-    if (!hasAnyContent) return;
+    if (!rescueOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeRescue();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [closeRescue, rescueOpen]);
+
+  // 1s housekeeping: expire stale pending utterances & dim old captions (NEVER vanish dot!).
+  const hasAny = segments.length > 0 || Object.keys(pendingMap).length > 0;
+  useEffect(() => {
+    if (!hasAny) return;
     const id = window.setInterval(() => {
       const now = Date.now();
       setNowTick(now);
@@ -413,29 +420,24 @@ export function Overlay() {
         let changed = false;
         const next: Record<string, PendingEntry> = {};
         for (const [k, entry] of Object.entries(prev)) {
-          if (now - entry.updatedAt > PENDING_STALE_MS) {
-            changed = true;
-          } else {
-            next[k] = entry;
-          }
+          if (now - entry.updatedAt > PENDING_STALE_MS) changed = true;
+          else next[k] = entry;
         }
         return changed ? next : prev;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [hasAnyContent]);
+  }, [hasAny]);
 
-  // StrictMode-safe geometry persistence — only saves when overlay is visible & unlocked.
+  // Save geometry only when unlocked / dragging.
   const saveTimer = useRef<number | null>(null);
   useEffect(() => {
     let cancelled = false;
     const win = getCurrentWebviewWindow();
     const unlisteners: UnlistenFn[] = [];
-
     const persist = async () => {
       try {
-        const visible = await win.isVisible();
-        if (!visible) return;
+        if (!(await win.isVisible())) return;
         const [pos, size, scale] = await Promise.all([
           win.outerPosition(),
           win.outerSize(),
@@ -452,137 +454,58 @@ export function Overlay() {
         /* ignore */
       }
     };
-
     const schedule = () => {
-      if (lockedRef.current) return;
+      if (!interactiveRef.current || rescueOpen) return;
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
       saveTimer.current = window.setTimeout(persist, 400);
     };
-
-    win
-      .onMoved(schedule)
-      .then((u) => {
-        if (cancelled) u();
-        else unlisteners.push(u);
-      })
-      .catch(() => {});
-    win
-      .onResized(schedule)
-      .then((u) => {
-        if (cancelled) u();
-        else unlisteners.push(u);
-      })
-      .catch(() => {});
-
+    win.onMoved(schedule).then((u) => (cancelled ? u() : unlisteners.push(u))).catch(() => {});
+    win.onResized(schedule).then((u) => (cancelled ? u() : unlisteners.push(u))).catch(() => {});
     return () => {
       cancelled = true;
-      unlisteners.forEach((fn) => fn());
+      unlisteners.forEach((u) => u());
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
     };
-  }, []);
+  }, [rescueOpen]);
 
-  // Explicit window drag handler (works on both the drag bar and caption body when unlocked).
   const onStartDrag = useCallback((e: React.MouseEvent) => {
-    if (lockedRef.current || e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("button, .resize-handle")) return;
+    if (!interactiveRef.current || e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest("button, input, .resize-handle, .rescue-sheet")) {
+      return;
+    }
     e.preventDefault();
-    getCurrentWebviewWindow()
-      .startDragging()
-      .catch(() => {});
+    getCurrentWebviewWindow().startDragging().catch(() => {});
   }, []);
 
-  // Custom pointer-delta resize (Tao's startResizeDragging is NotSupported on macOS).
   const onStartResize = useCallback((e: React.MouseEvent) => {
-    if (lockedRef.current || e.button !== 0) return;
+    if (!interactiveRef.current || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
-
     const startX = e.screenX;
     const startY = e.screenY;
     const startW = window.innerWidth;
     const startH = window.innerHeight;
-
     let raf = 0;
     let targetW = startW;
     let targetH = startH;
-
-    const flushResize = () => {
+    const flush = () => {
       raf = 0;
       invoke("resize_overlay", { width: targetW, height: targetH }).catch(() => {});
     };
-
     const onMove = (ev: MouseEvent) => {
-      targetW = Math.round(
-        Math.max(MIN_OVERLAY_W, Math.min(MAX_OVERLAY_W, startW + (ev.screenX - startX))),
-      );
-      targetH = Math.round(
-        Math.max(MIN_OVERLAY_H, Math.min(MAX_OVERLAY_H, startH + (ev.screenY - startY))),
-      );
-      if (!raf) raf = window.requestAnimationFrame(flushResize);
+      targetW = Math.round(Math.max(MIN_OVERLAY_W, Math.min(MAX_OVERLAY_W, startW + (ev.screenX - startX))));
+      targetH = Math.round(Math.max(MIN_OVERLAY_H, Math.min(MAX_OVERLAY_H, startH + (ev.screenY - startY))));
+      if (!raf) raf = window.requestAnimationFrame(flush);
     };
-
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
-      window.removeEventListener("blur", onUp);
-      if (raf) {
-        window.cancelAnimationFrame(raf);
-        raf = 0;
-      }
+      if (raf) window.cancelAnimationFrame(raf);
       invoke("resize_overlay", { width: targetW, height: targetH }).catch(() => {});
     };
-
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
-    window.addEventListener("blur", onUp);
   }, []);
-
-  const cycleMode = async () => {
-    const next = mode === "off" ? "dual" : mode === "dual" ? "en" : "off";
-    setMode(next);
-    try {
-      await invoke("set_overlay_mode", { mode: next });
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const bumpFont = async (delta: number) => {
-    const next = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, fontSize + delta));
-    setFontSize(next);
-    try {
-      await invoke("set_overlay_font_size", { size: next });
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const resetPosition = async () => {
-    try {
-      await invoke("reset_overlay_position");
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const lockOverlay = async () => {
-    setLocked(true);
-    try {
-      await invoke("set_overlay_locked", { locked: true });
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const hideOverlay = async () => {
-    setMode("off");
-    try {
-      await invoke("set_overlay_mode", { mode: "off" });
-    } catch {
-      /* ignore */
-    }
-  };
 
   const pendingList = useMemo(
     () =>
@@ -592,184 +515,171 @@ export function Overlay() {
     [pendingMap],
   );
 
-  // Dynamically budget how many final segments fit cleanly inside the current overlay height.
-  const showNL = mode === "dual";
-  const showEN = mode === "dual" || mode === "en";
+  const showSource = mode === "dual";
+  const showTarget = mode === "dual" || mode === "en";
 
   const visibleSegments = useMemo(() => {
-    if (!showNL && !showEN) return [];
-    const perSegPx = (showNL && showEN ? 2.55 : 1.4) * fontSize * 1.38 + 14;
-    const totalSlots = Math.max(1, Math.min(4, Math.floor((linesHeight + 8) / perSegPx)));
-    if (pendingList.length > 0) {
-      const finalSlots =
-        totalSlots <= 1 && linesHeight < perSegPx * 1.45 ? 0 : Math.max(1, totalSlots - 1);
-      return finalSlots === 0 ? [] : segments.slice(-finalSlots);
-    }
-    return segments.slice(-totalSlots);
-  }, [segments, showNL, showEN, fontSize, linesHeight, pendingList.length]);
+    const lineFactor = showSource && showTarget ? 2.15 : 1.35;
+    const perSegPx = lineFactor * fontSize * 1.36 + 12;
+    const budget = Math.max(1, Math.min(3, Math.floor((linesHeight + 6) / perSegPx)));
+    if (pendingList.length > 0 && budget > 1) return segments.slice(-(budget - 1));
+    if (pendingList.length > 0) return [];
+    return segments.slice(-budget);
+  }, [segments, showSource, showTarget, fontSize, linesHeight, pendingList.length]);
 
-  const isIdleFaded =
-    locked &&
+  if (mode === "off" && !rescueOpen) return null;
+
+  const tCode = langShort(targetLang, "EN");
+  const isDimmed =
+    !interactive &&
     pendingList.length === 0 &&
     segments.length > 0 &&
     lastActivityAt > 0 &&
-    nowTick - lastActivityAt > CAPTION_IDLE_FADE_MS;
+    nowTick - lastActivityAt > CAPTION_IDLE_DIM_MS;
 
-  if (mode === "off") {
-    return null;
-  }
-
-  const tCode = langShort(targetLang, "EN");
-  const modeLabel = mode === "dual" ? `DUAL·${tCode}` : tCode;
-
-  const statusText = (() => {
-    if (running && (serverState === "waking" || serverState === "downloading")) {
-      const mLabel = activeModel ? ` (${shortModelLabel(activeModel)})` : "";
-      return serverState === "downloading"
-        ? `Downloading STT model${mLabel}…`
-        : `Waking GPU & loading model${mLabel}…`;
-    }
-    if (running && serverState === "reconnecting") {
-      return "Reconnecting to transcription server…";
-    }
-    if (running && paused) {
-      return "Paused";
-    }
-    if (running) {
-      return isPrivate ? "Listening privately…" : "Listening…";
-    }
-    return !locked
-      ? "Drag top bar to reposition · resize bottom-right corner · 🔒 to lock"
-      : null;
-  })();
-
-  const showStatusLine =
-    visibleSegments.length === 0 &&
-    pendingList.length === 0 &&
-    statusText !== null &&
-    (!locked ||
-      serverState === "waking" ||
-      serverState === "downloading" ||
-      serverState === "reconnecting" ||
-      paused);
+  const dotClass = flagFlash
+    ? "flag"
+    : paused
+      ? "paused"
+      : serverState === "waking" || serverState === "downloading" || serverState === "reconnecting"
+        ? "warn"
+        : running
+          ? "live"
+          : "idle";
 
   return (
     <div
-      className={`overlay-shell${locked ? " locked" : " unlocked"}`}
-      style={{ ["--overlay-font-size" as string]: `${fontSize}px` }}
+      className={`hud-shell${interactive ? " interactive" : ""}${rescueOpen ? " rescue-active" : ""}`}
+      style={{ ["--hud-size" as string]: `${fontSize}px` }}
       onMouseDown={onStartDrag}
     >
-      {!locked && (
-        <div className="overlay-dragbar">
-          <span className="overlay-drag-hint">⠿ Subtitles · Drag to move</span>
-          <div
-            className="overlay-controls"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
+      {/* Razor-thin control strip shown only when holding Option or unlocked (⌘⇧L) */}
+      {interactive && !rescueOpen && (
+        <div className="hud-bar" onMouseDown={(e) => e.stopPropagation()}>
+          <span className="hud-bar-hint">Drag to move</span>
+          <div className="hud-bar-actions">
             <button
-              className="ovc-btn"
-              title="Cycle subtitles: Dual / Target only / Off"
-              onClick={cycleMode}
+              className={`hud-btn${micMuted ? " muted" : ""}`}
+              onClick={() => invoke("set_mic_muted", { muted: !micMuted }).catch(() => {})}
             >
-              🌐 {modeLabel}
+              {micMuted ? "Unmute" : "Mute"}
             </button>
             <button
-              className="ovc-btn"
-              title="Smaller text"
-              onClick={() => bumpFont(-2)}
-              disabled={fontSize <= MIN_FONT_SIZE}
+              className="hud-btn"
+              onClick={() => {
+                const lastId = segments[segments.length - 1]?.id;
+                if (!lastId) return;
+                invoke("toggle_segment_bookmark", { segmentId: lastId }).catch(() => {});
+              }}
+              disabled={segments.length === 0}
+            >
+              Flag
+            </button>
+            <button
+              className="hud-btn"
+              onClick={() => {
+                const next = mode === "dual" ? "en" : "dual";
+                setMode(next);
+                invoke("set_overlay_mode", { mode: next }).catch(() => {});
+              }}
+            >
+              {mode === "dual" ? `Dual·${tCode}` : tCode}
+            </button>
+            <button
+              className="hud-btn"
+              onClick={() => {
+                const next = Math.max(MIN_FONT_SIZE, fontSize - 2);
+                setFontSize(next);
+                invoke("set_overlay_font_size", { size: next }).catch(() => {});
+              }}
             >
               A−
             </button>
             <button
-              className="ovc-btn"
-              title="Larger text"
-              onClick={() => bumpFont(+2)}
-              disabled={fontSize >= MAX_FONT_SIZE}
+              className="hud-btn"
+              onClick={() => {
+                const next = Math.min(MAX_FONT_SIZE, fontSize + 2);
+                setFontSize(next);
+                invoke("set_overlay_font_size", { size: next }).catch(() => {});
+              }}
             >
               A+
             </button>
             <button
-              className="ovc-btn"
-              title="Reset overlay position & size to bottom center"
-              onClick={resetPosition}
+              className="hud-btn"
+              onClick={() => invoke("reset_overlay_position").catch(() => {})}
+              title="Reset position"
             >
-              ⌖
+              Reset
             </button>
             <button
-              className="ovc-btn ovc-lock"
-              title="Lock overlay (click-through)"
-              onClick={lockOverlay}
+              className="hud-btn accent"
+              onClick={() => {
+                setLocked(true);
+                invoke("set_overlay_locked", { locked: true }).catch(() => {});
+              }}
             >
-              🔒 Lock
+              Lock
             </button>
             <button
-              className="ovc-btn"
-              title="Hide subtitles"
-              onClick={hideOverlay}
+              className="hud-btn"
+              onClick={() => {
+                setMode("off");
+                invoke("set_overlay_mode", { mode: "off" }).catch(() => {});
+              }}
             >
-              ✕
+              Hide
             </button>
           </div>
         </div>
       )}
 
+      {/* Target-first caption strip with persistent 4px breathing status dot */}
       <div
         ref={linesRef}
-        className={`overlay-lines${isIdleFaded ? " idle-faded" : ""}`}
+        className={`hud-lines${isDimmed ? " dimmed" : ""}`}
       >
-        {showStatusLine && (
-          <div className="overlay-line status">
-            <div className="line">
-              <span className="hl muted">{statusText}</span>
-            </div>
+        <span className={`hud-status-dot ${dotClass}`} />
+
+        {visibleSegments.length === 0 && pendingList.length === 0 && (
+          <div className="hud-status-copy">
+            <span className="hud-pill status">
+              {serverState === "waking" || serverState === "downloading"
+                ? `Starting ${shortModelLabel(activeModel)}…`
+                : serverState === "reconnecting"
+                  ? "Reconnecting — buffered locally"
+                  : paused
+                    ? "Paused"
+                    : running
+                      ? "Listening…"
+                      : "Hold ⌥ or ⌘⇧L to move · ⌘⇧Space for Live Rescue"}
+            </span>
           </div>
         )}
 
         {visibleSegments.map((s) => {
-          const spkColor = s.speaker_color || (s.is_self ? "#34d399" : "#58b8ff");
-          const sameText =
+          const spkColor = s.speaker_color || (s.is_self ? "#2ec28b" : "#58b8ff");
+          const same =
             !!s.english &&
             s.english.trim().toLowerCase() === s.dutch.trim().toLowerCase();
-          const showSourceLine = showNL && !sameText;
-          const isTranslating =
-            showEN && s.english == null && !s.translation_error;
+          const primary = showTarget && s.english ? s.english : s.dutch;
+          const showDimSource = showSource && !same && Boolean(s.english);
 
           return (
-            <div key={s.id} className="overlay-line settle">
-              {showSourceLine && (
-                <div className="line">
-                  <span className="hl nl">
-                    {s.speaker && (
-                      <span className="ov-speaker" style={{ color: spkColor }}>
-                        {s.speaker}:{" "}
-                      </span>
-                    )}
-                    {s.dutch}
-                  </span>
-                </div>
-              )}
-              {showEN && (
-                <div className="line">
-                  <span className={`hl ${isTranslating && !showSourceLine ? "pending-src" : "en"}`}>
-                    {!showSourceLine && s.speaker && (
-                      <span className="ov-speaker" style={{ color: spkColor }}>
-                        {s.speaker}:{" "}
-                      </span>
-                    )}
-                    {s.english ? (
-                      s.english
-                    ) : s.translation_error ? (
-                      s.dutch
-                    ) : showSourceLine ? (
-                      <span className="ov-translating">···</span>
-                    ) : (
-                      <>
-                        <span className="ov-tentative">{s.dutch}</span>
-                        <span className="ov-translating"> ···</span>
-                      </>
-                    )}
-                  </span>
+            <div key={s.id} className="hud-segment">
+              <div className="hud-primary-line">
+                <span className="hud-pill primary">
+                  {s.speaker && (
+                    <span className="hud-spk" style={{ color: spkColor }}>
+                      {s.speaker}:{" "}
+                    </span>
+                  )}
+                  {primary}
+                </span>
+              </div>
+              {showDimSource && (
+                <div className="hud-source-line">
+                  <span className="hud-pill source">{s.dutch}</span>
                 </div>
               )}
             </div>
@@ -777,27 +687,22 @@ export function Overlay() {
         })}
 
         {pendingList.map((p) => {
-          const spkColor =
-            p.speaker_color || (p.is_self ? "#34d399" : "#58b8ff");
+          const spkColor = p.speaker_color || (p.is_self ? "#2ec28b" : "#58b8ff");
           const stable = p.stable_text || "";
           const full = p.dutch || "";
-          const hasSplit =
-            stable.length > 0 &&
-            full.toLowerCase().startsWith(stable.toLowerCase());
-          const stablePart = hasSplit ? full.slice(0, stable.length) : "";
-          const tailPart = hasSplit ? full.slice(stable.length) : full;
-
+          const split =
+            stable.length > 0 && full.toLowerCase().startsWith(stable.toLowerCase());
           return (
-            <div key={`pending-${p.channel || p.id}`} className="overlay-line pending">
-              <div className="line">
-                <span className={`hl ${showNL ? "nl" : "pending-src"}`}>
+            <div key={`p-${p.channel || p.id}`} className="hud-segment">
+              <div className="hud-primary-line">
+                <span className="hud-pill pending">
                   {p.speaker && (
-                    <span className="ov-speaker" style={{ color: spkColor }}>
+                    <span className="hud-spk" style={{ color: spkColor }}>
                       {p.speaker}:{" "}
                     </span>
                   )}
-                  {stablePart && <span className="ov-stable">{stablePart}</span>}
-                  <span className="ov-tentative">{tailPart}</span>
+                  {split && <span>{full.slice(0, stable.length)}</span>}
+                  <span className="hud-tail">{split ? full.slice(stable.length) : full}</span>
                 </span>
               </div>
             </div>
@@ -805,7 +710,71 @@ export function Overlay() {
         })}
       </div>
 
-      {!locked && (
+      {/* On-demand Global Rescue Sheet (`⌘⇧Space` — works over Zoom/Teams!) */}
+      {rescueOpen && (
+        <div
+          className="rescue-sheet"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {pulse && (pulse.now_topic || pulse.rolling_2m_digest) && (
+            <div className="rs-pulse">
+              {pulse.now_topic && <span className="rs-topic">{pulse.now_topic}</span>}
+              <p className="rs-digest">{pulse.rolling_2m_digest}</p>
+            </div>
+          )}
+
+          <div className="rs-chips">
+            <button
+              type="button"
+              onClick={() => runRescue("catch_up")}
+              disabled={rescueLoading}
+            >
+              1 · Catch up 2m
+            </button>
+            <button
+              type="button"
+              onClick={() => runRescue("explain_last")}
+              disabled={rescueLoading}
+            >
+              2 · Explain last
+            </button>
+            <button
+              type="button"
+              onClick={() => runRescue("draft_reply")}
+              disabled={rescueLoading}
+            >
+              3 · Draft reply
+            </button>
+            <button type="button" className="rs-close" onClick={closeRescue}>
+              Esc
+            </button>
+          </div>
+
+          <form
+            className="rs-input-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              runRescue("ask", rescueQuestion);
+            }}
+          >
+            <input
+              ref={rescueInputRef}
+              type="text"
+              placeholder="Ask anything about this live call…"
+              value={rescueQuestion}
+              onChange={(e) => setRescueQuestion(e.target.value)}
+            />
+          </form>
+
+          {(rescueLoading || rescueAnswer) && (
+            <div className="rs-answer">
+              {rescueLoading ? "Thinking…" : rescueAnswer?.answer}
+            </div>
+          )}
+        </div>
+      )}
+
+      {interactive && !rescueOpen && (
         <div
           className="resize-handle"
           title="Drag corner to resize"

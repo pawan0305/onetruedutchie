@@ -5,19 +5,34 @@ import {
   LANG_OPTIONS,
   SOURCE_LANG_OPTIONS,
 } from "../lib/lang";
+import { formatBytes } from "../lib/format";
 import {
   DEFAULT_STT_MODELS,
   DEFAULT_STT_PRESET_ID,
-  formatVram,
-  shortModelLabel,
   tierMeta,
 } from "../lib/models";
 import type {
+  ArchiveRetention,
+  ArchiveStats,
+  ComputeMode,
+  McpClientConfig,
   ServerHealth,
   SettingsView,
   SttModelInfo,
   SttModelsResponse,
+  SystemComputeStatus,
 } from "../lib/types";
+import {
+  CalendarIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  CopyIcon,
+  ResetPosIcon,
+  ShieldIcon,
+  TrashIcon,
+} from "./Icons";
 
 interface Props {
   settings: SettingsView | null;
@@ -29,14 +44,40 @@ interface Props {
   onError: (msg: string) => void;
 }
 
-type Tab = "privacy" | "languages" | "cloud";
+type Tab = "general" | "languages" | "privacy";
 
-const SILENCE_OPTIONS: { mins: number; label: string }[] = [
+const COMPUTE_MODES: { id: ComputeMode; label: string; desc: string }[] = [
+  {
+    id: "auto",
+    label: "Automatic",
+    desc: "Uses your server for live calls and Apple Silicon when plugged in.",
+  },
+  {
+    id: "server",
+    label: "Server Only",
+    desc: "Zero Mac battery drain — all AI runs on your private GPU server.",
+  },
+  {
+    id: "local",
+    label: "On-Device",
+    desc: "Offline-friendly processing directly on this Mac.",
+  },
+];
+
+const RETENTION_OPTIONS: { id: ArchiveRetention; label: string }[] = [
+  { id: "off", label: "Off" },
+  { id: "after_polish", label: "Delete after polish" },
+  { id: "7d", label: "7 days" },
+  { id: "30d", label: "30 days" },
+  { id: "forever", label: "Keep" },
+];
+
+const SILENCE_AUTO_STOP = [
   { mins: 0, label: "Off" },
-  { mins: 5, label: "5m" },
   { mins: 10, label: "10m" },
   { mins: 15, label: "15m" },
   { mins: 20, label: "20m" },
+  { mins: 30, label: "30m" },
 ];
 
 export function SettingsModal({
@@ -48,61 +89,50 @@ export function SettingsModal({
   onClose,
   onError,
 }: Props) {
-  const [tab, setTab] = useState<Tab>("privacy");
+  const [tab, setTab] = useState<Tab>("general");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [cloudOpen, setCloudOpen] = useState(false);
 
-  // Private GPU Server state
-  const [sttProvider, setSttProvider] = useState(settings?.stt_provider || "server");
-  const [llmProvider, setLlmProvider] = useState(settings?.llm_provider || "server");
+  // Server & provider state
   const [serverUrl, setServerUrl] = useState(settings?.server_url || "");
   const [serverToken, setServerToken] = useState("");
-  const [audioMode, setAudioMode] = useState(settings?.audio_mode || "call");
-  const [savingServer, setSavingServer] = useState(false);
+  const [sttProvider, setSttProvider] = useState(settings?.stt_provider || "server");
+  const [llmProvider, setLlmProvider] = useState(settings?.llm_provider || "server");
+  const [localLlmPath, setLocalLlmPath] = useState(settings?.local_llm_path || "");
+  const [localLlmModelPath, setLocalLlmModelPath] = useState(settings?.local_llm_model_path || "");
   const [testing, setTesting] = useState(false);
-  const [unloadingGpu, setUnloadingGpu] = useState(false);
-  const [testErr, setTestErr] = useState<string | null>(null);
+  const [savingServer, setSavingServer] = useState(false);
+  const [unloading, setUnloading] = useState(false);
 
-  // STT Model selector state
+  // Models, compute & archive stats
   const [modelsResp, setModelsResp] = useState<SttModelsResponse | null>(null);
   const [switchingModelId, setSwitchingModelId] = useState<string | null>(null);
+  const [computeStatus, setComputeStatus] = useState<SystemComputeStatus | null>(null);
+  const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
+  const [mcpConfig, setMcpConfig] = useState<McpClientConfig | null>(null);
+  const [wipingArmed, setWipingArmed] = useState(false);
 
-  // Language, copilot & vocab state
+  // Languages & vocab
   const [sourceLang, setSourceLang] = useState(settings?.source_language || "multi");
   const [targetLang, setTargetLang] = useState(settings?.target_language || "English");
-  const [customTargetMode, setCustomTargetMode] = useState(
-    () => !LANG_OPTIONS.includes(settings?.target_language || "English"),
-  );
   const [allowedLanguages, setAllowedLanguages] = useState<string[]>(
     settings?.allowed_languages ?? ["nl", "en"],
   );
-  const [autoTitle, setAutoTitle] = useState<boolean>(settings?.auto_title ?? true);
-  const [autoSummarize, setAutoSummarize] = useState<boolean>(
-    settings?.auto_summarize ?? true,
-  );
-  const [callDetectEnabled, setCallDetectEnabled] = useState<boolean>(
-    settings?.call_detect_enabled ?? true,
-  );
-  const [silenceAlertMins, setSilenceAlertMins] = useState<number>(
-    settings?.silence_alert_mins ?? 10,
-  );
-  const [savingCopilot, setSavingCopilot] = useState(false);
-  const [vocabText, setVocabText] = useState((settings?.keywords ?? []).join("\n"));
-  const [savingVocab, setSavingVocab] = useState(false);
+  const [newTerm, setNewTerm] = useState("");
 
-  // Cloud / external fallback state
-  const [dg, setDg] = useState("");
-  const [an, setAn] = useState("");
+  // Cloud fallback
+  const [dgKey, setDgKey] = useState("");
+  const [anKey, setAnKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [openaiBase, setOpenaiBase] = useState(settings?.openai_base_url || "");
   const [openaiModel, setOpenaiModel] = useState(settings?.openai_model || "");
-  const [savingCloud, setSavingCloud] = useState(false);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const flash = (msg: string) => {
-    setSavedNotice(msg);
-    window.setTimeout(() => setSavedNotice((m) => (m === msg ? null : m)), 3200);
+    setNotice(msg);
+    window.setTimeout(() => setNotice((cur) => (cur === msg ? null : cur)), 2800);
   };
 
-  // Close modal on Escape.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -111,73 +141,20 @@ export function SettingsModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  // Keep synced if settings change externally (e.g. TopBar toggles while modal open).
   useEffect(() => {
-    if (!settings) return;
-    setAudioMode(settings.audio_mode || "call");
-    setSourceLang(settings.source_language || "multi");
-    setTargetLang(settings.target_language || "English");
-    if (LANG_OPTIONS.includes(settings.target_language || "English")) {
-      setCustomTargetMode(false);
+    api.getSystemComputeStatus().then(setComputeStatus).catch(() => {});
+    api.getArchiveStats().then(setArchiveStats).catch(() => {});
+    api.getMcpClientConfig().then(setMcpConfig).catch(() => {});
+    if (settings?.server_url) {
+      api.listServerSttModels().then(setModelsResp).catch(() => {});
+      api.checkServerHealth().then(onServerHealthChanged).catch(() => {});
     }
-    if (Array.isArray(settings.allowed_languages)) {
-      setAllowedLanguages(settings.allowed_languages);
-    }
-    if (typeof settings.auto_title === "boolean") {
-      setAutoTitle(settings.auto_title);
-    }
-    if (typeof settings.auto_summarize === "boolean") {
-      setAutoSummarize(settings.auto_summarize);
-    }
-    if (typeof settings.call_detect_enabled === "boolean") {
-      setCallDetectEnabled(settings.call_detect_enabled);
-    }
-    if (typeof settings.silence_alert_mins === "number") {
-      setSilenceAlertMins(settings.silence_alert_mins);
-    }
-  }, [
-    settings?.audio_mode,
-    settings?.source_language,
-    settings?.target_language,
-    settings?.allowed_languages,
-    settings?.auto_title,
-    settings?.auto_summarize,
-    settings?.call_detect_enabled,
-    settings?.silence_alert_mins,
-  ]);
-
-  // Always refresh live server health + available STT models when opening Settings.
-  useEffect(() => {
-    let cancelled = false;
-    if (!settings?.server_url) return;
-    api
-      .checkServerHealth()
-      .then((h) => {
-        if (!cancelled) onServerHealthChanged(h);
-      })
-      .catch(() => {});
-    api
-      .listServerSttModels()
-      .then((resp) => {
-        if (!cancelled) setModelsResp(resp);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings?.server_url]);
 
   const modelList = useMemo<SttModelInfo[]>(() => {
-    if (modelsResp?.models && modelsResp.models.length > 0) {
-      return modelsResp.models;
-    }
-    if (
-      serverHealth?.available_stt_models &&
-      serverHealth.available_stt_models.length > 0
-    ) {
-      return serverHealth.available_stt_models;
-    }
+    if (modelsResp?.models?.length) return modelsResp.models;
+    if (serverHealth?.available_stt_models?.length) return serverHealth.available_stt_models;
     return DEFAULT_STT_MODELS;
   }, [modelsResp, serverHealth?.available_stt_models]);
 
@@ -187,241 +164,114 @@ export function SettingsModal({
     serverHealth?.stt_preset ||
     DEFAULT_STT_PRESET_ID;
 
-  const activeModelObj = useMemo(
-    () => modelList.find((m) => m.id === activePresetId) ?? modelList[0],
-    [modelList, activePresetId],
-  );
-
-  const activeModelTitle =
-    activeModelObj?.label ||
-    shortModelLabel(serverHealth?.stt_model || activePresetId);
-
-  const selectSttModel = async (model: SttModelInfo) => {
-    if (switchingModelId) return;
-    if (model.id === activePresetId && !serverHealth?.stt_loading) return;
-    setSwitchingModelId(model.id);
-    setTestErr(null);
+  const updateV2 = async (patch: Parameters<typeof api.setV2Settings>[0], msg?: string) => {
     try {
-      const res = await api.setSttModel(model.id);
-      if (res.settings) {
-        onSettingsChanged(res.settings);
-      } else {
-        const fresh = await api.getSettings();
-        onSettingsChanged(fresh);
-      }
-      const [h, m] = await Promise.allSettled([
-        api.checkServerHealth(),
-        api.listServerSttModels(),
-      ]);
-      if (h.status === "fulfilled") onServerHealthChanged(h.value);
-      if (m.status === "fulfilled") setModelsResp(m.value);
-
-      if (res.reloaded) {
-        flash(`✓ Switched live transcription to ${model.label}`);
-      } else {
-        flash(
-          `✓ Selected ${model.label} (GPU stays idle at 0 MiB until you Start)`,
-        );
-      }
+      const next = await api.setV2Settings(patch);
+      onSettingsChanged(next);
+      if (msg) flash(msg);
+      api.getSystemComputeStatus().then(setComputeStatus).catch(() => {});
     } catch (err) {
-      onError(`switch STT model: ${err}`);
+      onError(`settings: ${err}`);
+    }
+  };
+
+  const selectModel = async (m: SttModelInfo) => {
+    if (switchingModelId || m.id === activePresetId) return;
+    setSwitchingModelId(m.id);
+    try {
+      const res = await api.setSttModel(m.id);
+      if (res.settings) onSettingsChanged(res.settings);
+      else onSettingsChanged(await api.getSettings());
+      api.listServerSttModels().then(setModelsResp).catch(() => {});
+      api.checkServerHealth().then(onServerHealthChanged).catch(() => {});
+      flash(`Switched to ${m.label}`);
+    } catch (err) {
+      onError(`model switch: ${err}`);
     } finally {
       setSwitchingModelId(null);
     }
   };
 
-  const savePrivateServer = async () => {
+  const toggleMcp = async (enabled: boolean, rotateToken = false) => {
+    try {
+      const next = await api.setMcpConfig({
+        enabled,
+        port: settings?.mcp_port ?? 18769,
+        rotateToken,
+      });
+      onSettingsChanged(next);
+      const cfg = await api.getMcpClientConfig();
+      setMcpConfig(cfg);
+      flash(rotateToken ? "Token rotated" : enabled ? "MCP server enabled" : "MCP server stopped");
+    } catch (err) {
+      onError(`mcp: ${err}`);
+    }
+  };
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      flash(`Copied ${label}`);
+    } catch {
+      onError("Clipboard write failed");
+    }
+  };
+
+  const handleWipeAudio = async () => {
+    if (!wipingArmed) {
+      setWipingArmed(true);
+      window.setTimeout(() => setWipingArmed(false), 3500);
+      return;
+    }
+    setWipingArmed(false);
+    try {
+      const res = await api.wipeAllAudio();
+      api.getArchiveStats().then(setArchiveStats).catch(() => {});
+      flash(`Deleted audio (${formatBytes(res.freed_bytes)} freed)`);
+    } catch (err) {
+      onError(`wipe audio: ${err}`);
+    }
+  };
+
+  const saveServer = async () => {
     setSavingServer(true);
-    setTestErr(null);
     try {
       const s = await api.setServerConfig({
         sttProvider,
         llmProvider,
-        serverUrl,
-        serverToken: serverToken || undefined,
-        audioMode,
+        serverUrl: serverUrl.trim(),
+        serverToken: serverToken.trim() || undefined,
       });
       onSettingsChanged(s);
       setServerToken("");
-      flash("✓ Server & privacy settings saved");
-      if (s.server_url) {
-        try {
-          const [h, m] = await Promise.all([
-            api.checkServerHealth(),
-            api.listServerSttModels().catch(() => null),
-          ]);
-          onServerHealthChanged(h);
-          if (m) setModelsResp(m);
-        } catch (err) {
-          setTestErr(String(err));
-          onServerHealthChanged(null);
-        }
-      }
+      flash("Server saved");
+      api.checkServerHealth().then(onServerHealthChanged).catch(() => {});
     } catch (err) {
-      onError(`save server config: ${err}`);
+      onError(`save server: ${err}`);
     } finally {
       setSavingServer(false);
     }
   };
 
-  const testConnection = async () => {
+  const testServer = async () => {
     setTesting(true);
-    setTestErr(null);
     try {
       const h = await api.checkServerHealth(
         serverUrl.trim() || undefined,
         serverToken.trim() || undefined,
       );
       onServerHealthChanged(h);
-      api
-        .listServerSttModels()
-        .then(setModelsResp)
-        .catch(() => {});
-      flash(`✓ Connected (${h.latency_ms} ms)`);
+      flash(`Connected (${h.latency_ms} ms)`);
     } catch (err) {
-      onServerHealthChanged(null);
-      setTestErr(String(err));
+      onError(`connection failed: ${err}`);
     } finally {
       setTesting(false);
     }
   };
 
-  const freeGpuNow = async () => {
-    setUnloadingGpu(true);
+  const saveCloud = async () => {
     try {
-      const h = await api.unloadServerGpu();
-      onServerHealthChanged(h);
-      api
-        .listServerSttModels()
-        .then(setModelsResp)
-        .catch(() => {});
-      flash("✓ GPU unloaded — 0 MiB VRAM in use");
-    } catch (err) {
-      onError(`unload GPU: ${err}`);
-    } finally {
-      setUnloadingGpu(false);
-    }
-  };
-
-  const enableFullPrivateMode = async () => {
-    setSttProvider("server");
-    setLlmProvider("server");
-    setSavingServer(true);
-    try {
-      const s = await api.setServerConfig({
-        sttProvider: "server",
-        llmProvider: "server",
-        serverUrl: serverUrl || undefined,
-        serverToken: serverToken || undefined,
-        audioMode,
-      });
-      onSettingsChanged(s);
-      setServerToken("");
-      flash("✓ Full Private GPU Mode active (0 cloud requests)");
-    } catch (err) {
-      onError(`private mode: ${err}`);
-    } finally {
-      setSavingServer(false);
-    }
-  };
-
-  const saveSourceLang = async (code: string) => {
-    setSourceLang(code);
-    try {
-      onSettingsChanged(await api.setSourceLanguage(code));
-    } catch (err) {
-      onError(`source language: ${err}`);
-    }
-  };
-
-  const saveTargetLang = async (lang: string) => {
-    const clean = lang.trim();
-    if (!clean) return;
-    setTargetLang(clean);
-    try {
-      onSettingsChanged(await api.setTargetLanguage(clean));
-    } catch (err) {
-      onError(`target language: ${err}`);
-    }
-  };
-
-  const persistCopilot = async (next: {
-    autoTitle: boolean;
-    autoSummarize: boolean;
-    allowedLanguages: string[];
-    silenceAlertMins: number;
-    callDetectEnabled: boolean;
-  }) => {
-    setAutoTitle(next.autoTitle);
-    setAutoSummarize(next.autoSummarize);
-    setAllowedLanguages(next.allowedLanguages);
-    setSilenceAlertMins(next.silenceAlertMins);
-    setCallDetectEnabled(next.callDetectEnabled);
-    setSavingCopilot(true);
-    try {
-      const updated = await api.setCopilotSettings(next);
-      onSettingsChanged(updated);
-      flash("✓ Copilot & language settings saved");
-    } catch (err) {
-      onError(`copilot settings: ${err}`);
-    } finally {
-      setSavingCopilot(false);
-    }
-  };
-
-  const toggleAllowedLanguage = (code: string) => {
-    const exists = allowedLanguages.includes(code);
-    const nextLangs = exists
-      ? allowedLanguages.filter((c) => c !== code)
-      : [...allowedLanguages, code];
-    persistCopilot({
-      autoTitle,
-      autoSummarize,
-      allowedLanguages: nextLangs,
-      silenceAlertMins,
-      callDetectEnabled,
-    });
-  };
-
-  const clearAllowedLanguages = () => {
-    persistCopilot({
-      autoTitle,
-      autoSummarize,
-      allowedLanguages: [],
-      silenceAlertMins,
-      callDetectEnabled,
-    });
-  };
-
-  const saveVocab = async () => {
-    setSavingVocab(true);
-    try {
-      const words = vocabText
-        .split("\n")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-      onSettingsChanged(await api.setVocab(words));
-      flash(`✓ Saved ${words.length} vocabulary terms`);
-    } catch (err) {
-      onError(`vocab: ${err}`);
-    } finally {
-      setSavingVocab(false);
-    }
-  };
-
-  const resetOverlayPos = async () => {
-    try {
-      await api.resetOverlayPosition();
-      flash("✓ Subtitle overlay reset to bottom-center");
-    } catch (err) {
-      onError(`reset overlay: ${err}`);
-    }
-  };
-
-  const saveCloudKeys = async () => {
-    setSavingCloud(true);
-    try {
-      let s = await api.setApiKeys(dg.trim() || undefined, an.trim() || undefined);
+      let s = await api.setApiKeys(dgKey.trim() || undefined, anKey.trim() || undefined);
       s = await api.setServerConfig({ sttProvider, llmProvider });
       if (llmProvider === "openai") {
         s = await api.setOpenAIConfig({
@@ -431,178 +281,180 @@ export function SettingsModal({
         });
       }
       onSettingsChanged(s);
-      setDg("");
-      setAn("");
+      setDgKey("");
+      setAnKey("");
       setOpenaiKey("");
-      flash("✓ Provider settings saved");
+      flash("Fallback saved");
     } catch (err) {
-      onError(`save cloud settings: ${err}`);
-    } finally {
-      setSavingCloud(false);
+      onError(`cloud settings: ${err}`);
     }
   };
 
-  const vramTotalMib = serverHealth?.gpu?.vram_total_mib ?? 0;
-  const vramPct =
-    serverHealth?.gpu && vramTotalMib > 0
-      ? Math.round((serverHealth.gpu.vram_used_mib / vramTotalMib) * 100)
-      : 0;
+  const keywords = settings?.keywords ?? [];
+  const addKeyword = async () => {
+    const clean = newTerm.trim();
+    if (!clean) return;
+    if (keywords.some((k) => k.toLowerCase() === clean.toLowerCase())) {
+      setNewTerm("");
+      return;
+    }
+    try {
+      const next = await api.setVocab([...keywords, clean]);
+      onSettingsChanged(next);
+      setNewTerm("");
+    } catch (err) {
+      onError(`vocabulary: ${err}`);
+    }
+  };
+
+  const removeKeyword = async (term: string) => {
+    try {
+      onSettingsChanged(await api.setVocab(keywords.filter((k) => k !== term)));
+    } catch (err) {
+      onError(`vocabulary: ${err}`);
+    }
+  };
+
+  const toggleAllowedLang = async (code: string) => {
+    const next = allowedLanguages.includes(code)
+      ? allowedLanguages.filter((c) => c !== code)
+      : [...allowedLanguages, code];
+    setAllowedLanguages(next);
+    try {
+      const updated = await api.setCopilotSettings({
+        autoTitle: settings?.auto_title ?? true,
+        autoSummarize: settings?.auto_summarize ?? true,
+        allowedLanguages: next,
+        silenceAlertMins: settings?.silence_alert_mins ?? 10,
+        callDetectEnabled: settings?.call_detect_enabled ?? true,
+      });
+      onSettingsChanged(updated);
+    } catch (err) {
+      onError(`languages: ${err}`);
+    }
+  };
+
+  const computeMode = settings?.compute_mode ?? "auto";
+  const retention = settings?.archive_retention ?? "7d";
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div>
-            <h2>Settings</h2>
-            <p className="muted modal-subtitle">
-              All keys &amp; transcripts stay locally in{" "}
-              <code>~/Library/Application Support</code>.
-            </p>
-          </div>
-          <button className="ghost" onClick={onClose} title="Close (Esc)">
-            ✕
+      <div
+        className="modal-v2"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <h2>Settings</h2>
+          <button type="button" className="icon-ghost" onClick={onClose} aria-label="Close">
+            <CloseIcon size={15} />
           </button>
         </div>
 
-        <div className="modal-tabs">
+        <div className="modal-tab-row" role="tablist">
           <button
-            className={`tab-btn${tab === "privacy" ? " active" : ""}`}
-            onClick={() => setTab("privacy")}
+            type="button"
+            role="tab"
+            aria-selected={tab === "general"}
+            className={`m-tab${tab === "general" ? " active" : ""}`}
+            onClick={() => setTab("general")}
           >
-            🔒 Private GPU Server
+            General
           </button>
           <button
-            className={`tab-btn${tab === "languages" ? " active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={tab === "languages"}
+            className={`m-tab${tab === "languages" ? " active" : ""}`}
             onClick={() => setTab("languages")}
           >
-            ✨ Copilot &amp; Languages
+            Languages
           </button>
           <button
-            className={`tab-btn${tab === "cloud" ? " active" : ""}`}
-            onClick={() => setTab("cloud")}
+            type="button"
+            role="tab"
+            aria-selected={tab === "privacy"}
+            className={`m-tab${tab === "privacy" ? " active" : ""}`}
+            onClick={() => setTab("privacy")}
           >
-            ☁ Cloud / External Fallback
+            Privacy &amp; Integrations
           </button>
         </div>
 
-        <div className="modal-scroll">
-          {savedNotice && <div className="info-card ok-card">{savedNotice}</div>}
+        <div className="modal-body scroll">
+          {notice && <div className="settings-notice">{notice}</div>}
 
-          {tab === "privacy" && (
+          {tab === "general" && (
             <>
-              <div className="info-card privacy-card">
-                <div className="card-title">
-                  100% Private Self-Hosted GPU Processing
+              <div className="settings-group">
+                <div className="settings-group-title">Compute Mode</div>
+                <div className="compute-cards">
+                  {COMPUTE_MODES.map((cm) => {
+                    const active = computeMode === cm.id;
+                    return (
+                      <button
+                        key={cm.id}
+                        type="button"
+                        className={`compute-card${active ? " active" : ""}`}
+                        onClick={() => updateV2({ computeMode: cm.id }, `Compute: ${cm.label}`)}
+                      >
+                        <div className="compute-card-top">
+                          <span>{cm.label}</span>
+                          {active && <CheckIcon size={13} className="accent-icon" />}
+                        </div>
+                        <span className="compute-card-desc">{cm.desc}</span>
+                      </button>
+                    );
+                  })}
                 </div>
-                <p className="muted small" style={{ margin: "4px 0 8px" }}>
-                  Audio, speaker voiceprints, transcription ({activeModelTitle}),
-                  translation, summaries, and chat all run privately on your own
-                  Tailscale GPU server — zero cloud APIs, zero per-minute cost.
-                </p>
-                {!(sttProvider === "server" && llmProvider === "server") && (
-                  <button
-                    className="primary"
-                    onClick={enableFullPrivateMode}
-                    disabled={savingServer}
-                  >
-                    Switch both STT + LLM to Private GPU Server
-                  </button>
-                )}
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Apple Silicon Synthesis on Power</div>
+                    <div className="sr-sub">
+                      Uses your Mac when plugged in for deeper post-call recaps.
+                    </div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.m5_ac_synthesis_enabled ?? true}
+                      onChange={(e) =>
+                        updateV2({ m5AcSynthesisEnabled: e.target.checked })
+                      }
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
               </div>
 
               {sttProvider === "server" && (
-                <div className="model-picker-section">
-                  <div className="section-row" style={{ marginTop: 4 }}>
-                    <span className="section-label">
-                      Transcription Model (Speed vs Accuracy)
-                    </span>
-                    <span className="muted small">
-                      {meetingRunning
-                        ? "Hot-switches mid-meeting (~2–3s)"
-                        : serverHealth?.gpu_state === "sleeping"
-                          ? "Switching preserves 0 MiB idle VRAM"
-                          : "Applies immediately"}
-                    </span>
+                <div className="settings-group">
+                  <div className="settings-group-title">
+                    Transcription Speed {meetingRunning ? "· switches live" : ""}
                   </div>
-                  <div className="model-card-list" role="radiogroup" aria-label="STT Model">
+                  <div className="speed-list">
                     {modelList.map((m) => {
-                      const isSelected = m.id === activePresetId;
-                      const isSwitching = switchingModelId === m.id;
-                      const isLoaded =
-                        isSelected &&
-                        (modelsResp?.stt_loaded || serverHealth?.stt_loaded);
+                      const active = m.id === activePresetId;
                       const tier = tierMeta(m.tier);
-
                       return (
                         <button
                           key={m.id}
                           type="button"
-                          role="radio"
-                          aria-checked={isSelected}
-                          className={`model-card${isSelected ? " active" : ""}${
-                            isSwitching ? " switching" : ""
-                          }`}
+                          className={`speed-row${active ? " active" : ""}`}
                           disabled={switchingModelId !== null}
-                          onClick={() => selectSttModel(m)}
+                          onClick={() => selectModel(m)}
                         >
-                          <div className="model-card-top">
-                            <div className="model-card-title-row">
-                              <span
-                                className={`model-radio${isSelected ? " checked" : ""}`}
-                              />
-                              <span className="model-card-name">{m.label}</span>
-                              <span className={`model-tier-badge ${tier.cls}`}>
-                                {tier.icon} {tier.label}
-                              </span>
-                              {m.recommended && (
-                                <span className="model-rec-badge">Recommended</span>
-                              )}
-                            </div>
-                            <span
-                              className={`model-state-pill${
-                                isSwitching
-                                  ? " switching"
-                                  : isLoaded
-                                    ? " loaded"
-                                    : isSelected
-                                      ? " selected"
-                                      : ""
-                              }`}
-                            >
-                              {isSwitching
-                                ? "Switching…"
-                                : isLoaded
-                                  ? "● Loaded"
-                                  : isSelected
-                                    ? "Selected"
-                                    : m.cached
-                                      ? "Cached"
-                                      : "Downloads on use"}
+                          <div className="speed-main">
+                            <span className="speed-name">
+                              {tier.label} · {m.label}
                             </span>
+                            <span className="speed-desc">{m.description}</span>
                           </div>
-                          <div className="model-card-meta">
-                            <span className="model-meta-pill">
-                              ⏱ {m.latency_est}
-                            </span>
-                            <span className="model-meta-pill">
-                              💾 {formatVram(m.vram_mib_est)}
-                            </span>
-                            <span className="model-meta-pill">
-                              🌐 {m.languages}
-                            </span>
-                            {m.supports_keywords ? (
-                              <span className="model-meta-pill ok">
-                                ✓ Vocab hotwords
-                              </span>
-                            ) : (
-                              <span className="model-meta-pill muted">
-                                No hotwords
-                              </span>
-                            )}
-                          </div>
-                          {m.description && (
-                            <div className="model-card-desc">{m.description}</div>
-                          )}
+                          <span className="speed-meta">
+                            {switchingModelId === m.id ? "Switching…" : active ? "Active" : m.latency_est}
+                          </span>
                         </button>
                       );
                     })}
@@ -610,340 +462,116 @@ export function SettingsModal({
                 </div>
               )}
 
-              <label>
-                <span>Private Server URL (Tailscale HTTPS or LAN)</span>
-                <input
-                  type="text"
-                  value={serverUrl}
-                  onChange={(e) => setServerUrl(e.target.value)}
-                  placeholder="https://your-server.your-tailnet.ts.net:8448"
-                  autoComplete="off"
-                />
-                <small>
-                  Exposed privately over Tailscale Serve HTTPS (WireGuard + TLS,
-                  unreachable from the public internet).
-                </small>
-              </label>
-
-              <label>
-                <span>
-                  Server Bearer Token
-                  {settings?.server_token_set && (
-                    <em className="muted">
-                      {" "}
-                      (currently set — leave blank to keep)
-                    </em>
-                  )}
-                </span>
-                <input
-                  type="password"
-                  value={serverToken}
-                  onChange={(e) => setServerToken(e.target.value)}
-                  placeholder="Paste token from /etc/onetruedutchie/api_token"
-                  autoComplete="off"
-                />
-              </label>
-
-              <label>
-                <span>Audio Capture Mode</span>
-                <select
-                  value={audioMode}
-                  onChange={(e) => setAudioMode(e.target.value)}
-                >
-                  <option value="call">
-                    Online Call (Teams / Zoom / Meet) — Mic = You, System Audio =
-                    Remote Speakers
-                  </option>
-                  <option value="room">
-                    In-Person Room — Multi-speaker voice fingerprinting on
-                    Microphone
-                  </option>
-                </select>
-                <small>
-                  You can also switch modes live mid-meeting from the top bar.
-                </small>
-              </label>
-
-              <div className="btn-row" style={{ marginTop: 14 }}>
-                <button
-                  className="primary"
-                  onClick={savePrivateServer}
-                  disabled={savingServer}
-                >
-                  {savingServer ? "Saving…" : "Save Server Settings"}
-                </button>
-                <button
-                  className="ghost-btn"
-                  onClick={testConnection}
-                  disabled={testing || (!serverUrl.trim() && !settings?.server_url)}
-                >
-                  {testing ? "Testing…" : "⚡ Test Connection"}
-                </button>
-              </div>
-
-              {testErr && (
-                <div className="info-card err-card" style={{ marginTop: 12 }}>
-                  Connection failed: {testErr}
+              <div className="settings-group">
+                <div className="settings-group-title">Audio &amp; Capture</div>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Capture Mode</div>
+                    <div className="sr-sub">Online calls separate you from remote speakers.</div>
+                  </div>
+                  <select
+                    className="sr-select"
+                    value={settings?.audio_mode || "call"}
+                    onChange={async (e) => {
+                      try {
+                        onSettingsChanged(
+                          await api.setServerConfig({ audioMode: e.target.value }),
+                        );
+                      } catch (err) {
+                        onError(`audio mode: ${err}`);
+                      }
+                    }}
+                  >
+                    <option value="call">Online Call</option>
+                    <option value="room">In-Person Room</option>
+                  </select>
                 </div>
-              )}
 
-              {serverHealth && (
-                <div className="gpu-health-card">
-                  <div className="gpu-health-top">
-                    <span className="gpu-badge-ok">
-                      ●{" "}
-                      {serverHealth.gpu_state === "sleeping"
-                        ? "Sleeping (0 MiB idle)"
-                        : "GPU Active"}{" "}
-                      · {serverHealth.latency_ms} ms
-                    </span>
-                    <div className="btn-row">
-                      {serverHealth.gpu_state === "active" &&
-                        serverHealth.active_sessions === 0 && (
-                          <button
-                            className="ghost"
-                            onClick={freeGpuNow}
-                            disabled={unloadingGpu}
-                          >
-                            {unloadingGpu ? "Unloading…" : "💤 Free GPU Now"}
-                          </button>
-                        )}
-                      <span className="muted small">
-                        {serverHealth.speakers_count} voiceprints
-                      </span>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Local Audio Archive</div>
+                    <div className="sr-sub">
+                      Dual-track .m4a stored locally (0600, excluded from Time Machine) for snippet replay and voice refinement.
+                      {archiveStats && archiveStats.file_count > 0
+                        ? ` Using ${formatBytes(archiveStats.total_bytes)}.`
+                        : ""}
                     </div>
                   </div>
-                  <div className="gpu-grid">
-                    <div>
-                      <div className="muted small">GPU</div>
-                      <div className="gpu-val">
-                        {serverHealth.gpu?.name || "CUDA GPU"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="muted small">VRAM Usage</div>
-                      <div className="gpu-val">
-                        {serverHealth.gpu?.vram_used_mib ?? 0} /{" "}
-                        {vramTotalMib} MiB ({vramPct}%)
-                      </div>
-                    </div>
-                    <div>
-                      <div className="muted small">Speech-to-Text</div>
-                      <div className="gpu-val">
-                        {activeModelTitle}{" "}
-                        {serverHealth.stt_loaded ? "●" : "(on demand)"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="muted small">Local LLM</div>
-                      <div className="gpu-val">
-                        {serverHealth.llm_model}{" "}
-                        {serverHealth.llm_loaded ? "●" : "(on demand)"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="muted small">Speaker Fingerprinting</div>
-                      <div className="gpu-val">
-                        {serverHealth.speaker_model || "WeSpeaker ResNet293-LM"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="muted small">Auto-Unload Idle</div>
-                      <div className="gpu-val">
-                        {serverHealth.idle_unload_s
-                          ? `${Math.round(serverHealth.idle_unload_s / 60)} min after stop`
-                          : "Manual"}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-
-          {tab === "languages" && (
-            <>
-              <label>
-                <span>Source language (what’s being spoken)</span>
-                <select
-                  value={sourceLang}
-                  onChange={(e) => saveSourceLang(e.target.value)}
-                >
-                  {SOURCE_LANG_OPTIONS.map((o) => (
-                    <option key={o.code} value={o.code}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
-                <small>
-                  Locking to a single language (e.g. Dutch) gives sharper accuracy
-                  when you know the meeting language. Use Auto-detect for mixed
-                  Dutch + English calls.
-                </small>
-              </label>
-
-              {sourceLang === "multi" && (
-                <div className="copilot-section">
-                  <div className="copilot-section-head">
-                    <span className="copilot-label">
-                      Allowed Languages (Auto-Detect Filter)
-                    </span>
-                    <span className="muted small">
-                      {allowedLanguages.length === 0
-                        ? "All languages unrestricted"
-                        : `Restricted to ${allowedLanguages
-                            .map((c) => c.toUpperCase())
-                            .join(" + ")}`}
-                    </span>
-                  </div>
-                  <div className="lang-chip-grid">
-                    {ALLOWED_LANG_CHIPS.map((chip) => {
-                      const active = allowedLanguages.includes(chip.code);
-                      return (
-                        <button
-                          key={chip.code}
-                          type="button"
-                          className={`lang-chip${active ? " active" : ""}`}
-                          disabled={savingCopilot}
-                          onClick={() => toggleAllowedLanguage(chip.code)}
-                        >
-                          <span className="lang-chip-code">{chip.short}</span>
-                          <span>{chip.label}</span>
-                        </button>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      className={`lang-chip clear-chip${
-                        allowedLanguages.length === 0 ? " active" : ""
-                      }`}
-                      disabled={savingCopilot}
-                      onClick={clearAllowedLanguages}
-                      title="Allow auto-detection across all supported languages"
+                  <div className="sr-controls">
+                    <select
+                      className="sr-select"
+                      value={retention}
+                      onChange={(e) =>
+                        updateV2(
+                          { archiveRetention: e.target.value as ArchiveRetention },
+                          "Audio retention updated",
+                        )
+                      }
                     >
-                      All
-                    </button>
+                      {RETENTION_OPTIONS.map((o) => (
+                        <option key={o.id} value={o.id}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                    {archiveStats && archiveStats.file_count > 0 && (
+                      <button
+                        type="button"
+                        className={`btn-ghost-xs${wipingArmed ? " danger-armed" : ""}`}
+                        onClick={handleWipeAudio}
+                        title="Delete all saved audio recordings"
+                      >
+                        <TrashIcon size={12} />
+                        <span>{wipingArmed ? "Confirm wipe" : "Wipe"}</span>
+                      </button>
+                    )}
                   </div>
-                  <small className="copilot-help">
-                    Prevents phantom language detections (e.g. Russian or Japanese)
-                    on short clips while auto-detecting bilingual meetings. Applies
-                    live to active sessions!
-                  </small>
                 </div>
-              )}
 
-              <div className="copilot-card">
-                <div className="copilot-card-title">Meeting Copilot</div>
-
-                <div className="copilot-row">
-                  <div className="copilot-row-text">
-                    <div className="copilot-row-label">Auto-Title &amp; Auto-Tags</div>
-                    <div className="muted small">
-                      Automatically generate a concise meeting title and topic tags
-                      using your LLM.
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Shared Slide Recognition</div>
+                    <div className="sr-sub">
+                      On-device OCR for allowlisted meeting windows only — improves jargon &amp; search.
                     </div>
                   </div>
-                  <label className="toggle-switch">
+                  <label className="switch">
                     <input
                       type="checkbox"
-                      checked={autoTitle}
-                      disabled={savingCopilot}
-                      onChange={(e) =>
-                        persistCopilot({
-                          autoTitle: e.target.checked,
-                          autoSummarize,
-                          allowedLanguages,
-                          silenceAlertMins,
-                          callDetectEnabled,
-                        })
-                      }
+                      checked={settings?.visual_ocr_enabled ?? true}
+                      onChange={(e) => updateV2({ visualOcrEnabled: e.target.checked })}
                     />
-                    <span className="toggle-slider" />
+                    <span className="slider" />
                   </label>
                 </div>
 
-                <div className="copilot-row">
-                  <div className="copilot-row-text">
-                    <div className="copilot-row-label">Auto-Summarize on Stop</div>
-                    <div className="muted small">
-                      Generate a meeting summary right when you stop recording while
-                      the GPU is still warm.
-                    </div>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Default to Audio-Only</div>
+                    <div className="sr-sub">Start meetings with slide capture paused.</div>
                   </div>
-                  <label className="toggle-switch">
+                  <label className="switch">
                     <input
                       type="checkbox"
-                      checked={autoSummarize}
-                      disabled={savingCopilot}
-                      onChange={(e) =>
-                        persistCopilot({
-                          autoTitle,
-                          autoSummarize: e.target.checked,
-                          allowedLanguages,
-                          silenceAlertMins,
-                          callDetectEnabled,
-                        })
-                      }
+                      checked={settings?.audio_only_default ?? false}
+                      onChange={(e) => updateV2({ audioOnlyDefault: e.target.checked })}
                     />
-                    <span className="toggle-slider" />
+                    <span className="slider" />
                   </label>
                 </div>
 
-                <div className="copilot-row">
-                  <div className="copilot-row-text">
-                    <div className="copilot-row-label">Active Call Detection</div>
-                    <div className="muted small">
-                      Detect when another app uses your microphone and show a 1-click
-                      Start Recording prompt.
-                    </div>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Auto-Stop on Silence</div>
+                    <div className="sr-sub">Prevents runaway recordings after a call ends.</div>
                   </div>
-                  <label className="toggle-switch">
-                    <input
-                      type="checkbox"
-                      checked={callDetectEnabled}
-                      disabled={savingCopilot}
-                      onChange={(e) =>
-                        persistCopilot({
-                          autoTitle,
-                          autoSummarize,
-                          allowedLanguages,
-                          silenceAlertMins,
-                          callDetectEnabled: e.target.checked,
-                        })
-                      }
-                    />
-                    <span className="toggle-slider" />
-                  </label>
-                </div>
-
-                <div className="copilot-row">
-                  <div className="copilot-row-text">
-                    <div className="copilot-row-label">Silence Guard</div>
-                    <div className="muted small">
-                      Prompt to pause or stop if no speech is detected during a live
-                      recording.
-                    </div>
-                  </div>
-                  <div className="silence-pills" role="radiogroup" aria-label="Silence Guard">
-                    {SILENCE_OPTIONS.map((opt) => (
+                  <div className="seg-pills">
+                    {SILENCE_AUTO_STOP.map((opt) => (
                       <button
                         key={opt.mins}
                         type="button"
-                        role="radio"
-                        aria-checked={silenceAlertMins === opt.mins}
-                        className={`silence-pill${
-                          silenceAlertMins === opt.mins ? " active" : ""
-                        }`}
-                        disabled={savingCopilot}
-                        onClick={() =>
-                          persistCopilot({
-                            autoTitle,
-                            autoSummarize,
-                            allowedLanguages,
-                            silenceAlertMins: opt.mins,
-                            callDetectEnabled,
-                          })
-                        }
+                        className={(settings?.silence_auto_stop_mins ?? 15) === opt.mins ? "active" : ""}
+                        onClick={() => updateV2({ silenceAutoStopMins: opt.mins })}
                       >
                         {opt.label}
                       </button>
@@ -952,233 +580,575 @@ export function SettingsModal({
                 </div>
               </div>
 
-              <label>
-                <span>Target language (translation, summary, chat)</span>
-                <select
-                  value={
-                    !customTargetMode && LANG_OPTIONS.includes(targetLang)
-                      ? targetLang
-                      : "__custom"
-                  }
-                  onChange={(e) => {
-                    if (e.target.value === "__custom") {
-                      setCustomTargetMode(true);
-                      if (LANG_OPTIONS.includes(targetLang)) {
-                        setTargetLang("");
-                      }
-                    } else {
-                      setCustomTargetMode(false);
-                      saveTargetLang(e.target.value);
-                    }
-                  }}
-                >
-                  {LANG_OPTIONS.map((l) => (
-                    <option key={l} value={l}>
-                      {l}
-                    </option>
-                  ))}
-                  <option value="__custom">Other…</option>
-                </select>
-                {customTargetMode && (
-                  <div className="btn-row" style={{ marginTop: 6 }}>
-                    <input
-                      type="text"
-                      autoFocus
-                      value={targetLang}
-                      onChange={(e) => setTargetLang(e.target.value)}
-                      onBlur={() => {
-                        if (targetLang.trim()) saveTargetLang(targetLang);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && targetLang.trim()) {
-                          saveTargetLang(targetLang);
-                          flash(`✓ Target language set to ${targetLang.trim()}`);
-                        }
-                      }}
-                      placeholder="e.g. Brazilian Portuguese"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (targetLang.trim()) {
-                          saveTargetLang(targetLang);
-                          flash(`✓ Target language set to ${targetLang.trim()}`);
-                        }
-                      }}
-                      disabled={!targetLang.trim()}
-                    >
-                      Apply
-                    </button>
+              <div className="settings-group">
+                <div className="settings-group-title">Captions &amp; Calendar</div>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Hide Captions from Screen Share</div>
+                    <div className="sr-sub">Keeps your overlay and rescue sheet private on Zoom/Teams.</div>
                   </div>
-                )}
-              </label>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.overlay_sharing_hidden ?? true}
+                      onChange={async (e) => {
+                        try {
+                          onSettingsChanged(
+                            await api.setOverlaySharingHidden(e.target.checked),
+                          );
+                        } catch (err) {
+                          onError(`overlay privacy: ${err}`);
+                        }
+                      }}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
 
-              <label>
-                <span>
-                  Custom vocabulary{" "}
-                  <em className="muted">(one term per line)</em>
-                </span>
-                <textarea
-                  value={vocabText}
-                  onChange={(e) => setVocabText(e.target.value)}
-                  placeholder={
-                    "Colleague names, company jargon, acronyms\ne.g.\nKlaas\nDigiD\nOneTrueDutchie"
-                  }
-                  rows={5}
-                  spellCheck={false}
-                />
-                <small>
-                  Injected into Whisper <code>hotwords</code> &amp; prompt context
-                  (or Deepgram keyterms). Updates live!
-                  {activeModelObj && !activeModelObj.supports_keywords && (
-                    <>
-                      {" "}
-                      <em>
-                        Note: {activeModelObj.label} does not use custom hotwords.
-                      </em>
-                    </>
-                  )}
-                </small>
-                <div style={{ marginTop: 8 }}>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Overlay Position</div>
+                    <div className="sr-sub">Recenter subtitles on your primary display.</div>
+                  </div>
                   <button
-                    className="primary"
-                    onClick={saveVocab}
-                    disabled={savingVocab}
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={async () => {
+                      await api.resetOverlayPosition();
+                      flash("Overlay reset");
+                    }}
                   >
-                    {savingVocab ? "Saving…" : "Save Vocabulary"}
+                    <ResetPosIcon size={12} />
+                    <span>Reset</span>
                   </button>
                 </div>
-              </label>
 
-              <div className="info-card" style={{ marginTop: 16 }}>
-                <div className="overlay-reset-row">
+                <div className="settings-row">
                   <div>
-                    <div className="card-title">Subtitle Overlay Position</div>
-                    <div className="muted small">
-                      Recenter the floating subtitles on your active display if it
-                      ever moves off-screen after switching monitors.
-                    </div>
+                    <div className="sr-label">Auto-Title &amp; Recap on End</div>
+                    <div className="sr-sub">Automatically name calls and generate a recap when you stop.</div>
                   </div>
-                  <button type="button" onClick={resetOverlayPos}>
-                    ⌖ Reset Position
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.auto_summarize ?? true}
+                      onChange={async (e) => {
+                        try {
+                          onSettingsChanged(
+                            await api.setCopilotSettings({
+                              autoTitle: e.target.checked,
+                              autoSummarize: e.target.checked,
+                              allowedLanguages,
+                              silenceAlertMins: settings?.silence_alert_mins ?? 10,
+                              callDetectEnabled: settings?.call_detect_enabled ?? true,
+                            }),
+                          );
+                        } catch (err) {
+                          onError(`copilot: ${err}`);
+                        }
+                      }}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Active Call Detection</div>
+                    <div className="sr-sub">Suggest starting when Zoom, Teams, or Meet activates your mic.</div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.call_detect_enabled ?? true}
+                      onChange={async (e) => {
+                        try {
+                          onSettingsChanged(
+                            await api.setCopilotSettings({
+                              autoTitle: settings?.auto_title ?? true,
+                              autoSummarize: settings?.auto_summarize ?? true,
+                              allowedLanguages,
+                              silenceAlertMins: settings?.silence_alert_mins ?? 10,
+                              callDetectEnabled: e.target.checked,
+                            }),
+                          );
+                        } catch (err) {
+                          onError(`copilot: ${err}`);
+                        }
+                      }}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Calendar Context (On-Device)</div>
+                    <div className="sr-sub">Auto-titles meetings &amp; improves speaker matching for upcoming calls.</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={async () => {
+                      try {
+                        const res = await api.connectCalendar();
+                        if (res.enabled) {
+                          onSettingsChanged(await api.getSettings());
+                          flash("Calendar connected");
+                        } else {
+                          flash("Calendar access not granted");
+                        }
+                      } catch (err) {
+                        onError(`calendar: ${err}`);
+                      }
+                    }}
+                  >
+                    <CalendarIcon size={12} />
+                    <span>{settings?.calendar_enabled ? "Connected" : "Connect"}</span>
                   </button>
                 </div>
               </div>
             </>
           )}
 
-          {tab === "cloud" && (
+          {tab === "languages" && (
             <>
-              <div className="info-card">
-                Optional fallback when you are away from your private GPU server.
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Spoken Language</div>
+                    <div className="sr-sub">Use Auto-detect for mixed Dutch + English calls.</div>
+                  </div>
+                  <select
+                    className="sr-select"
+                    value={sourceLang}
+                    onChange={async (e) => {
+                      setSourceLang(e.target.value);
+                      try {
+                        onSettingsChanged(await api.setSourceLanguage(e.target.value));
+                      } catch (err) {
+                        onError(`source language: ${err}`);
+                      }
+                    }}
+                  >
+                    {SOURCE_LANG_OPTIONS.map((o) => (
+                      <option key={o.code} value={o.code}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {sourceLang === "multi" && (
+                  <div className="settings-row stacked">
+                    <div className="sr-label">Expected Languages</div>
+                    <div className="lang-chips">
+                      {ALLOWED_LANG_CHIPS.map((c) => {
+                        const active = allowedLanguages.includes(c.code);
+                        return (
+                          <button
+                            key={c.code}
+                            type="button"
+                            className={`sb-chip${active ? " active" : ""}`}
+                            onClick={() => toggleAllowedLang(c.code)}
+                          >
+                            {c.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Translate Into</div>
+                    <div className="sr-sub">Used for captions, summaries, and live rescue.</div>
+                  </div>
+                  <select
+                    className="sr-select"
+                    value={LANG_OPTIONS.includes(targetLang) ? targetLang : "English"}
+                    onChange={async (e) => {
+                      setTargetLang(e.target.value);
+                      try {
+                        onSettingsChanged(await api.setTargetLanguage(e.target.value));
+                      } catch (err) {
+                        onError(`target language: ${err}`);
+                      }
+                    }}
+                  >
+                    {LANG_OPTIONS.map((l) => (
+                      <option key={l} value={l}>
+                        {l}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
-              <label>
-                <span>Speech-to-Text Engine</span>
-                <select
-                  value={sttProvider}
-                  onChange={(e) => setSttProvider(e.target.value)}
-                >
-                  <option value="server">
-                    Private GPU Server ({activeModelTitle} + Voiceprints)
-                  </option>
-                  <option value="deepgram">Deepgram Cloud (Nova-3)</option>
-                </select>
-              </label>
+              <div className="settings-group">
+                <div className="settings-group-title">Learned Vocabulary</div>
+                <p className="sr-sub" style={{ marginTop: 0 }}>
+                  Terms are learned automatically from your slides, calendar, and inline transcript edits.
+                </p>
+                <div className="vocab-add-row">
+                  <input
+                    type="text"
+                    placeholder="Add a name, acronym, or term…"
+                    value={newTerm}
+                    onChange={(e) => setNewTerm(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") addKeyword();
+                    }}
+                  />
+                  <button type="button" className="btn-accent-xs" onClick={addKeyword}>
+                    Add
+                  </button>
+                </div>
+                {keywords.length > 0 && (
+                  <div className="vocab-tag-cloud">
+                    {keywords.map((k) => (
+                      <span key={k} className="vocab-tag">
+                        <span>{k}</span>
+                        <button
+                          type="button"
+                          onClick={() => removeKeyword(k)}
+                          aria-label={`Remove ${k}`}
+                        >
+                          <CloseIcon size={10} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
 
-              <label>
-                <span>LLM Backend (Translation / Summary / Chat)</span>
-                <select
-                  value={llmProvider}
-                  onChange={(e) => setLlmProvider(e.target.value)}
-                >
-                  <option value="server">
-                    Private GPU Server (Local GPU LLM — $0)
-                  </option>
-                  <option value="anthropic">
-                    Anthropic Cloud (Claude Haiku 4.5)
-                  </option>
-                  <option value="openai">
-                    Custom OpenAI-compatible (Ollama, OpenAI, vLLM…)
-                  </option>
-                </select>
-              </label>
+          {tab === "privacy" && (
+            <>
+              <div className="settings-group">
+                <div className="privacy-banner">
+                  <ShieldIcon size={16} className="emerald-icon" />
+                  <div>
+                    <div className="sr-label">Private Self-Hosted Processing</div>
+                    <div className="sr-sub">
+                      Tokens are stored in macOS Keychain. Transcripts stay on your Mac and your private server.
+                    </div>
+                  </div>
+                </div>
 
-              {sttProvider === "deepgram" && (
-                <label>
+                <label className="field-label">
+                  <span>Private Server URL</span>
+                  <input
+                    type="text"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    placeholder="https://your-server.your-tailnet.ts.net:8448"
+                    autoComplete="off"
+                  />
+                </label>
+
+                <label className="field-label">
                   <span>
-                    Deepgram API key
-                    {settings?.deepgram_set && (
-                      <em className="muted"> (currently set)</em>
+                    Bearer Token
+                    {settings?.server_token_set && (
+                      <em className="muted-inline"> (saved in Keychain)</em>
                     )}
                   </span>
                   <input
                     type="password"
-                    value={dg}
-                    onChange={(e) => setDg(e.target.value)}
-                    placeholder="dg_..."
+                    value={serverToken}
+                    onChange={(e) => setServerToken(e.target.value)}
+                    placeholder="Leave blank to keep existing token"
+                    autoComplete="off"
                   />
                 </label>
-              )}
 
-              {llmProvider === "anthropic" && (
-                <label>
-                  <span>
-                    Anthropic API key
-                    {settings?.anthropic_set && (
-                      <em className="muted"> (currently set)</em>
-                    )}
-                  </span>
-                  <input
-                    type="password"
-                    value={an}
-                    onChange={(e) => setAn(e.target.value)}
-                    placeholder="sk-ant-..."
-                  />
-                </label>
-              )}
+                <div className="btn-row-tight">
+                  <button
+                    type="button"
+                    className="btn-accent-sm"
+                    disabled={savingServer}
+                    onClick={saveServer}
+                  >
+                    {savingServer ? "Saving…" : "Save"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost-sm"
+                    disabled={testing}
+                    onClick={testServer}
+                  >
+                    {testing ? "Testing…" : "Test connection"}
+                  </button>
+                </div>
+              </div>
 
-              {llmProvider === "openai" && (
-                <label>
-                  <span>OpenAI-compatible endpoint</span>
-                  <input
-                    type="text"
-                    value={openaiBase}
-                    onChange={(e) => setOpenaiBase(e.target.value)}
-                    placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"
-                  />
-                  <input
-                    type="text"
-                    value={openaiModel}
-                    onChange={(e) => setOpenaiModel(e.target.value)}
-                    placeholder="gpt-4o-mini · qwen3:4b"
-                    style={{ marginTop: 6 }}
-                  />
-                  <input
-                    type="password"
-                    value={openaiKey}
-                    onChange={(e) => setOpenaiKey(e.target.value)}
-                    placeholder="API key (optional for local)"
-                    style={{ marginTop: 6 }}
-                  />
-                </label>
-              )}
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Local Read-Only MCP Server</div>
+                    <div className="sr-sub">
+                      Let Claude Code, Cursor, or Raycast search meetings locally (127.0.0.1, Bearer auth). External cloud clients may send retrieved snippets to their API.
+                    </div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings?.mcp_enabled)}
+                      onChange={(e) => toggleMcp(e.target.checked)}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
 
-              <div style={{ marginTop: 14 }}>
+                {settings?.mcp_enabled && mcpConfig && (
+                  <div className="mcp-box">
+                    <div className="mcp-status">
+                      <span className={`sb-status-dot ${mcpConfig.running ? "ok" : "idle"}`} />
+                      <span>
+                        {mcpConfig.running ? `Listening on ${mcpConfig.url}` : "Stopped"}
+                      </span>
+                    </div>
+                    <div className="btn-row-tight">
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => copyText(mcpConfig.claude_json, "Claude config")}
+                      >
+                        <CopyIcon size={11} />
+                        <span>Copy Claude Config</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => copyText(mcpConfig.cursor_json, "Cursor config")}
+                      >
+                        <CopyIcon size={11} />
+                        <span>Copy Cursor Config</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => toggleMcp(true, true)}
+                      >
+                        Rotate token
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="settings-group">
                 <button
-                  className="primary"
-                  onClick={saveCloudKeys}
-                  disabled={savingCloud}
+                  type="button"
+                  className="disclosure-head"
+                  onClick={() => setCloudOpen((v) => !v)}
                 >
-                  {savingCloud ? "Saving…" : "Save Fallback Providers"}
+                  {cloudOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+                  <span>Cloud &amp; External Fallback</span>
                 </button>
+                {cloudOpen && (
+                  <div className="disclosure-body">
+                    <div className="settings-row">
+                      <span className="sr-label">Speech-to-Text</span>
+                      <select
+                        className="sr-select"
+                        value={sttProvider}
+                        onChange={(e) => setSttProvider(e.target.value)}
+                      >
+                        <option value="server">Private Server</option>
+                        <option value="deepgram">Deepgram Cloud</option>
+                      </select>
+                    </div>
+                    <div className="settings-row">
+                      <span className="sr-label">LLM Provider</span>
+                      <select
+                        className="sr-select"
+                        value={llmProvider}
+                        onChange={(e) => setLlmProvider(e.target.value)}
+                      >
+                        <option value="server">Private Server</option>
+                        <option value="anthropic">Anthropic</option>
+                        <option value="openai">OpenAI-compatible</option>
+                      </select>
+                    </div>
+                    {sttProvider === "deepgram" && (
+                      <label className="field-label">
+                        <span>Deepgram API Key</span>
+                        <input
+                          type="password"
+                          value={dgKey}
+                          onChange={(e) => setDgKey(e.target.value)}
+                          placeholder={settings?.deepgram_set ? "Saved in Keychain" : "dg_..."}
+                        />
+                      </label>
+                    )}
+                    {llmProvider === "anthropic" && (
+                      <label className="field-label">
+                        <span>Anthropic API Key</span>
+                        <input
+                          type="password"
+                          value={anKey}
+                          onChange={(e) => setAnKey(e.target.value)}
+                          placeholder={settings?.anthropic_set ? "Saved in Keychain" : "sk-ant-..."}
+                        />
+                      </label>
+                    )}
+                    {llmProvider === "openai" && (
+                      <>
+                        <label className="field-label">
+                          <span>Endpoint Base URL</span>
+                          <input
+                            type="text"
+                            value={openaiBase}
+                            onChange={(e) => setOpenaiBase(e.target.value)}
+                            placeholder="http://localhost:11434/v1"
+                          />
+                        </label>
+                        <label className="field-label">
+                          <span>Model</span>
+                          <input
+                            type="text"
+                            value={openaiModel}
+                            onChange={(e) => setOpenaiModel(e.target.value)}
+                            placeholder="qwen3:4b"
+                          />
+                        </label>
+                        <label className="field-label">
+                          <span>API Key (optional)</span>
+                          <input
+                            type="password"
+                            value={openaiKey}
+                            onChange={(e) => setOpenaiKey(e.target.value)}
+                          />
+                        </label>
+                      </>
+                    )}
+                    <button type="button" className="btn-accent-xs" onClick={saveCloud}>
+                      Save Fallback
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="settings-group">
+                <button
+                  type="button"
+                  className="disclosure-head"
+                  onClick={() => setDiagnosticsOpen((v) => !v)}
+                >
+                  {diagnosticsOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+                  <span>Developer Diagnostics</span>
+                </button>
+                {diagnosticsOpen && (
+                  <div className="disclosure-body diag-grid">
+                    <div>
+                      <span className="diag-k">Active Route</span>
+                      <span className="diag-v">{computeStatus?.active_route || "—"}</span>
+                    </div>
+                    <div>
+                      <span className="diag-k">Power / Thermal</span>
+                      <span className="diag-v">
+                        {computeStatus
+                          ? `${computeStatus.ac_power ? "AC" : "Battery"} · ${computeStatus.thermal_state}`
+                          : "—"}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="diag-k">Free RAM</span>
+                      <span className="diag-v">
+                        {computeStatus ? `${computeStatus.available_ram_mb} MB` : "—"}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="diag-k">Server GPU</span>
+                      <span className="diag-v">
+                        {serverHealth?.gpu
+                          ? `${serverHealth.gpu.vram_used_mib}/${serverHealth.gpu.vram_total_mib} MiB · ${serverHealth.latency_ms}ms`
+                          : serverHealth?.ok
+                            ? `Sleeping · ${serverHealth.latency_ms}ms`
+                            : "Offline"}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="diag-k">STT / LLM</span>
+                      <span className="diag-v">
+                        {serverHealth ? `${serverHealth.stt_model} · ${serverHealth.llm_model}` : "—"}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="diag-k">Local llama-server</span>
+                      <span className="diag-v">
+                        {computeStatus?.local_llm_detected ? computeStatus.local_llm_bin : "Not detected"}
+                      </span>
+                    </div>
+
+                    <label className="field-label diag-span">
+                      <span>Custom local llama-server binary (optional)</span>
+                      <input
+                        type="text"
+                        value={localLlmPath}
+                        onChange={(e) => setLocalLlmPath(e.target.value)}
+                        placeholder="/opt/homebrew/bin/llama-server"
+                      />
+                    </label>
+                    <label className="field-label diag-span">
+                      <span>Custom local GGUF model path (optional)</span>
+                      <input
+                        type="text"
+                        value={localLlmModelPath}
+                        onChange={(e) => setLocalLlmModelPath(e.target.value)}
+                        placeholder="/path/to/model.gguf"
+                      />
+                    </label>
+                    <div className="btn-row-tight diag-span">
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() =>
+                          updateV2(
+                            { localLlmPath, localLlmModelPath },
+                            "Local paths saved",
+                          )
+                        }
+                      >
+                        Save local paths
+                      </button>
+                      {serverHealth?.gpu_state === "active" &&
+                        serverHealth.active_sessions === 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost-xs"
+                            disabled={unloading}
+                            onClick={async () => {
+                              setUnloading(true);
+                              try {
+                                onServerHealthChanged(await api.unloadServerGpu());
+                                flash("GPU unloaded");
+                              } catch (err) {
+                                onError(`unload GPU: ${err}`);
+                              } finally {
+                                setUnloading(false);
+                              }
+                            }}
+                          >
+                            {unloading ? "Unloading…" : "Free GPU Now"}
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                )}
               </div>
             </>
           )}
         </div>
 
-        <div className="modal-actions">
-          <button onClick={onClose}>Close</button>
+        <div className="modal-foot">
+          <button type="button" className="btn-ghost-sm" onClick={onClose}>
+            Done
+          </button>
         </div>
       </div>
     </div>

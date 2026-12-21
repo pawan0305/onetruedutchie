@@ -5,22 +5,84 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::{Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const READ_CHUNK: usize = 4096;
 
-/// Spawn the Swift `audio-capture` sidecar.
-/// - `stereo == true` → 16 kHz 2-channel interleaved Int16 LE PCM ([mic, sys, ...], 4 bytes/frame)
-/// - `stereo == false` → 16 kHz mono Int16 LE PCM (mixed mic + sys, 2 bytes/frame)
-///
-/// When `include_mic` is true, the sidecar is always launched in `--stereo` mode so `mic_muted`
-/// can silence channel 0 (`mic`) instantaneously mid-meeting (zeroing ch0 in stereo mode or
-/// downmixing `sys`-only in mono mode) without restarting the sidecar or touching remote audio.
+#[derive(Debug, Clone)]
+pub struct CaptureOptions {
+    pub session_id: String,
+    pub include_mic: bool,
+    pub stereo: bool,
+    pub audio_only: bool,
+    pub visual_ocr_enabled: bool,
+    pub ocr_allowlist: Vec<String>,
+    pub archive_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SidecarMeta {
+    Level {
+        mic: f32,
+        sys: f32,
+    },
+    Slide {
+        offset_ms: i64,
+        app_bundle: String,
+        window_title: String,
+        text: String,
+        terms: Vec<String>,
+        thumb_path: String,
+        hash: String,
+    },
+    VisualState {
+        capturing: bool,
+        reason: String,
+    },
+    AudioClock {
+        mode: String,
+        offset_ms: i64,
+    },
+    ArchiveDone {
+        path: String,
+        duration_ms: i64,
+        size_bytes: u64,
+        channels: u16,
+    },
+    Log(String),
+    Err(String),
+}
+
+#[derive(Clone)]
+pub struct SidecarControl {
+    tx: mpsc::Sender<String>,
+}
+
+impl SidecarControl {
+    pub async fn send_json(&self, v: serde_json::Value) -> Result<()> {
+        let mut line = serde_json::to_string(&v).context("serialize sidecar control")?;
+        line.push('\n');
+        self.tx
+            .send(line)
+            .await
+            .map_err(|_| anyhow!("sidecar control channel closed"))
+    }
+}
+
+pub struct CaptureHandle {
+    pub pcm_rx: mpsc::Receiver<Bytes>,
+    pub meta_rx: mpsc::Receiver<SidecarMeta>,
+    pub control: SidecarControl,
+}
+
+/// Backward-compatible v1 wrapper returning only the PCM receiver.
+#[allow(dead_code)]
 pub async fn start_capture(
     app: &AppHandle,
     cancel: CancellationToken,
@@ -28,25 +90,100 @@ pub async fn start_capture(
     stereo: bool,
     mic_muted: Arc<AtomicBool>,
 ) -> Result<mpsc::Receiver<Bytes>> {
+    let handle = start_capture_v2(
+        app,
+        cancel,
+        CaptureOptions {
+            session_id: String::new(),
+            include_mic,
+            stereo,
+            audio_only: true,
+            visual_ocr_enabled: false,
+            ocr_allowlist: Vec::new(),
+            archive_path: None,
+        },
+        mic_muted,
+    )
+    .await?;
+    Ok(handle.pcm_rx)
+}
+
+/// Spawn the signed Swift `audio-capture` sidecar with full v2 support:
+/// - Shared-clock macOS 15+ `SCStream.captureMicrophone` (auto-fallback to `AVAudioEngine`)
+/// - Optional local dual-track `.m4a` AAC archive (`--archive`)
+/// - Optional allowlisted, diff-gated Vision OCR slide capture (`--ocr`)
+/// - Bidirectional NDJSON stdin control (`set_visual_ocr`, `set_audio_only`, `set_paused`, `set_mic_muted`, `stop`)
+pub async fn start_capture_v2(
+    app: &AppHandle,
+    cancel: CancellationToken,
+    opts: CaptureOptions,
+    mic_muted: Arc<AtomicBool>,
+) -> Result<CaptureHandle> {
     let app_for_meta = app.clone();
     let bin = resolve_sidecar(app)?;
-    let sidecar_stereo = stereo || include_mic;
+    let sidecar_stereo = opts.stereo || opts.include_mic;
+
+    let derived_slides_dir: Option<PathBuf> = if opts.visual_ocr_enabled && !opts.audio_only {
+        if let Some(ap) = &opts.archive_path {
+            ap.parent().map(|p| p.join("slides"))
+        } else if !opts.session_id.trim().is_empty() {
+            app.path()
+                .app_data_dir()
+                .ok()
+                .map(|d| d.join("media").join(opts.session_id.trim()).join("slides"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(ref sdir) = derived_slides_dir {
+        let _ = std::fs::create_dir_all(sdir);
+        let _ = crate::macos_window::exclude_from_backup(sdir);
+    }
+
     tracing::info!(
         ?bin,
-        stereo,
+        stereo = opts.stereo,
         sidecar_stereo,
-        include_mic,
+        include_mic = opts.include_mic,
+        audio_only = opts.audio_only,
+        visual_ocr = opts.visual_ocr_enabled && !opts.audio_only,
+        has_archive = opts.archive_path.is_some(),
         mic_muted = mic_muted.load(Ordering::Relaxed),
-        "spawning audio sidecar"
+        "spawning audio sidecar v2"
     );
 
     let mut cmd = Command::new(&bin);
-    if !include_mic {
+    if !opts.include_mic {
         cmd.arg("--no-mic");
+    } else {
+        cmd.arg("--sck-mic");
     }
     if sidecar_stereo {
         cmd.arg("--stereo");
     }
+    if opts.audio_only {
+        cmd.arg("--audio-only");
+    }
+    if opts.visual_ocr_enabled && !opts.audio_only {
+        cmd.arg("--ocr");
+        if !opts.ocr_allowlist.is_empty() {
+            cmd.arg("--ocr-allowlist")
+                .arg(opts.ocr_allowlist.join(","));
+        }
+    }
+    if let Some(ref ap) = opts.archive_path {
+        cmd.arg("--archive").arg(ap);
+    }
+    if let Some(ref sdir) = derived_slides_dir {
+        cmd.arg("--slides-dir").arg(sdir);
+    }
+    if !opts.session_id.trim().is_empty() {
+        cmd.arg("--session-id").arg(opts.session_id.trim());
+    }
+    cmd.arg("--ctrl-stdin");
+
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -63,50 +200,134 @@ pub async fn start_capture(
         .ok_or_else(|| anyhow!("no stderr from sidecar"))?;
     let stdin = child.stdin.take();
 
-    // Tight bounded channel (~1.2s max) so capture never builds large stale audio lag.
-    let (tx, rx) = mpsc::channel::<Bytes>(32);
+    let (pcm_tx, pcm_rx) = mpsc::channel::<Bytes>(32);
+    let (meta_tx, meta_rx) = mpsc::channel::<SidecarMeta>(64);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<String>(64);
 
-    // Pipe stderr -> tracing & main-only throttled audio:level events.
-    {
-        let meta_cancel = cancel.clone();
-        let meta_mic_muted = Arc::clone(&mic_muted);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            let mut level_state = LevelThrottle::default();
-            loop {
-                tokio::select! {
-                    _ = meta_cancel.cancelled() => break,
-                    line = reader.next_line() => match line {
-                        Ok(Some(line)) => {
-                            if let Some(rest) = line.strip_prefix("META:level ") {
-                                level_state.maybe_emit(
-                                    &app_for_meta,
-                                    rest,
-                                    meta_mic_muted.load(Ordering::Relaxed),
-                                );
-                            } else if let Some(rest) = line.strip_prefix("ERR ") {
-                                tracing::warn!(target: "audio_sidecar", "{}", rest);
-                            } else if let Some(rest) = line.strip_prefix("LOG ") {
-                                tracing::info!(target: "audio_sidecar", "{}", rest);
-                            } else {
-                                tracing::info!(target: "audio_sidecar", "{}", line);
-                            }
+    // Sync initial mic-muted state to the sidecar archive encoder immediately.
+    if mic_muted.load(Ordering::Relaxed) {
+        let _ = ctrl_tx.try_send("{\"cmd\":\"set_mic_muted\",\"muted\":true}\n".to_string());
+    }
+
+    // Stdin NDJSON writer + graceful stop drain (gives AVAssetWriter up to 2.2s to finalize `moov`).
+    let has_archive = opts.archive_path.is_some();
+    let cancel_for_ctrl = cancel.clone();
+    tokio::spawn(async move {
+        let Some(mut stdin) = stdin else {
+            cancel_for_ctrl.cancelled().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = cancel_for_ctrl.cancelled() => {
+                    let _ = stdin.write_all(b"{\"cmd\":\"stop\"}\n").await;
+                    let _ = stdin.flush().await;
+                    drop(stdin);
+                    break;
+                }
+                msg = ctrl_rx.recv() => match msg {
+                    Some(line) => {
+                        if stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
                         }
-                        Ok(None) | Err(_) => break,
+                        let _ = stdin.flush().await;
+                    }
+                    None => {
+                        drop(stdin);
+                        break;
                     }
                 }
             }
-            // Reset VU meter to zero when sidecar stops.
-            let _ = app_for_meta.emit_to("main", "audio:level", serde_json::json!({ "mic": 0.0, "sys": 0.0 }));
+        }
+        let grace = if has_archive {
+            std::time::Duration::from_millis(2400)
+        } else {
+            std::time::Duration::from_millis(450)
+        };
+        if tokio::time::timeout(grace, child.wait()).await.is_err() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
+        }
+    });
+
+    // Stderr parser -> tracing + throttled main VU levels + typed SidecarMeta channel.
+    // Do NOT exit on cancel before stderr drains META:archive_done — exit naturally on EOF!
+    {
+        let meta_mic_muted = Arc::clone(&mic_muted);
+        let meta_tx_loop = meta_tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            let mut level_state = LevelThrottle::default();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(rest) = line.strip_prefix("META:level ") {
+                    let (mic, sys) = parse_levels(rest, meta_mic_muted.load(Ordering::Relaxed));
+                    level_state.maybe_emit_vals(&app_for_meta, mic, sys);
+                    let _ = meta_tx_loop.try_send(SidecarMeta::Level { mic, sys });
+                } else if let Some(rest) = line.strip_prefix("META:slide ") {
+                    if let Ok(v) = serde_json::from_str::<SlideWire>(rest) {
+                        let _ = meta_tx_loop.try_send(SidecarMeta::Slide {
+                            offset_ms: v.offset_ms,
+                            app_bundle: v.app_bundle,
+                            window_title: v.window_title,
+                            text: v.text,
+                            terms: v.terms,
+                            thumb_path: v.thumb_path,
+                            hash: v.hash,
+                        });
+                    } else {
+                        tracing::warn!(target: "audio_sidecar", "malformed META:slide");
+                    }
+                } else if let Some(rest) = line.strip_prefix("META:visual_state ") {
+                    if let Ok(v) = serde_json::from_str::<VisualStateWire>(rest) {
+                        let _ = meta_tx_loop.try_send(SidecarMeta::VisualState {
+                            capturing: v.capturing,
+                            reason: v.reason,
+                        });
+                    }
+                } else if let Some(rest) = line.strip_prefix("META:audio_clock ") {
+                    if let Ok(v) = serde_json::from_str::<AudioClockWire>(rest) {
+                        let _ = meta_tx_loop.try_send(SidecarMeta::AudioClock {
+                            mode: v.mode,
+                            offset_ms: v.offset_ms,
+                        });
+                    }
+                } else if let Some(rest) = line.strip_prefix("META:archive_done ") {
+                    if let Ok(v) = serde_json::from_str::<ArchiveDoneWire>(rest) {
+                        // Use send (not try_send) so final archive metadata is never dropped!
+                        let _ = meta_tx_loop
+                            .send(SidecarMeta::ArchiveDone {
+                                path: v.path,
+                                duration_ms: v.duration_ms,
+                                size_bytes: v.size_bytes,
+                                channels: v.channels,
+                            })
+                            .await;
+                    }
+                } else if let Some(rest) = line.strip_prefix("ERR ") {
+                    tracing::warn!(target: "audio_sidecar", "{}", rest);
+                    let _ = meta_tx_loop.try_send(SidecarMeta::Err(rest.to_string()));
+                } else if let Some(rest) = line.strip_prefix("LOG ") {
+                    tracing::info!(target: "audio_sidecar", "{}", rest);
+                    let _ = meta_tx_loop.try_send(SidecarMeta::Log(rest.to_string()));
+                } else {
+                    tracing::info!(target: "audio_sidecar", "{}", line);
+                }
+            }
+            let _ = app_for_meta.emit_to(
+                "main",
+                "audio:level",
+                serde_json::json!({ "mic": 0.0, "sys": 0.0 }),
+            );
         });
     }
 
-    // Pipe stdout (raw PCM) -> mpsc channel, enforcing exact sample/frame alignment
-    // (4 bytes/frame stereo, 2 bytes/frame mono) so partial OS pipe reads can never
-    // split an Int16 sample or swap mic/sys channels.
+    // Stdout PCM pipe -> exact frame-aligned mpsc channel.
     {
         let cancel = cancel.clone();
         let pcm_mic_muted = Arc::clone(&mic_muted);
+        let stereo_out = opts.stereo;
         let frame_align = if sidecar_stereo { 4usize } else { 2usize };
         tokio::spawn(async move {
             let mut buf = vec![0u8; READ_CHUNK];
@@ -123,7 +344,7 @@ pub async fn start_capture(
                             if aligned_len > 0 {
                                 let mut raw = carry.split_to(aligned_len);
                                 let muted = pcm_mic_muted.load(Ordering::Relaxed);
-                                let chunk = if stereo {
+                                let chunk = if stereo_out {
                                     if muted {
                                         mute_stereo_mic_in_place(&mut raw);
                                     }
@@ -133,7 +354,7 @@ pub async fn start_capture(
                                 } else {
                                     raw.freeze()
                                 };
-                                if tx.send(chunk).await.is_err() {
+                                if pcm_tx.send(chunk).await.is_err() {
                                     break;
                                 }
                             }
@@ -149,16 +370,54 @@ pub async fn start_capture(
         });
     }
 
-    // Cancel-on-shutdown: close stdin & ensure child exits cleanly.
-    tokio::spawn(async move {
-        cancel.cancelled().await;
-        drop(stdin);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    });
+    Ok(CaptureHandle {
+        pcm_rx,
+        meta_rx,
+        control: SidecarControl { tx: ctrl_tx },
+    })
+}
 
-    Ok(rx)
+#[derive(Deserialize)]
+struct SlideWire {
+    offset_ms: i64,
+    #[serde(default)]
+    app_bundle: String,
+    #[serde(default)]
+    window_title: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    terms: Vec<String>,
+    #[serde(default)]
+    thumb_path: String,
+    #[serde(default)]
+    hash: String,
+}
+
+#[derive(Deserialize)]
+struct VisualStateWire {
+    capturing: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct AudioClockWire {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    offset_ms: i64,
+}
+
+#[derive(Deserialize)]
+struct ArchiveDoneWire {
+    path: String,
+    #[serde(default)]
+    duration_ms: i64,
+    #[serde(default)]
+    size_bytes: u64,
+    #[serde(default)]
+    channels: u16,
 }
 
 /// Record a short microphone-only sample (16 kHz mono Int16 LE PCM) using the
@@ -193,7 +452,8 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
         let mut level_state = LevelThrottle::default();
         while let Ok(Some(line)) = reader.next_line().await {
             if let Some(rest) = line.strip_prefix("META:level ") {
-                level_state.maybe_emit(&app_for_meta, rest, false);
+                let (mic, sys) = parse_levels(rest, false);
+                level_state.maybe_emit_vals(&app_for_meta, mic, sys);
             } else if let Some(rest) = line.strip_prefix("ERR ") {
                 tracing::warn!(target: "audio_enroll", "{}", rest);
             }
@@ -210,7 +470,11 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
     let _ = child.start_kill();
     let _ = child.wait().await;
     meta_task.abort();
-    let _ = app.emit_to("main", "audio:level", serde_json::json!({ "mic": 0.0, "sys": 0.0 }));
+    let _ = app.emit_to(
+        "main",
+        "audio:level",
+        serde_json::json!({ "mic": 0.0, "sys": 0.0 }),
+    );
 
     match read_res {
         Ok(Ok(_)) if !pcm.is_empty() => Ok(pcm),
@@ -228,8 +492,7 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
     }
 }
 
-/// Zero out channel 0 (microphone) in-place across 4-byte stereo Int16 LE frames `[mic, sys]`,
-/// leaving channel 1 (remote/system audio) bit-exact.
+/// Zero out channel 0 (microphone) in-place across 4-byte stereo Int16 LE frames `[mic, sys]`.
 pub(crate) fn mute_stereo_mic_in_place(buf: &mut [u8]) {
     for frame in buf.chunks_exact_mut(4) {
         frame[0] = 0;
@@ -238,8 +501,6 @@ pub(crate) fn mute_stereo_mic_in_place(buf: &mut [u8]) {
 }
 
 /// Downmix 4-byte stereo Int16 LE frames `[mic, sys]` into 2-byte mono Int16 LE frames.
-/// When `mute_mic` is true, only `sys` (channel 1) is emitted; otherwise `mic + sys` is
-/// saturating-summed into `i16` (matching the sidecar's mono mix).
 pub(crate) fn downmix_stereo_to_mono(stereo: &[u8], mute_mic: bool) -> Bytes {
     let frames = stereo.len() / 4;
     let mut out = BytesMut::with_capacity(frames * 2);
@@ -258,6 +519,22 @@ pub(crate) fn downmix_stereo_to_mono(stereo: &[u8], mute_mic: bool) -> Bytes {
     out.freeze()
 }
 
+fn parse_levels(rest: &str, mic_muted: bool) -> (f32, f32) {
+    let mut mic: f32 = 0.0;
+    let mut sys: f32 = 0.0;
+    for kv in rest.split_whitespace() {
+        if let Some(v) = kv.strip_prefix("mic=") {
+            mic = v.parse().unwrap_or(0.0);
+        } else if let Some(v) = kv.strip_prefix("sys=") {
+            sys = v.parse().unwrap_or(0.0);
+        }
+    }
+    if mic_muted {
+        mic = 0.0;
+    }
+    (mic, sys)
+}
+
 #[derive(Default)]
 struct LevelThrottle {
     last_mic: f32,
@@ -266,19 +543,7 @@ struct LevelThrottle {
 }
 
 impl LevelThrottle {
-    fn maybe_emit(&mut self, app: &AppHandle, rest: &str, mic_muted: bool) {
-        let mut mic: f32 = 0.0;
-        let mut sys: f32 = 0.0;
-        for kv in rest.split_whitespace() {
-            if let Some(v) = kv.strip_prefix("mic=") {
-                mic = v.parse().unwrap_or(0.0);
-            } else if let Some(v) = kv.strip_prefix("sys=") {
-                sys = v.parse().unwrap_or(0.0);
-            }
-        }
-        if mic_muted {
-            mic = 0.0;
-        }
+    fn maybe_emit_vals(&mut self, app: &AppHandle, mic: f32, sys: f32) {
         let is_silent = mic < 0.002 && sys < 0.002;
         if is_silent {
             if self.sent_zero {
@@ -287,20 +552,31 @@ impl LevelThrottle {
             self.last_mic = 0.0;
             self.last_sys = 0.0;
             self.sent_zero = true;
-            let _ = app.emit_to("main", "audio:level", serde_json::json!({ "mic": 0.0, "sys": 0.0 }));
+            let _ = app.emit_to(
+                "main",
+                "audio:level",
+                serde_json::json!({ "mic": 0.0, "sys": 0.0 }),
+            );
             return;
         }
-        if (mic - self.last_mic).abs() < 0.004 && (sys - self.last_sys).abs() < 0.004 && !self.sent_zero {
+        if (mic - self.last_mic).abs() < 0.004
+            && (sys - self.last_sys).abs() < 0.004
+            && !self.sent_zero
+        {
             return;
         }
         self.last_mic = mic;
         self.last_sys = sys;
         self.sent_zero = false;
-        let _ = app.emit_to("main", "audio:level", serde_json::json!({ "mic": mic, "sys": sys }));
+        let _ = app.emit_to(
+            "main",
+            "audio:level",
+            serde_json::json!({ "mic": mic, "sys": sys }),
+        );
     }
 }
 
-fn resolve_sidecar(app: &AppHandle) -> Result<PathBuf> {
+fn bundled_sidecar_name() -> Result<String> {
     let triple = if cfg!(target_arch = "aarch64") {
         "aarch64-apple-darwin"
     } else if cfg!(target_arch = "x86_64") {
@@ -308,8 +584,11 @@ fn resolve_sidecar(app: &AppHandle) -> Result<PathBuf> {
     } else {
         return Err(anyhow!("unsupported architecture for audio sidecar"));
     };
-    let bundled_name = format!("audio-capture-{triple}");
+    Ok(format!("audio-capture-{triple}"))
+}
 
+pub(crate) fn resolve_sidecar_best_effort() -> Result<PathBuf> {
+    let bundled_name = bundled_sidecar_name()?;
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for name in [bundled_name.as_str(), "audio-capture"] {
@@ -320,16 +599,27 @@ fn resolve_sidecar(app: &AppHandle) -> Result<PathBuf> {
             }
         }
     }
-    if let Ok(p) = app.path().resolve(&bundled_name, BaseDirectory::Resource) {
-        if p.exists() {
-            return Ok(p);
-        }
-    }
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("binaries")
         .join(&bundled_name);
     if dev.exists() {
         return Ok(dev);
+    }
+    Err(anyhow!(
+        "audio sidecar not found. Expected `{}` next to the app binary or under `src-tauri/binaries/`.",
+        bundled_name
+    ))
+}
+
+fn resolve_sidecar(app: &AppHandle) -> Result<PathBuf> {
+    if let Ok(p) = resolve_sidecar_best_effort() {
+        return Ok(p);
+    }
+    let bundled_name = bundled_sidecar_name()?;
+    if let Ok(p) = app.path().resolve(&bundled_name, BaseDirectory::Resource) {
+        if p.exists() {
+            return Ok(p);
+        }
     }
     Err(anyhow!(
         "audio sidecar not found. Expected `{}` next to the app binary or under `src-tauri/binaries/`. Run `npm run build:swift`.",

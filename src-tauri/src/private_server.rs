@@ -1,6 +1,8 @@
-//! Client for the self-hosted private GPU server (WebSocket STT + Speaker Fingerprinting + REST).
+//! Client for the self-hosted private GPU server (WebSocket STT + Speaker Fingerprinting +
+//! Live Pulse/Rescue + Preemptible Polish + CPU Embeddings + REST).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -33,8 +35,190 @@ pub struct PrivateServerConfig {
     pub keywords: Vec<String>,
     /// Allowed ISO-639-1 language codes for auto-LID (empty = unrestricted).
     pub allowed_languages: Vec<String>,
-    /// Optional curated STT preset ID (e.g. "parakeet-v3" | "whisper-turbo" | "whisper-large-v3").
+    /// Optional curated STT preset ID.
     pub stt_model: String,
+    /// EventKit attendee names for soft cosine speaker boost (never hard-filter).
+    pub attendee_names: Vec<String>,
+    /// Filtered OCR slide acronyms / EventKit terms for LLM translator glossary prefix.
+    pub glossary_terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AliasedSegment {
+    pub alias: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub english: Option<String>,
+    pub is_self: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerIdiomNote {
+    #[serde(default)]
+    pub term: String,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub seg_alias: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct ServerLivePulseResp {
+    #[serde(default)]
+    pub now_topic: String,
+    #[serde(default)]
+    pub rolling_2m_digest: String,
+    #[serde(default)]
+    pub open_question_for_me: Option<String>,
+    #[serde(default)]
+    pub idiom_notes: Vec<ServerIdiomNote>,
+    #[serde(default)]
+    pub cited_aliases: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct ServerLiveRescueResp {
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub cited_aliases: Vec<String>,
+    #[serde(default)]
+    pub source_alias: Option<String>,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PolishExistingSegment {
+    pub id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    pub user_edited: bool,
+    pub manual_speaker_lock: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PolishMetadata {
+    pub attendee_names: Vec<String>,
+    pub glossary_terms: Vec<String>,
+    pub allowed_languages: Vec<String>,
+    pub target_language: String,
+    pub re_transcribe: bool,
+    pub existing_segments: Vec<PolishExistingSegment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct ServerPolishedSegment {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub matched_existing_id: Option<String>,
+    #[serde(default)]
+    pub start_ms: i64,
+    #[serde(default)]
+    pub end_ms: i64,
+    #[serde(default = "default_sys")]
+    pub channel: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub english: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub speaker_profile_id: Option<String>,
+    #[serde(default)]
+    pub speaker_cluster_id: Option<String>,
+    #[serde(default)]
+    pub speaker_color: Option<String>,
+    #[serde(default)]
+    pub speaker_confidence: Option<f32>,
+    #[serde(default)]
+    pub is_self: bool,
+}
+
+fn default_sys() -> String {
+    "sys".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerPolishCluster {
+    #[serde(default)]
+    pub cluster_id: String,
+    #[serde(default)]
+    pub suggested_name: Option<String>,
+    #[serde(default)]
+    pub segment_count: usize,
+    #[serde(default)]
+    pub total_ms: i64,
+    #[serde(default)]
+    pub sample_aliases: Vec<String>,
+    #[serde(default)]
+    pub speaker_confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerPolishBeat {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub start_ms: i64,
+    #[serde(default)]
+    pub cited_aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct ServerPolishResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub meeting_id: String,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub diarize_engine: String,
+    #[serde(default)]
+    pub segments: Vec<ServerPolishedSegment>,
+    #[serde(default)]
+    pub clusters: Vec<ServerPolishCluster>,
+    #[serde(default)]
+    pub beats: Vec<ServerPolishBeat>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct ServerEmbedResp {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub dim: usize,
+    #[serde(default)]
+    pub vectors: Vec<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,7 +574,6 @@ pub async fn run_ws(
     tracing::info!(%url, "private GPU server connected");
     let (mut sink, mut stream) = ws.split();
 
-    // Send initial config frame immediately.
     let mut init_obj = serde_json::Map::new();
     init_obj.insert("type".into(), json!("config"));
     init_obj.insert("session_id".into(), json!(cfg.session_id));
@@ -402,6 +585,8 @@ pub async fn run_ws(
     init_obj.insert("translate".into(), json!(cfg.translate));
     init_obj.insert("keywords".into(), json!(cfg.keywords));
     init_obj.insert("allowed_languages".into(), json!(cfg.allowed_languages));
+    init_obj.insert("attendee_names".into(), json!(cfg.attendee_names));
+    init_obj.insert("glossary_terms".into(), json!(cfg.glossary_terms));
     if !cfg.stt_model.trim().is_empty() {
         init_obj.insert("stt_model".into(), json!(cfg.stt_model.trim()));
     }
@@ -409,11 +594,8 @@ pub async fn run_ws(
         .await
         .context("send initial config")?;
 
-    // Emit Connected ONLY after handshake & initial config actually succeed.
     let _ = out.send(ServerEvent::Status(DgStatus::Connected)).await;
 
-    // Per-connection child cancellation token ensures when EITHER sender or receiver exits,
-    // the sibling task terminates immediately (zero half-open zombie hangs).
     let conn_cancel = cancel.child_token();
     let started_at = Instant::now();
     let last_rx_ms = Arc::new(AtomicU64::new(0));
@@ -456,6 +638,8 @@ pub async fn run_ws(
                         keywords,
                         stt_model,
                         allowed_languages,
+                        attendee_names,
+                        glossary_terms,
                     }) => {
                         let mut obj = serde_json::Map::new();
                         obj.insert("type".into(), json!("update_config"));
@@ -466,6 +650,12 @@ pub async fn run_ws(
                         if let Some(v) = keywords { obj.insert("keywords".into(), json!(v)); }
                         if let Some(v) = allowed_languages {
                             obj.insert("allowed_languages".into(), json!(v));
+                        }
+                        if let Some(v) = attendee_names {
+                            obj.insert("attendee_names".into(), json!(v));
+                        }
+                        if let Some(v) = glossary_terms {
+                            obj.insert("glossary_terms".into(), json!(v));
                         }
                         if let Some(v) = stt_model {
                             if !v.trim().is_empty() {
@@ -618,8 +808,6 @@ fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
     }
 }
 
-// ---------- Shared pooled REST client ----------
-
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -639,6 +827,163 @@ fn with_auth(req: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuild
         req.header("Authorization", format!("Bearer {}", token.trim()))
     }
 }
+
+// ---------- v2.0 endpoints ----------
+
+/// Request lazy Live Pulse (P2). Returns `Ok(None)` cleanly when server returns HTTP 429
+/// (higher-priority P0/P1 work active).
+pub async fn live_pulse(
+    base_url: &str,
+    token: &str,
+    session_id: Option<&str>,
+    segments: &[AliasedSegment],
+    target_language: &str,
+    prev_topic: Option<&str>,
+    glossary_terms: &[String],
+) -> Result<Option<ServerLivePulseResp>> {
+    let url = format!("{}/v1/live/pulse", base_url.trim().trim_end_matches('/'));
+    let resp = with_auth(http_client().post(&url), token)
+        .timeout(Duration::from_secs(20))
+        .json(&json!({
+            "session_id": session_id,
+            "segments": segments,
+            "target_language": target_language,
+            "prev_topic": prev_topic,
+            "glossary_terms": glossary_terms,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("live_pulse send {url}"))?;
+    if resp.status().as_u16() == 429 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("live_pulse HTTP {st}: {body}"));
+    }
+    Ok(Some(resp.json().await.context("decode live_pulse")?))
+}
+
+/// Request interactive Live Rescue (P0 Slot 0 pinned).
+pub async fn live_rescue(
+    base_url: &str,
+    token: &str,
+    session_id: Option<&str>,
+    mode: &str,
+    question: Option<&str>,
+    segments: &[AliasedSegment],
+    history: &[(String, String)],
+    target_language: &str,
+    glossary_terms: &[String],
+) -> Result<ServerLiveRescueResp> {
+    let url = format!("{}/v1/live/rescue", base_url.trim().trim_end_matches('/'));
+    let hist_json: Vec<serde_json::Value> = history
+        .iter()
+        .map(|(r, c)| json!({ "role": r, "content": c }))
+        .collect();
+    let resp = with_auth(http_client().post(&url), token)
+        .timeout(Duration::from_secs(30))
+        .json(&json!({
+            "session_id": session_id,
+            "mode": mode,
+            "question": question,
+            "segments": segments,
+            "history": hist_json,
+            "target_language": target_language,
+            "glossary_terms": glossary_terms,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("live_rescue send {url}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("live_rescue HTTP {st}: {body}"));
+    }
+    resp.json().await.context("decode live_rescue")
+}
+
+/// Upload dual-track `.m4a` audio + metadata for post-call studio polish.
+/// Returns Err containing `"live_session_active"` on HTTP 409 so worker re-queues cleanly.
+pub async fn polish_meeting(
+    base_url: &str,
+    token: &str,
+    meeting_id: &str,
+    audio_path: &Path,
+    metadata: &PolishMetadata,
+) -> Result<ServerPolishResp> {
+    let url = format!(
+        "{}/v1/meetings/{meeting_id}/polish",
+        base_url.trim().trim_end_matches('/')
+    );
+    let audio_bytes = tokio::fs::read(audio_path)
+        .await
+        .with_context(|| format!("read archive {:?}", audio_path))?;
+    let file_name = audio_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audio.m4a")
+        .to_string();
+    let meta_json = serde_json::to_string(metadata).context("serialize polish metadata")?;
+
+    let part_audio = reqwest::multipart::Part::bytes(audio_bytes).file_name(file_name);
+    let form = reqwest::multipart::Form::new()
+        .part("audio", part_audio)
+        .text("metadata", meta_json);
+
+    let resp = with_auth(http_client().post(&url), token)
+        .timeout(Duration::from_secs(900))
+        .multipart(form)
+        .send()
+        .await
+        .with_context(|| format!("polish_meeting send {url}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("polish_meeting HTTP {st}: {body}"));
+    }
+    resp.json().await.context("decode polish_meeting")
+}
+
+pub async fn cancel_polish(base_url: &str, token: &str, meeting_id: &str) -> Result<()> {
+    let url = format!(
+        "{}/v1/meetings/{meeting_id}/polish",
+        base_url.trim().trim_end_matches('/')
+    );
+    let _ = with_auth(http_client().delete(&url), token)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    Ok(())
+}
+
+/// CPU ONNX multilingual embedding endpoint (0 MiB VRAM).
+pub async fn embed_texts(
+    base_url: &str,
+    token: &str,
+    texts: &[String],
+    input_type: &str,
+) -> Result<ServerEmbedResp> {
+    let url = format!("{}/v1/embed", base_url.trim().trim_end_matches('/'));
+    let resp = with_auth(http_client().post(&url), token)
+        .timeout(Duration::from_secs(45))
+        .json(&json!({
+            "texts": texts,
+            "input_type": input_type,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("embed_texts send {url}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("embed_texts HTTP {st}: {body}"));
+    }
+    resp.json().await.context("decode embed_texts")
+}
+
+// ---------- Existing v1.x endpoints ----------
 
 pub async fn check_health(base_url: &str, token: &str) -> Result<ServerHealth> {
     let url = format!("{}/v1/health", base_url.trim().trim_end_matches('/'));
@@ -677,7 +1022,6 @@ pub async fn set_stt_model(
     preset: &str,
 ) -> Result<SttModelSwitchResponse> {
     let url = format!("{}/v1/stt/model", base_url.trim().trim_end_matches('/'));
-    // Switching an active loaded model may take ~10-45s if downloading weights for the first time.
     let resp = with_auth(http_client().post(&url), token)
         .timeout(Duration::from_secs(120))
         .json(&json!({ "preset": preset }))

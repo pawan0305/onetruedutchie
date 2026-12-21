@@ -8,8 +8,28 @@ import React, {
   useState,
 } from "react";
 import { api, on } from "../lib/tauri";
+import { formatOffsetMs } from "../lib/format";
 import { shortModelLabel } from "../lib/models";
-import type { Segment, SpeakerProfile } from "../lib/types";
+import type {
+  IdiomNote,
+  MeetingSlide,
+  Segment,
+  SpeakerProfile,
+} from "../lib/types";
+import {
+  ArrowDownIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  EditIcon,
+  FlagIcon,
+  ImageIcon,
+  PlayIcon,
+  RefreshIcon,
+  SearchIcon,
+  UsersIcon,
+} from "./Icons";
 
 interface Props {
   segments: Segment[];
@@ -26,20 +46,24 @@ interface Props {
   serverState?: string;
   serverStatusDetail?: string | null;
   activeModel?: string;
+  slides?: MeetingSlide[];
+  idiomNotes?: IdiomNote[];
+  hasAudio?: boolean;
+  playingOffsetMs?: number | null;
+  onPlayAudioAt?: (offsetMs: number) => void;
   onSpeakerAssigned?: () => void;
   onToggleBookmark?: (segmentId: string) => Promise<void> | void;
   onSegmentEdited?: (updated: Segment, addedKeyword?: string) => void;
   onReidentifySpeakers?: () => Promise<number>;
+  onOpenSlide?: (slide: MeetingSlide) => void;
   onError?: (msg: string) => void;
-  onCollapse?: () => void;
 }
 
 const VIRTUAL_THRESHOLD = 150;
 const OVERSCAN = 28;
-const EST_ROW_HEIGHT = 76;
+const EST_ROW_HEIGHT = 74;
 const PENDING_STALE_MS = 6_000;
 
-/** Bounded cache for ISO timestamp -> { ms, HH:MM:SS } so render loops never allocate Date objects. */
 const timeCache = new Map<string, { ms: number; label: string }>();
 function parseSegmentTime(iso: string): { ms: number; label: string } {
   const hit = timeCache.get(iso);
@@ -48,63 +72,13 @@ function parseSegmentTime(iso: string): { ms: number; label: string } {
   const ms = d.getTime();
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
   const entry = {
     ms: Number.isFinite(ms) ? ms : 0,
-    label: Number.isFinite(ms) ? `${hh}:${mm}:${ss}` : "--:--:--",
+    label: Number.isFinite(ms) ? `${hh}:${mm}` : "--:--",
   };
   if (timeCache.size > 6000) timeCache.clear();
   timeCache.set(iso, entry);
   return entry;
-}
-
-function buildSourceTranscript(segments: Segment[]): string {
-  return segments
-    .filter((s) => s.is_final)
-    .map((s) => {
-      const txt = s.dutch.trim();
-      if (!txt) return "";
-      return s.speaker ? `${s.speaker}: ${txt}` : txt;
-    })
-    .filter((line) => line.length > 0)
-    .join("\n");
-}
-
-function buildTargetTranscript(segments: Segment[]): string {
-  return segments
-    .filter((s) => s.is_final)
-    .map((s) => {
-      const txt = (s.english ?? s.dutch).trim();
-      if (!txt) return "";
-      return s.speaker ? `${s.speaker}: ${txt}` : txt;
-    })
-    .filter((line) => line.length > 0)
-    .join("\n");
-}
-
-/** Highlights ALL case-insensitive occurrences of `query` in `text`. */
-function highlightMatch(text: string, query: string): React.ReactNode {
-  if (!query) return text;
-  const lower = text.toLowerCase();
-  const q = query.toLowerCase();
-  let start = 0;
-  let idx = lower.indexOf(q, start);
-  if (idx === -1) return text;
-
-  const parts: React.ReactNode[] = [];
-  let key = 0;
-  while (idx !== -1) {
-    if (idx > start) parts.push(text.slice(start, idx));
-    parts.push(
-      <mark key={key++} className="search-hl">
-        {text.slice(idx, idx + query.length)}
-      </mark>,
-    );
-    start = idx + query.length;
-    idx = lower.indexOf(q, start);
-  }
-  if (start < text.length) parts.push(text.slice(start));
-  return parts;
 }
 
 const STOP_WORDS = new Set([
@@ -114,8 +88,8 @@ const STOP_WORDS = new Set([
   "very", "more", "most", "only", "over", "such", "here", "does", "done",
   "van", "het", "een", "dat", "met", "voor", "niet", "ook", "maar", "zijn",
   "naar", "aan", "nog", "wel", "bij", "wat", "die", "als", "dan", "heb",
-  "kan", "was", "den", "der", "een", "ons", "onze", "jullie", "deze", "door",
-  "over", "waar", "meer", "geen", "heel", "goed", "echt", "dus", "want",
+  "kan", "was", "den", "der", "ons", "onze", "jullie", "deze", "door", "waar",
+  "meer", "geen", "heel", "goed", "echt", "dus", "want",
 ]);
 
 function extractWordTokens(text: string): string[] {
@@ -125,10 +99,6 @@ function extractWordTokens(text: string): string[] {
     .filter((w) => w.length >= 2);
 }
 
-/**
- * Detects newly typed or corrected words in an inline transcript edit so we can
- * offer a 1-click "+ Add '<word>' to vocabulary" action.
- */
 function detectNewVocabularyWords(
   origDutch: string,
   origEnglish: string | null | undefined,
@@ -140,60 +110,78 @@ function detectNewVocabularyWords(
   if (origEnglish) {
     for (const w of extractWordTokens(origEnglish)) origSet.add(w.toLowerCase());
   }
-
   const candidates: string[] = [];
   const seen = new Set<string>();
-  const addCandidate = (term: string) => {
+  const add = (term: string) => {
     const key = term.toLowerCase();
     if (seen.has(key) || candidates.length >= 3) return;
     seen.add(key);
     candidates.push(term);
   };
-
-  const nextDutchTokens = extractWordTokens(nextDutch);
-  const isProperOrAcronym = (w: string) =>
-    /^\p{Lu}/u.test(w) || /[A-Z0-9]{2,}/.test(w);
-
-  // First check for adjacent newly typed capitalized proper nouns (e.g. "Van Dijk").
-  for (let i = 0; i < nextDutchTokens.length - 1; i++) {
-    const a = nextDutchTokens[i];
-    const b = nextDutchTokens[i + 1];
-    if (
-      !origSet.has(a.toLowerCase()) &&
-      !origSet.has(b.toLowerCase()) &&
-      /^\p{Lu}/u.test(a) &&
-      /^\p{Lu}/u.test(b)
-    ) {
-      addCandidate(`${a} ${b}`);
-    }
-  }
-
   const scan = (tokens: string[]) => {
     for (const w of tokens) {
       const lower = w.toLowerCase();
-      if (origSet.has(lower)) continue;
-      if (/^\d+$/.test(w)) continue;
-      if (!isProperOrAcronym(w) && (w.length < 3 || STOP_WORDS.has(lower))) continue;
-      addCandidate(w);
+      if (origSet.has(lower) || /^\d+$/.test(w)) continue;
+      const isProper = /^\p{Lu}/u.test(w) || /[A-Z0-9]{2,}/.test(w);
+      if (!isProper && (w.length < 3 || STOP_WORDS.has(lower))) continue;
+      add(w);
     }
   };
-
-  scan(nextDutchTokens);
+  scan(extractWordTokens(nextDutch));
   if (nextEnglish && nextEnglish.trim() !== (origEnglish ?? "").trim()) {
     scan(extractWordTokens(nextEnglish));
   }
   return candidates;
 }
 
-interface SegmentInlineEditorProps {
-  seg: Segment;
-  meetingId?: string;
-  showEnglishEditor: boolean;
-  sourceLabel: string;
-  targetLabel: string;
-  onCancel: () => void;
-  onSaved: (updated: Segment, addedKeyword?: string) => void;
-  onError?: (msg: string) => void;
+function highlightWithIdioms(
+  text: string,
+  query: string,
+  idioms: IdiomNote[],
+): React.ReactNode {
+  if (!query && idioms.length === 0) return text;
+
+  if (query) {
+    const lower = text.toLowerCase();
+    const q = query.toLowerCase();
+    let start = 0;
+    let idx = lower.indexOf(q, start);
+    if (idx === -1 && idioms.length === 0) return text;
+    if (idx !== -1) {
+      const parts: React.ReactNode[] = [];
+      let k = 0;
+      while (idx !== -1) {
+        if (idx > start) parts.push(text.slice(start, idx));
+        parts.push(
+          <mark key={k++} className="search-hl">
+            {text.slice(idx, idx + query.length)}
+          </mark>,
+        );
+        start = idx + query.length;
+        idx = lower.indexOf(q, start);
+      }
+      if (start < text.length) parts.push(text.slice(start));
+      return parts;
+    }
+  }
+
+  for (const note of idioms) {
+    const term = note.term?.trim();
+    if (!term || term.length < 2) continue;
+    const idx = text.toLowerCase().indexOf(term.toLowerCase());
+    if (idx >= 0) {
+      return (
+        <>
+          {text.slice(0, idx)}
+          <span className="idiom-term" title={note.explanation}>
+            {text.slice(idx, idx + term.length)}
+          </span>
+          {text.slice(idx + term.length)}
+        </>
+      );
+    }
+  }
+  return text;
 }
 
 const SegmentInlineEditor = memo(function SegmentInlineEditor({
@@ -205,7 +193,16 @@ const SegmentInlineEditor = memo(function SegmentInlineEditor({
   onCancel,
   onSaved,
   onError,
-}: SegmentInlineEditorProps) {
+}: {
+  seg: Segment;
+  meetingId?: string;
+  showEnglishEditor: boolean;
+  sourceLabel: string;
+  targetLabel: string;
+  onCancel: () => void;
+  onSaved: (updated: Segment, addedKeyword?: string) => void;
+  onError?: (msg: string) => void;
+}) {
   const [draftDutch, setDraftDutch] = useState(seg.dutch);
   const [draftEnglish, setDraftEnglish] = useState(seg.english ?? "");
   const [saving, setSaving] = useState(false);
@@ -226,20 +223,19 @@ const SegmentInlineEditor = memo(function SegmentInlineEditor({
     if (!cleanDutch || saving) return;
     setSaving(true);
     try {
-      const sameLangMirror =
+      const sameLang =
         !showEnglishEditor &&
         !!seg.english &&
         seg.english.trim().toLowerCase() === seg.dutch.trim().toLowerCase();
-      const cleanEnglish = showEnglishEditor
-        ? draftEnglish.trim() || undefined
-        : sameLangMirror
-          ? cleanDutch
-          : undefined;
       const updated = await api.editSegmentText({
         meetingId,
         segmentId: seg.id,
         dutch: cleanDutch,
-        english: cleanEnglish,
+        english: showEnglishEditor
+          ? draftEnglish.trim() || undefined
+          : sameLang
+            ? cleanDutch
+            : undefined,
         addKeyword,
       });
       onSaved(updated, addKeyword);
@@ -263,56 +259,49 @@ const SegmentInlineEditor = memo(function SegmentInlineEditor({
 
   return (
     <div className="seg-editor" onClick={(e) => e.stopPropagation()}>
-      <div className={`seg-editor-grid${showEnglishEditor ? "" : " single"}`}>
-        <div className="seg-editor-col">
-          {showEnglishEditor && <div className="lang-label">{sourceLabel}</div>}
-          <textarea
-            className="seg-edit-input"
-            autoFocus
-            rows={Math.max(2, Math.min(5, Math.ceil(draftDutch.length / 64)))}
-            value={draftDutch}
-            onChange={(e) => setDraftDutch(e.target.value)}
-            onKeyDown={onKeyDown}
-            disabled={saving}
-          />
-        </div>
-        {showEnglishEditor && (
-          <div className="seg-editor-col">
-            <div className="lang-label">{targetLabel}</div>
-            <textarea
-              className="seg-edit-input"
-              rows={Math.max(2, Math.min(5, Math.ceil(draftEnglish.length / 64)))}
-              value={draftEnglish}
-              onChange={(e) => setDraftEnglish(e.target.value)}
-              onKeyDown={onKeyDown}
-              disabled={saving}
-              placeholder="Translated text (optional)"
-            />
-          </div>
-        )}
-      </div>
+      {showEnglishEditor && <div className="seg-edit-label">{targetLabel}</div>}
+      {showEnglishEditor && (
+        <textarea
+          className="seg-edit-input"
+          rows={Math.max(2, Math.min(4, Math.ceil(draftEnglish.length / 64)))}
+          value={draftEnglish}
+          onChange={(e) => setDraftEnglish(e.target.value)}
+          onKeyDown={onKeyDown}
+          disabled={saving}
+          placeholder="Translated text"
+        />
+      )}
+      {showEnglishEditor && <div className="seg-edit-label">{sourceLabel}</div>}
+      <textarea
+        className="seg-edit-input"
+        autoFocus
+        rows={Math.max(2, Math.min(4, Math.ceil(draftDutch.length / 64)))}
+        value={draftDutch}
+        onChange={(e) => setDraftDutch(e.target.value)}
+        onKeyDown={onKeyDown}
+        disabled={saving}
+      />
       <div className="seg-editor-bar">
-        <div className="seg-editor-vocab-row">
-          {vocabCandidates.map((word) => (
+        <div className="seg-vocab-list">
+          {vocabCandidates.map((w) => (
             <button
-              key={word}
+              key={w}
               type="button"
-              className="seg-vocab-chip"
-              disabled={saving || !draftDutch.trim()}
-              onClick={() => commit(word)}
-              title={`Save edit and add "${word}" to custom STT vocabulary`}
+              className="vocab-suggest-chip"
+              disabled={saving}
+              onClick={() => commit(w)}
             >
-              + Add &ldquo;{word}&rdquo; to vocabulary
+              + Learn &ldquo;{w}&rdquo;
             </button>
           ))}
         </div>
         <div className="seg-editor-actions">
-          <button type="button" className="ghost" onClick={onCancel} disabled={saving}>
+          <button type="button" className="btn-ghost-xs" onClick={onCancel} disabled={saving}>
             Cancel
           </button>
           <button
             type="button"
-            className="primary"
+            className="btn-accent-xs"
             onClick={() => commit()}
             disabled={saving || !draftDutch.trim()}
           >
@@ -328,51 +317,60 @@ interface PreparedRow {
   seg: Segment;
   groupedWithPrev: boolean;
   timeLabel: string;
+  attachedSlides: MeetingSlide[];
 }
 
-interface SegmentRowProps {
-  seg: Segment;
-  meetingId?: string;
-  groupedWithPrev: boolean;
-  timeLabel: string;
-  showEnglish: boolean;
-  sourceLabel: string;
-  targetLabel: string;
-  searchQuery: string;
-  isEditing: boolean;
-  highlighted: boolean;
-  onClickSpeaker: (seg: Segment, anchor: DOMRect, groupedWithPrev: boolean) => void;
-  onToggleBookmark?: (segmentId: string) => void;
-  onStartEdit: (segmentId: string) => void;
-  onCancelEdit: () => void;
-  onSavedEdit: (updated: Segment, addedKeyword?: string) => void;
-  onError?: (msg: string) => void;
-  onMeasureHeight?: (id: string, height: number) => void;
-}
-
-/**
- * Memoized segment row — finalized rows NEVER re-render when new live interims
- * or later segments arrive, eliminating jank even in 2,000+ segment meetings.
- */
 const SegmentRow = memo(function SegmentRow({
   seg,
   meetingId,
   groupedWithPrev,
   timeLabel,
+  attachedSlides,
+  idiomNotes,
   showEnglish,
+  showSource,
   sourceLabel,
   targetLabel,
   searchQuery,
   isEditing,
   highlighted,
+  hasAudio,
+  isPlaying,
+  onPlayAudioAt,
   onClickSpeaker,
   onToggleBookmark,
   onStartEdit,
   onCancelEdit,
   onSavedEdit,
+  onOpenSlide,
   onError,
   onMeasureHeight,
-}: SegmentRowProps) {
+}: {
+  seg: Segment;
+  meetingId?: string;
+  groupedWithPrev: boolean;
+  timeLabel: string;
+  attachedSlides: MeetingSlide[];
+  idiomNotes: IdiomNote[];
+  showEnglish: boolean;
+  showSource: boolean;
+  sourceLabel: string;
+  targetLabel: string;
+  searchQuery: string;
+  isEditing: boolean;
+  highlighted: boolean;
+  hasAudio: boolean;
+  isPlaying: boolean;
+  onPlayAudioAt?: (offsetMs: number) => void;
+  onClickSpeaker: (seg: Segment, anchor: DOMRect, groupedWithPrev: boolean) => void;
+  onToggleBookmark?: (segmentId: string) => void;
+  onStartEdit: (segmentId: string) => void;
+  onCancelEdit: () => void;
+  onSavedEdit: (updated: Segment, addedKeyword?: string) => void;
+  onOpenSlide?: (slide: MeetingSlide) => void;
+  onError?: (msg: string) => void;
+  onMeasureHeight?: (id: string, height: number) => void;
+}) {
   const rowRef = useCallback(
     (el: HTMLDivElement | null) => {
       if (el && onMeasureHeight) {
@@ -383,12 +381,9 @@ const SegmentRow = memo(function SegmentRow({
     [onMeasureHeight, seg.id],
   );
 
-  const color = seg.speaker_color || (seg.is_self ? "#34d399" : "#58b8ff");
+  const color = seg.speaker_color || (seg.is_self ? "#2ec28b" : "#58b8ff");
   const speakerName = seg.speaker || (seg.is_self ? "You" : "Speaker");
   const isRecognized = !!seg.speaker_profile_id;
-  const srcTag = seg.language ? seg.language.toUpperCase() : sourceLabel;
-  // Only split into 2 columns when translation is enabled AND differs from source
-  // (or is still translating without error).
   const isTranslatedPair =
     showEnglish &&
     !seg.translation_error &&
@@ -396,172 +391,169 @@ const SegmentRow = memo(function SegmentRow({
       seg.english === undefined ||
       seg.english.trim().toLowerCase() !== seg.dutch.trim().toLowerCase());
 
-  const actionButtons = (
-    <div
-      className={`segment-actions${groupedWithPrev ? " grouped-actions" : ""}${
-        seg.bookmarked ? " has-star" : ""
-      }`}
-    >
-      {!isEditing && (
-        <button
-          type="button"
-          className="seg-icon-btn seg-spk-btn"
-          onClick={(e) =>
-            onClickSpeaker(
-              seg,
-              e.currentTarget.getBoundingClientRect(),
-              groupedWithPrev,
-            )
-          }
-          title={
-            groupedWithPrev
-              ? "Split turn here & assign a different speaker"
-              : "Reassign or split speaker"
-          }
-          aria-label="Reassign or split speaker"
-        >
-          👤
-        </button>
-      )}
-      {!isEditing && (
-        <button
-          type="button"
-          className="seg-icon-btn seg-edit-btn"
-          onClick={() => onStartEdit(seg.id)}
-          title="Edit text & add new terms to vocabulary"
-          aria-label="Edit segment text"
-        >
-          ✎
-        </button>
-      )}
-      {onToggleBookmark && (
-        <button
-          type="button"
-          className={`seg-icon-btn seg-star-btn${seg.bookmarked ? " starred" : ""}`}
-          onClick={() => onToggleBookmark(seg.id)}
-          title={seg.bookmarked ? "Remove bookmark (⌘B)" : "Bookmark moment (⌘B)"}
-          aria-label={seg.bookmarked ? "Remove bookmark" : "Bookmark moment"}
-        >
-          {seg.bookmarked ? "★" : "☆"}
-        </button>
-      )}
-    </div>
-  );
+  const primaryText = isTranslatedPair ? seg.english : seg.dutch;
+  const showSecondarySource = isTranslatedPair && showSource;
 
   return (
-    <div
-      ref={rowRef}
-      data-segment-id={seg.id}
-      className={`segment final${groupedWithPrev ? " grouped" : ""}${
-        seg.is_self ? " is-self" : ""
-      }${seg.bookmarked ? " bookmarked" : ""}${
-        highlighted ? " search-jump-highlight" : ""
-      }${isEditing ? " editing" : ""}`}
-      style={{ ["--spk-color" as string]: color }}
-    >
-      {!groupedWithPrev && (
-        <div className="segment-header">
-          <button
-            className="speaker-badge"
-            onClick={(e) =>
-              onClickSpeaker(
-                seg,
-                e.currentTarget.getBoundingClientRect(),
-                false,
-              )
-            }
-            title={
-              isRecognized
-                ? `Recognized voiceprint (${Math.round((seg.speaker_confidence ?? 0.85) * 100)}% match) — click to reassign`
-                : "Click to name this speaker & remember their voice for future meetings"
-            }
-          >
-            <span className="speaker-dot" style={{ background: color }} />
-            <span className="speaker-label">{speakerName}</span>
-            {isRecognized && (
-              <span className="voiceprint-check" title="Saved voiceprint">
-                ✓
-              </span>
-            )}
-          </button>
-          <span className="segment-meta">
-            {seg.channel === "mic" ? "mic" : seg.channel === "sys" ? "call" : ""}
-            {isTranslatedPair
-              ? ` · ${srcTag} → ${targetLabel}`
-              : seg.language
-                ? ` · ${srcTag}`
-                : ""}
-            {seg.translation_error ? " · translation failed" : ""}
-          </span>
-          <span className="segment-time">{timeLabel}</span>
-          {actionButtons}
-        </div>
-      )}
-      <div className="segment-body-row">
-        {groupedWithPrev && (
-          <div className="segment-time-gutter">{timeLabel}</div>
-        )}
-        {isEditing ? (
-          <SegmentInlineEditor
-            seg={seg}
-            meetingId={meetingId}
-            showEnglishEditor={isTranslatedPair}
-            sourceLabel={srcTag}
-            targetLabel={targetLabel}
-            onCancel={onCancelEdit}
-            onSaved={onSavedEdit}
-            onError={onError}
-          />
-        ) : (
-          <div className={`segment-cols${isTranslatedPair ? "" : " single"}`}>
-            <div className="col nl">
-              {isTranslatedPair && !groupedWithPrev && (
-                <div className="lang-label">{srcTag}</div>
-              )}
-              <div
-                className="text editable-text"
-                onDoubleClick={() => onStartEdit(seg.id)}
-                title="Double-click to edit"
+    <>
+      {attachedSlides.map((sl) => (
+        <button
+          key={sl.id}
+          type="button"
+          className="inline-slide-chip"
+          onClick={() => onOpenSlide?.(sl)}
+          title="View captured slide"
+        >
+          <ImageIcon size={12} />
+          <span>Slide updated · {formatOffsetMs(sl.offset_ms)}</span>
+        </button>
+      ))}
+
+      <div
+        ref={rowRef}
+        data-segment-id={seg.id}
+        className={`seg-row${groupedWithPrev ? " grouped" : ""}${
+          seg.bookmarked ? " flagged" : ""
+        }${highlighted ? " jump-highlight" : ""}${isEditing ? " editing" : ""}`}
+        style={{ ["--spk-color" as string]: color }}
+      >
+        {!groupedWithPrev && (
+          <div className="seg-head">
+            <button
+              type="button"
+              className="seg-speaker"
+              onClick={(e) =>
+                onClickSpeaker(seg, e.currentTarget.getBoundingClientRect(), false)
+              }
+              title={
+                isRecognized
+                  ? "Recognized voice — click to reassign"
+                  : "Click to name speaker"
+              }
+            >
+              <span className="spk-dot" style={{ background: color }} />
+              <span className="seg-speaker-name">{speakerName}</span>
+              {isRecognized && <CheckIcon size={11} className="spk-verified" />}
+            </button>
+
+            <span className="seg-time">
+              {typeof seg.offset_ms === "number" ? formatOffsetMs(seg.offset_ms) : timeLabel}
+            </span>
+
+            {hasAudio && onPlayAudioAt && typeof seg.offset_ms === "number" && (
+              <button
+                type="button"
+                className={`seg-hover-btn${isPlaying ? " visible active" : ""}`}
+                onClick={() => onPlayAudioAt(seg.offset_ms!)}
+                title="Play audio snippet"
+                aria-label="Play audio snippet"
               >
-                {highlightMatch(seg.dutch, searchQuery)}
-              </div>
-            </div>
-            {isTranslatedPair && (
-              <div className="col en">
-                {!groupedWithPrev && (
-                  <div className="lang-label">{targetLabel}</div>
-                )}
-                <div
-                  className="text editable-text"
-                  onDoubleClick={() => onStartEdit(seg.id)}
-                  title="Double-click to edit"
+                <PlayIcon size={10} />
+              </button>
+            )}
+
+            {!isEditing && (
+              <div className={`seg-hover-actions${seg.bookmarked ? " has-flag" : ""}`}>
+                <button
+                  type="button"
+                  className="seg-hover-btn"
+                  onClick={() => onStartEdit(seg.id)}
+                  title="Edit text"
+                  aria-label="Edit text"
                 >
-                  {seg.english ? (
-                    highlightMatch(seg.english, searchQuery)
-                  ) : (
-                    <span className="translating-shimmer">translating…</span>
-                  )}
-                </div>
+                  <EditIcon size={11} />
+                </button>
+                {onToggleBookmark && (
+                  <button
+                    type="button"
+                    className={`seg-hover-btn${seg.bookmarked ? " flagged" : ""}`}
+                    onClick={() => onToggleBookmark(seg.id)}
+                    title={seg.bookmarked ? "Remove flag" : "Flag moment (⌘⇧B)"}
+                    aria-label="Flag moment"
+                  >
+                    <FlagIcon size={11} />
+                  </button>
+                )}
               </div>
             )}
           </div>
         )}
-        {groupedWithPrev && actionButtons}
+
+        <div className="seg-content">
+          {isEditing ? (
+            <SegmentInlineEditor
+              seg={seg}
+              meetingId={meetingId}
+              showEnglishEditor={isTranslatedPair}
+              sourceLabel={seg.language?.toUpperCase() || sourceLabel}
+              targetLabel={targetLabel}
+              onCancel={onCancelEdit}
+              onSaved={onSavedEdit}
+              onError={onError}
+            />
+          ) : (
+            <>
+              <div
+                className="seg-primary"
+                onDoubleClick={() => onStartEdit(seg.id)}
+              >
+                {primaryText ? (
+                  highlightWithIdioms(primaryText, searchQuery, idiomNotes)
+                ) : (
+                  <span className="seg-translating">{seg.dutch}</span>
+                )}
+              </div>
+              {showSecondarySource && (
+                <div
+                  className="seg-secondary"
+                  onDoubleClick={() => onStartEdit(seg.id)}
+                >
+                  {highlightWithIdioms(seg.dutch, searchQuery, idiomNotes)}
+                </div>
+              )}
+            </>
+          )}
+
+          {groupedWithPrev && !isEditing && (
+            <div className={`seg-grouped-actions${seg.bookmarked ? " has-flag" : ""}`}>
+              <button
+                type="button"
+                className="seg-hover-btn"
+                onClick={(e) =>
+                  onClickSpeaker(seg, e.currentTarget.getBoundingClientRect(), true)
+                }
+                title="Reassign or split speaker here"
+              >
+                <UsersIcon size={11} />
+              </button>
+              {hasAudio && onPlayAudioAt && typeof seg.offset_ms === "number" && (
+                <button
+                  type="button"
+                  className={`seg-hover-btn${isPlaying ? " visible active" : ""}`}
+                  onClick={() => onPlayAudioAt(seg.offset_ms!)}
+                  title="Play snippet"
+                >
+                  <PlayIcon size={10} />
+                </button>
+              )}
+              {onToggleBookmark && (
+                <button
+                  type="button"
+                  className={`seg-hover-btn${seg.bookmarked ? " flagged" : ""}`}
+                  onClick={() => onToggleBookmark(seg.id)}
+                  title="Flag moment"
+                >
+                  <FlagIcon size={11} />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+    </>
   );
 });
 
-interface PendingEntry {
-  seg: Segment;
-  updatedAt: number;
-}
-
-/**
- * Self-subscribed live pending utterance block — owns `segment:pending` directly
- * (per-channel map `mic` + `sys` with 6s staleness cleanup) so high-frequency
- * interim ticks cause ZERO re-renders of `App`, `TopBar`, or finalized `SegmentRow`s!
- */
 const LivePendingSection = memo(function LivePendingSection({
   running,
   hidden,
@@ -573,7 +565,9 @@ const LivePendingSection = memo(function LivePendingSection({
   onActivity: () => void;
   onHasPendingChange: (hasPending: boolean) => void;
 }) {
-  const [pendingMap, setPendingMap] = useState<Record<string, PendingEntry>>({});
+  const [pendingMap, setPendingMap] = useState<
+    Record<string, { seg: Segment; updatedAt: number }>
+  >({});
   const onActivityRef = useRef(onActivity);
   onActivityRef.current = onActivity;
   const onHasPendingRef = useRef(onHasPendingChange);
@@ -585,7 +579,6 @@ const LivePendingSection = memo(function LivePendingSection({
       onHasPendingRef.current(false);
       return;
     }
-
     let cancelled = false;
     const unlisteners: (() => void)[] = [];
     const register = (p: Promise<() => void>) => {
@@ -599,22 +592,17 @@ const LivePendingSection = memo(function LivePendingSection({
       on("segment:pending", (seg) => {
         if (cancelled || !seg.dutch?.trim()) return;
         const ch = seg.channel || "default";
-        const now = Date.now();
-        setPendingMap((prev) => ({
-          ...prev,
-          [ch]: { seg, updatedAt: now },
-        }));
+        setPendingMap((prev) => ({ ...prev, [ch]: { seg, updatedAt: Date.now() } }));
         onActivityRef.current();
       }),
     );
-
     register(
       on("segment:upsert", (seg) => {
         if (cancelled) return;
         const ch = seg.channel || "default";
         setPendingMap((prev) => {
           let changed = false;
-          const next: Record<string, PendingEntry> = {};
+          const next: Record<string, { seg: Segment; updatedAt: number }> = {};
           for (const [k, entry] of Object.entries(prev)) {
             if (entry.seg.id === seg.id || k === ch) changed = true;
             else next[k] = entry;
@@ -623,13 +611,12 @@ const LivePendingSection = memo(function LivePendingSection({
         });
       }),
     );
-
     register(
       on("segment:retract", ({ id }) => {
         if (cancelled) return;
         setPendingMap((prev) => {
           let changed = false;
-          const next: Record<string, PendingEntry> = {};
+          const next: Record<string, { seg: Segment; updatedAt: number }> = {};
           for (const [k, entry] of Object.entries(prev)) {
             if (entry.seg.id === id) changed = true;
             else next[k] = entry;
@@ -638,24 +625,8 @@ const LivePendingSection = memo(function LivePendingSection({
         });
       }),
     );
-
-    register(
-      on("meeting:started", () => {
-        if (!cancelled) setPendingMap({});
-      }),
-    );
-
-    register(
-      on("meeting:stopped", () => {
-        if (!cancelled) setPendingMap({});
-      }),
-    );
-
-    register(
-      on("meeting:paused", ({ paused }) => {
-        if (!cancelled && paused) setPendingMap({});
-      }),
-    );
+    register(on("meeting:stopped", () => !cancelled && setPendingMap({})));
+    register(on("meeting:paused", ({ paused }) => !cancelled && paused && setPendingMap({})));
 
     return () => {
       cancelled = true;
@@ -672,14 +643,13 @@ const LivePendingSection = memo(function LivePendingSection({
     onHasPendingRef.current(entries.length > 0);
   }, [entries.length]);
 
-  // Clear stale pending entries automatically after 6s of no updates.
   useEffect(() => {
     if (entries.length === 0) return;
     const id = window.setInterval(() => {
       const now = Date.now();
       setPendingMap((prev) => {
         let changed = false;
-        const next: Record<string, PendingEntry> = {};
+        const next: Record<string, { seg: Segment; updatedAt: number }> = {};
         for (const [k, entry] of Object.entries(prev)) {
           if (now - entry.updatedAt > PENDING_STALE_MS) changed = true;
           else next[k] = entry;
@@ -694,53 +664,29 @@ const LivePendingSection = memo(function LivePendingSection({
 
   return (
     <>
-      {entries.map(({ seg: pending }) => {
-        const color =
-          pending.speaker_color || (pending.is_self ? "#34d399" : "#58b8ff");
-        const stable = pending.stable_text || "";
-        const full = pending.dutch || "";
-        const hasSplit =
-          stable.length > 0 &&
-          full.toLowerCase().startsWith(stable.toLowerCase());
-        const stablePart = hasSplit ? full.slice(0, stable.length) : "";
-        const tailPart = hasSplit ? full.slice(stable.length) : full;
-
+      {entries.map(({ seg: p }) => {
+        const color = p.speaker_color || (p.is_self ? "#2ec28b" : "#58b8ff");
+        const stable = p.stable_text || "";
+        const full = p.dutch || "";
+        const split =
+          stable.length > 0 && full.toLowerCase().startsWith(stable.toLowerCase());
         return (
           <div
-            key={`pending-${pending.channel || pending.id}`}
-            className="segment pending"
+            key={`pending-${p.channel || p.id}`}
+            className="seg-row pending"
             style={{ ["--spk-color" as string]: color }}
           >
-            <div className="segment-header">
-              <span className="speaker-badge static">
-                <span
-                  className="speaker-dot pulse-dot"
-                  style={{ background: color }}
-                />
-                <span className="speaker-label">
-                  {pending.speaker || (pending.is_self ? "You" : "Listening…")}
+            <div className="seg-head">
+              <span className="seg-speaker static">
+                <span className="spk-dot pulse" style={{ background: color }} />
+                <span className="seg-speaker-name">
+                  {p.speaker || (p.is_self ? "You" : "Listening…")}
                 </span>
               </span>
-              <span className="segment-meta">
-                {pending.channel === "mic"
-                  ? "mic · live"
-                  : pending.channel === "sys"
-                    ? "call · live"
-                    : "live"}
-              </span>
             </div>
-            <div className="segment-body-row">
-              <div className="segment-cols single">
-                <div className="col en">
-                  <div className="text">
-                    {stablePart && (
-                      <span className="live-stable">{stablePart}</span>
-                    )}
-                    <span className="live-tentative">{tailPart || "…"}</span>
-                    <span className="live-cursor" />
-                  </div>
-                </div>
-              </div>
+            <div className="seg-primary live-draft">
+              {split && <span className="draft-stable">{full.slice(0, stable.length)}</span>}
+              <span className="draft-tail">{split ? full.slice(stable.length) : full}</span>
             </div>
           </div>
         );
@@ -749,8 +695,8 @@ const LivePendingSection = memo(function LivePendingSection({
   );
 });
 
-type CopyKind = "nl" | "en";
-type DownloadKind = "raw" | "cleaned" | "json";
+const EMPTY_SLIDES: MeetingSlide[] = [];
+const EMPTY_IDIOMS: IdiomNote[] = [];
 
 export const TranscriptPane = memo(function TranscriptPane({
   segments,
@@ -767,12 +713,17 @@ export const TranscriptPane = memo(function TranscriptPane({
   serverState = "idle",
   serverStatusDetail = null,
   activeModel = "",
+  slides = EMPTY_SLIDES,
+  idiomNotes = EMPTY_IDIOMS,
+  hasAudio = false,
+  playingOffsetMs = null,
+  onPlayAudioAt,
   onSpeakerAssigned,
   onToggleBookmark,
   onSegmentEdited,
   onReidentifySpeakers,
+  onOpenSlide,
   onError,
-  onCollapse,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -786,54 +737,34 @@ export const TranscriptPane = memo(function TranscriptPane({
   const scrollRafRef = useRef(0);
   const rowHeightsRef = useRef<Map<string, number>>(new Map());
 
-  const [copied, setCopied] = useState<CopyKind | null>(null);
-  const [downloading, setDownloading] = useState<DownloadKind | null>(null);
-  const [reidentifying, setReidentifying] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
-  const [atBottom, setAtBottom] = useState(true);
-  const [unreadCount, setUnreadCount] = useState(0);
-  const [hasLivePending, setHasLivePending] = useState(false);
-
+  const [showSource, setShowSource] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const deferredQuery = useDeferredValue(searchQuery.trim());
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
-  const [starredOnly, setStarredOnly] = useState(false);
+  const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
   const [pulsingSegmentId, setPulsingSegmentId] = useState<string | null>(null);
+  const [reidentifying, setReidentifying] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [hasLivePending, setHasLivePending] = useState(false);
+  const [scrollWindow, setScrollWindow] = useState({ top: 0, height: 700 });
 
-  // Virtual window state (active only when preparedRows.length > VIRTUAL_THRESHOLD).
-  const [scrollWindow, setScrollWindow] = useState<{ top: number; height: number }>({
-    top: 0,
-    height: 700,
-  });
-
-  // Speaker labeling / split popover state
+  // Streamlined 2-choice speaker popover + collapsed Advanced split
   const [popover, setPopover] = useState<{
     seg: Segment;
     top: number;
     left: number;
     fromHereCount: number;
-    fromHereAllCount: number;
     clusterCount: number;
     isMidTurn: boolean;
   } | null>(null);
   const [popName, setPopName] = useState("");
-  const [popScope, setPopScope] = useState<
-    "single" | "from_here" | "from_here_all" | "cluster"
-  >("cluster");
-  const [popRemember, setPopRemember] = useState(true);
-  const [popIsSelf, setPopIsSelf] = useState(false);
+  const [popScope, setPopScope] = useState<"single" | "cluster" | "from_here">("cluster");
+  const [popAdvanced, setPopAdvanced] = useState(false);
   const [popSaving, setPopSaving] = useState(false);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 4500);
-  }, []);
-
-  // Close speaker popover on Escape.
   useEffect(() => {
     if (!popover) return;
     const onKey = (e: KeyboardEvent) => {
@@ -843,7 +774,6 @@ export const TranscriptPane = memo(function TranscriptPane({
     return () => window.removeEventListener("keydown", onKey);
   }, [popover]);
 
-  // Open search on Cmd+F trigger from App.
   useEffect(() => {
     if (searchTrigger > 0) {
       setSearchOpen(true);
@@ -851,11 +781,9 @@ export const TranscriptPane = memo(function TranscriptPane({
     }
   }, [searchTrigger]);
 
-  // Reset filters & height caches ONLY when switching meetings (preserves measured
-  // heights when jumping to a search hit inside an already-open virtualized meeting).
   useEffect(() => {
     setSpeakerFilter(null);
-    setStarredOnly(false);
+    setFlaggedOnly(false);
     setEditingSegmentId(null);
     setPopover(null);
     setUnreadCount(0);
@@ -875,45 +803,52 @@ export const TranscriptPane = memo(function TranscriptPane({
     };
   }, []);
 
-  // Unique speakers + bookmark count present in this meeting (for quick filter chips).
-  const { meetingSpeakers, bookmarkedCount } = useMemo(() => {
-    const map = new Map<string, { name: string; color: string; count: number }>();
-    let starred = 0;
+  const { meetingSpeakers, flaggedCount } = useMemo(() => {
+    const map = new Map<string, { name: string; color: string }>();
+    let flagged = 0;
     for (const s of segments) {
       if (!s.is_final) continue;
-      if (s.bookmarked) starred += 1;
-      if (!s.speaker) continue;
-      const prev = map.get(s.speaker);
-      if (prev) {
-        prev.count += 1;
-      } else {
+      if (s.bookmarked) flagged += 1;
+      if (s.speaker && !map.has(s.speaker)) {
         map.set(s.speaker, {
           name: s.speaker,
-          color: s.speaker_color || (s.is_self ? "#34d399" : "#58b8ff"),
-          count: 1,
+          color: s.speaker_color || (s.is_self ? "#2ec28b" : "#58b8ff"),
         });
       }
     }
-    return { meetingSpeakers: Array.from(map.values()), bookmarkedCount: starred };
+    return { meetingSpeakers: Array.from(map.values()), flaggedCount: flagged };
   }, [segments]);
 
-  // Single O(N) memoized pass computing filtered list, precomputed timestamps, and grouping.
+  const idiomBySegId = useMemo(() => {
+    const m = new Map<string, IdiomNote[]>();
+    for (const n of idiomNotes) {
+      if (!n.seg_id) continue;
+      const list = m.get(n.seg_id) ?? [];
+      list.push(n);
+      m.set(n.seg_id, list);
+    }
+    return m;
+  }, [idiomNotes]);
+
   const preparedRows = useMemo<PreparedRow[]>(() => {
     const q = deferredQuery.toLowerCase();
     const out: PreparedRow[] = [];
     let prevSeg: Segment | null = null;
     let prevMs = 0;
+    let slideIdx = 0;
+    const sortedSlides = [...slides].sort((a, b) => a.offset_ms - b.offset_ms);
 
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i];
       if (!s.is_final) continue;
-      if (starredOnly && !s.bookmarked) continue;
+      if (flaggedOnly && !s.bookmarked) continue;
       if (speakerFilter && s.speaker !== speakerFilter) continue;
       if (q) {
-        const inSrc = s.dutch.toLowerCase().includes(q);
-        const inEn = (s.english ?? "").toLowerCase().includes(q);
-        const inSpk = (s.speaker ?? "").toLowerCase().includes(q);
-        if (!inSrc && !inEn && !inSpk) continue;
+        const hit =
+          s.dutch.toLowerCase().includes(q) ||
+          (s.english ?? "").toLowerCase().includes(q) ||
+          (s.speaker ?? "").toLowerCase().includes(q);
+        if (!hit) continue;
       }
 
       const { ms, label } = parseSegmentTime(s.started_at);
@@ -923,19 +858,22 @@ export const TranscriptPane = memo(function TranscriptPane({
         prevSeg.speaker === s.speaker &&
         Math.abs(ms - prevMs) < 45_000;
 
-      out.push({ seg: s, groupedWithPrev, timeLabel: label });
+      const attachedSlides: MeetingSlide[] = [];
+      if (typeof s.offset_ms === "number" && !q && !speakerFilter && !flaggedOnly) {
+        while (slideIdx < sortedSlides.length && sortedSlides[slideIdx].offset_ms <= s.offset_ms) {
+          attachedSlides.push(sortedSlides[slideIdx]);
+          slideIdx += 1;
+        }
+      }
+
+      out.push({ seg: s, groupedWithPrev, timeLabel: label, attachedSlides });
       prevSeg = s;
       prevMs = ms;
     }
     return out;
-  }, [segments, speakerFilter, starredOnly, deferredQuery]);
+  }, [segments, slides, speakerFilter, flaggedOnly, deferredQuery]);
 
-  const hasFinal = useMemo(
-    () => segments.some((s) => s.is_final),
-    [segments],
-  );
-
-  // Measure individual row heights for accurate virtual spacer math.
+  const hasFinal = useMemo(() => segments.some((s) => s.is_final), [segments]);
   const measureRowHeight = useCallback((id: string, h: number) => {
     rowHeightsRef.current.set(id, h);
   }, []);
@@ -949,7 +887,6 @@ export const TranscriptPane = memo(function TranscriptPane({
     });
   }, []);
 
-  // Auto-scroll when new segments arrive OR when the newest segment receives its translation!
   const lastSeg = segments.length > 0 ? segments[segments.length - 1] : null;
   const lastSegSig = lastSeg
     ? `${lastSeg.id}:${lastSeg.dutch.length}:${lastSeg.english?.length ?? -1}`
@@ -957,11 +894,9 @@ export const TranscriptPane = memo(function TranscriptPane({
   const prevLenRef = useRef(segments.length);
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
+    if (!scrollRef.current) return;
     const delta = segments.length - prevLenRef.current;
     prevLenRef.current = segments.length;
-
     if (stickToBottomRef.current) {
       scrollToBottomNow();
     } else if (delta > 0) {
@@ -975,12 +910,6 @@ export const TranscriptPane = memo(function TranscriptPane({
     stickToBottomRef.current = true;
     setAtBottom(true);
     setUnreadCount(0);
-
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distance > 2500) {
-      el.scrollTop = el.scrollHeight;
-      return;
-    }
     jumpingRef.current = true;
     if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
@@ -994,17 +923,14 @@ export const TranscriptPane = memo(function TranscriptPane({
 
   const isVirtualized = preparedRows.length > VIRTUAL_THRESHOLD;
 
-  // Record requested jump target (e.g. clicking a global search hit in HistoryDrawer).
   useEffect(() => {
     if (!highlightSegmentId) return;
     pendingJumpIdRef.current = highlightSegmentId;
     setSpeakerFilter(null);
-    setStarredOnly(false);
+    setFlaggedOnly(false);
     setSearchQuery("");
   }, [highlightSegmentId, highlightTick]);
 
-  // Execute scroll + pulse highlight once the target segment exists in preparedRows
-  // (works seamlessly both with and without virtualization!).
   useEffect(() => {
     const targetId = pendingJumpIdRef.current;
     if (!targetId) return;
@@ -1019,44 +945,31 @@ export const TranscriptPane = memo(function TranscriptPane({
     pulseTimerRef.current = window.setTimeout(() => {
       pulseTimerRef.current = null;
       setPulsingSegmentId((cur) => (cur === targetId ? null : cur));
-    }, 2600);
+    }, 2400);
 
-    const scrollToNode = (smooth: boolean) => {
+    const scrollToNode = () => {
       const container = scrollRef.current;
       if (!container) return;
-      const escaped =
+      const esc =
         typeof CSS !== "undefined" && CSS.escape
           ? CSS.escape(targetId)
           : targetId.replace(/"/g, '\\"');
-      const node = container.querySelector(
-        `[data-segment-id="${escaped}"]`,
-      ) as HTMLElement | null;
-      if (node) {
-        node.scrollIntoView({
-          block: "center",
-          behavior: smooth ? "smooth" : "auto",
-        });
-      }
+      const node = container.querySelector(`[data-segment-id="${esc}"]`) as HTMLElement | null;
+      if (node) node.scrollIntoView({ block: "center", behavior: "smooth" });
     };
 
     if (isVirtualized) {
-      const heights = rowHeightsRef.current;
       let offset = 0;
       for (let i = 0; i < idx; i++) {
-        offset += heights.get(preparedRows[i].seg.id) ?? EST_ROW_HEIGHT;
+        offset += rowHeightsRef.current.get(preparedRows[i].seg.id) ?? EST_ROW_HEIGHT;
       }
       const viewH = scrollRef.current?.clientHeight || 700;
       const targetTop = Math.max(0, Math.round(offset - viewH / 3));
-      if (scrollRef.current) {
-        scrollRef.current.scrollTop = targetTop;
-      }
+      if (scrollRef.current) scrollRef.current.scrollTop = targetTop;
       setScrollWindow({ top: targetTop, height: viewH });
-      // Wait for virtual slice mount, then fine-center exact DOM element.
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => scrollToNode(true));
-      });
+      window.requestAnimationFrame(() => window.requestAnimationFrame(scrollToNode));
     } else {
-      window.requestAnimationFrame(() => scrollToNode(true));
+      window.requestAnimationFrame(scrollToNode);
     }
   }, [preparedRows, highlightSegmentId, highlightTick, isVirtualized]);
 
@@ -1064,7 +977,6 @@ export const TranscriptPane = memo(function TranscriptPane({
     const el = scrollRef.current;
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 52;
-
     if (jumpingRef.current) {
       if (nearBottom) {
         jumpingRef.current = false;
@@ -1073,13 +985,11 @@ export const TranscriptPane = memo(function TranscriptPane({
     } else if (nearBottom !== stickToBottomRef.current) {
       stickToBottomRef.current = nearBottom;
       setAtBottom(nearBottom);
-      if (nearBottom) {
-        setUnreadCount(0);
-      } else if (isVirtualized) {
+      if (nearBottom) setUnreadCount(0);
+      else if (isVirtualized) {
         setScrollWindow({ top: el.scrollTop, height: el.clientHeight || 700 });
       }
     }
-
     if (isVirtualized && !scrollRafRef.current) {
       scrollRafRef.current = window.requestAnimationFrame(() => {
         scrollRafRef.current = 0;
@@ -1096,36 +1006,23 @@ export const TranscriptPane = memo(function TranscriptPane({
     }
   }, [isVirtualized]);
 
-  // Compute virtualized slice `[startIdx, endIdx]` + spacer heights when meeting > 150 segments.
   const virtualSlice = useMemo(() => {
     const n = preparedRows.length;
     if (n <= VIRTUAL_THRESHOLD) {
       return { startIdx: 0, endIdx: n, topPad: 0, bottomPad: 0 };
     }
-
-    // Build prefix sums of cached (or estimated) row heights.
     const heights = rowHeightsRef.current;
     const offsets = new Float64Array(n + 1);
     for (let i = 0; i < n; i++) {
       offsets[i + 1] = offsets[i] + (heights.get(preparedRows[i].seg.id) ?? EST_ROW_HEIGHT);
     }
     const totalH = offsets[n];
-
-    // While stuck to bottom during a live meeting, always keep the tail window pinned cleanly.
     if (atBottom) {
       const startIdx = Math.max(0, n - 70);
-      return {
-        startIdx,
-        endIdx: n,
-        topPad: Math.round(offsets[startIdx]),
-        bottomPad: 0,
-      };
+      return { startIdx, endIdx: n, topPad: Math.round(offsets[startIdx]), bottomPad: 0 };
     }
-
-    // Binary search for first visible row near scrollWindow.top.
     const viewTop = Math.max(0, scrollWindow.top);
     const viewBottom = viewTop + scrollWindow.height;
-
     let lo = 0;
     let hi = n;
     while (lo < hi) {
@@ -1134,7 +1031,6 @@ export const TranscriptPane = memo(function TranscriptPane({
       else hi = mid;
     }
     const startIdx = Math.max(0, lo - OVERSCAN);
-
     lo = startIdx;
     hi = n;
     while (lo < hi) {
@@ -1143,7 +1039,6 @@ export const TranscriptPane = memo(function TranscriptPane({
       else hi = mid;
     }
     const endIdx = Math.min(n, lo + OVERSCAN);
-
     return {
       startIdx,
       endIdx,
@@ -1157,102 +1052,61 @@ export const TranscriptPane = memo(function TranscriptPane({
 
   const openSpeakerPopover = useCallback(
     (seg: Segment, rect: DOMRect, groupedWithPrev: boolean) => {
-      const allSegs = segmentsRef.current;
-      const idx = allSegs.findIndex((s) => s.id === seg.id);
-      const sameGroup = (a: Segment, b: Segment) => {
-        if (a.channel !== b.channel) return false;
-        if (a.speaker_cluster_id && b.speaker_cluster_id) {
-          return a.speaker_cluster_id === b.speaker_cluster_id;
-        }
-        return a.speaker === b.speaker && a.is_self === b.is_self;
-      };
-
+      const all = segmentsRef.current;
+      const idx = all.findIndex((s) => s.id === seg.id);
       let fromHereCount = 1;
-      let fromHereAllCount = 1;
       let clusterCount = 1;
       if (idx >= 0) {
         fromHereCount = 0;
-        for (let i = idx; i < allSegs.length; i++) {
-          const s = allSegs[i];
+        for (let i = idx; i < all.length; i++) {
+          const s = all[i];
           if (!s.is_final) continue;
-          if (s.id === seg.id || sameGroup(seg, s)) fromHereCount += 1;
+          const same =
+            s.channel === seg.channel &&
+            (seg.speaker_cluster_id
+              ? s.speaker_cluster_id === seg.speaker_cluster_id
+              : s.speaker === seg.speaker);
+          if (s.id === seg.id || same) fromHereCount += 1;
           else break;
         }
         if (fromHereCount === 0) fromHereCount = 1;
-        if (seg.speaker_cluster_id) {
-          fromHereAllCount = allSegs
-            .slice(idx)
-            .filter(
-              (s) => s.speaker_cluster_id === seg.speaker_cluster_id,
-            ).length;
-          clusterCount = allSegs.filter(
-            (s) => s.speaker_cluster_id === seg.speaker_cluster_id,
-          ).length;
-        } else {
-          fromHereAllCount = fromHereCount;
-          clusterCount = fromHereCount;
-        }
+        clusterCount = seg.speaker_cluster_id
+          ? all.filter((s) => s.speaker_cluster_id === seg.speaker_cluster_id).length
+          : fromHereCount;
       }
-
-      const maxLeft = Math.max(12, window.innerWidth - 325);
-      const maxTop = Math.max(60, window.innerHeight - 400);
       setPopover({
         seg,
-        top: Math.min(rect.bottom + 6, maxTop),
-        left: Math.min(rect.left, maxLeft),
+        top: Math.max(54, Math.min(window.innerHeight - 300, rect.bottom + 6)),
+        left: Math.max(12, Math.min(window.innerWidth - 296, rect.left)),
         fromHereCount,
-        fromHereAllCount,
         clusterCount,
         isMidTurn: groupedWithPrev,
       });
-
-      const isAnon =
-        !seg.speaker_profile_id && /^Speaker \d+$/i.test(seg.speaker ?? "");
-      // When splitting mid-turn, clear name so user can immediately type the new speaker!
+      const isAnon = !seg.speaker_profile_id && /^Speaker \d+$/i.test(seg.speaker ?? "");
       setPopName(groupedWithPrev || isAnon ? "" : seg.speaker || "");
-      setPopScope(
-        groupedWithPrev
-          ? fromHereCount > 1
-            ? "from_here"
-            : "single"
-          : seg.speaker_cluster_id
-            ? "cluster"
-            : "single",
-      );
-      setPopRemember(true);
-      setPopIsSelf(groupedWithPrev ? false : !!seg.is_self);
+      setPopScope(groupedWithPrev ? "single" : seg.speaker_cluster_id ? "cluster" : "single");
+      setPopAdvanced(false);
     },
     [],
   );
 
-  const submitSpeaker = async (
-    targetProfileId?: string,
-    overrideName?: string,
-  ) => {
+  const submitSpeaker = async (targetProfileId?: string, overrideName?: string) => {
     if (!popover || popSaving) return;
     const nameToUse = (overrideName ?? popName).trim();
     if (!targetProfileId && !nameToUse) return;
     setPopSaving(true);
     try {
-      const res = await api.assignSegmentSpeaker({
+      await api.assignSegmentSpeaker({
         meetingId,
         segmentId: popover.seg.id,
         targetProfileId,
         newName: targetProfileId ? undefined : nameToUse,
-        isSelf: targetProfileId ? undefined : popIsSelf,
         applyToCluster: popScope === "cluster",
         scope: popScope,
-        remember: popRemember,
+        remember: true,
       });
       setPopover(null);
       onSpeakerAssigned?.();
-      if (res.learned_samples > 0) {
-        showToast(
-          `✓ Assigned "${res.name}" to ${res.updated_count} line(s) & learned voiceprint (${res.learned_samples} samples)`,
-        );
-      } else {
-        showToast(`✓ Assigned "${res.name}" to ${res.updated_count} line(s)`);
-      }
     } catch (err) {
       onError?.(`speaker label: ${err}`);
     } finally {
@@ -1260,185 +1114,34 @@ export const TranscriptPane = memo(function TranscriptPane({
     }
   };
 
-  const doCopy = async (kind: CopyKind) => {
-    const filteredSegs = preparedRows.map((r) => r.seg);
-    const text =
-      kind === "nl"
-        ? buildSourceTranscript(filteredSegs)
-        : buildTargetTranscript(filteredSegs);
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(kind);
-      window.setTimeout(() => setCopied((c) => (c === kind ? null : c)), 1500);
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const handleStartEdit = useCallback((segmentId: string) => {
-    setEditingSegmentId(segmentId);
-  }, []);
-
-  const handleCancelEdit = useCallback(() => {
-    setEditingSegmentId(null);
-  }, []);
-
-  const handleSavedEdit = useCallback(
-    (updated: Segment, addedKeyword?: string) => {
-      setEditingSegmentId(null);
-      onSegmentEdited?.(updated, addedKeyword);
-      if (addedKeyword) {
-        showToast(`✓ Saved & added "${addedKeyword}" to vocabulary`);
-      } else {
-        showToast("✓ Segment updated");
-      }
-    },
-    [onSegmentEdited, showToast],
-  );
-
-  const doReidentify = async () => {
+  const handleReidentify = async () => {
     if (!onReidentifySpeakers || reidentifying || !hasFinal) return;
     setReidentifying(true);
     try {
-      const count = await onReidentifySpeakers();
-      if (count > 0) {
-        showToast(
-          `✓ Re-identified speakers — updated ${count} segment${count === 1 ? "" : "s"}`,
-        );
-      } else {
-        showToast("✓ Speakers checked — all segments already up to date");
-      }
+      await onReidentifySpeakers();
     } catch (err) {
-      onError?.(`re-identify speakers: ${err}`);
+      onError?.(`re-identify: ${err}`);
     } finally {
       setReidentifying(false);
     }
   };
 
-  const doDownload = async (kind: DownloadKind) => {
-    if (downloading) return;
-    setDownloading(kind);
-    try {
-      const path =
-        kind === "raw"
-          ? await api.exportRawTranscriptFile(meetingId)
-          : kind === "cleaned"
-            ? await api.exportCleanedTranslatedTranscriptFile(meetingId)
-            : await api.exportMeetingJson(meetingId);
-      const display = path.replace(/^\/Users\/[^/]+/, "~");
-      showToast(`✓ Saved to ${display}`);
-    } catch (err) {
-      onError?.(`download ${kind}: ${err}`);
-    } finally {
-      setDownloading(null);
-    }
-  };
-
   const isWaking =
     running && (serverState === "waking" || serverState === "downloading");
-  const modelDisplay = shortModelLabel(activeModel);
-  const renderedRows = preparedRows.slice(
-    virtualSlice.startIdx,
-    virtualSlice.endIdx,
-  );
+  const renderedRows = preparedRows.slice(virtualSlice.startIdx, virtualSlice.endIdx);
 
   return (
-    <section className="pane transcript-pane">
-      <header className="pane-header">
-        <div className="pane-header-left">
-          <h2>Transcript</h2>
-          <span className="pane-count">{preparedRows.length}</span>
-        </div>
-        <div className="pane-sub-row">
-          <button
-            className={`ghost${searchOpen ? " active" : ""}`}
-            onClick={() => {
-              setSearchOpen((v) => !v);
-              if (!searchOpen) {
-                window.setTimeout(() => searchInputRef.current?.focus(), 20);
-              } else {
-                setSearchQuery("");
-              }
-            }}
-            title="Search transcript (⌘F)"
-          >
-            ⌕
-          </button>
-          {serverConfigured && hasFinal && onReidentifySpeakers && (
-            <button
-              className={`ghost reid-btn${reidentifying ? " busy" : ""}`}
-              onClick={doReidentify}
-              disabled={reidentifying}
-              title="Re-identify speakers using your latest saved voiceprints (CPU-only, 0 MiB VRAM)"
-            >
-              {reidentifying ? (
-                <>
-                  <span className="btn-spinner" /> Re-ID…
-                </>
-              ) : (
-                "🔄 Re-ID"
-              )}
-            </button>
-          )}
-          <button
-            className="ghost"
-            onClick={() => doCopy("nl")}
-            disabled={!hasFinal}
-            title="Copy source-language transcript"
-          >
-            {copied === "nl" ? "✓" : `Copy ${sourceLabel}`}
-          </button>
-          {showEnglish && (
-            <button
-              className="ghost"
-              onClick={() => doCopy("en")}
-              disabled={!hasFinal}
-              title="Copy translated transcript"
-            >
-              {copied === "en" ? "✓" : `Copy ${targetLabel}`}
-            </button>
-          )}
-          <button
-            className="ghost"
-            onClick={() => doDownload("raw")}
-            disabled={!hasFinal || downloading !== null}
-            title="Download timestamped raw transcript (.txt) to ~/Downloads"
-          >
-            {downloading === "raw" ? "…" : "↓ Raw"}
-          </button>
-          <button
-            className="ghost"
-            onClick={() => doDownload("cleaned")}
-            disabled={!hasFinal || downloading !== null}
-            title="LLM cleans & translates transcript (.txt) to ~/Downloads"
-          >
-            {downloading === "cleaned" ? "Cleaning…" : "↓ Cleaned"}
-          </button>
-          <button
-            className="ghost"
-            onClick={() => doDownload("json")}
-            disabled={!hasFinal || downloading !== null}
-            title="Export full meeting backup (.json) to ~/Downloads"
-          >
-            {downloading === "json" ? "…" : "↓ JSON"}
-          </button>
-          {onCollapse && (
-            <button className="ghost" onClick={onCollapse} title="Collapse pane">
-              ◀
-            </button>
-          )}
-        </div>
-      </header>
-
-      {(searchOpen || meetingSpeakers.length > 1 || bookmarkedCount > 0 || starredOnly) && (
-        <div className="transcript-toolbar">
-          {searchOpen && (
-            <div className="search-box">
+    <section className="transcript-surface">
+      {/* Ultra-lean single toolbar: Search · Source toggle · Re-ID */}
+      <div className="tr-toolbar">
+        <div className="tr-toolbar-left">
+          {searchOpen ? (
+            <div className="tr-search-input-wrap">
+              <SearchIcon size={12} />
               <input
                 ref={searchInputRef}
                 type="text"
-                placeholder="Filter transcript text or speaker…"
+                placeholder="Filter transcript…"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -1448,104 +1151,119 @@ export const TranscriptPane = memo(function TranscriptPane({
                   }
                 }}
               />
-              {searchQuery && (
-                <button
-                  className="ghost"
-                  onClick={() => setSearchQuery("")}
-                  title="Clear search"
-                >
-                  ✕
-                </button>
-              )}
-            </div>
-          )}
-          {(meetingSpeakers.length > 1 || bookmarkedCount > 0 || starredOnly) && (
-            <div className="speaker-filter-bar">
               <button
-                className={`filter-chip${speakerFilter === null && !starredOnly ? " active" : ""}`}
+                type="button"
+                className="icon-ghost"
                 onClick={() => {
-                  setSpeakerFilter(null);
-                  setStarredOnly(false);
+                  setSearchQuery("");
+                  setSearchOpen(false);
                 }}
+                aria-label="Close search"
               >
-                All
+                <CloseIcon size={11} />
               </button>
-              {(bookmarkedCount > 0 || starredOnly) && (
-                <button
-                  className={`filter-chip star-chip${starredOnly ? " active" : ""}`}
-                  onClick={() => setStarredOnly((v) => !v)}
-                  title="Show only bookmarked moments (⌘B to bookmark)"
-                >
-                  <span className="star-glyph">★</span>
-                  <span>Starred</span>
-                  <span className="chip-count">{bookmarkedCount}</span>
-                </button>
-              )}
-              {meetingSpeakers.length > 1 &&
-                meetingSpeakers.map((sp) => (
-                  <button
-                    key={sp.name}
-                    className={`filter-chip${speakerFilter === sp.name ? " active" : ""}`}
-                    onClick={() =>
-                      setSpeakerFilter((cur) => (cur === sp.name ? null : sp.name))
-                    }
-                  >
-                    <span
-                      className="speaker-dot"
-                      style={{ background: sp.color }}
-                    />
-                    <span>{sp.name}</span>
-                    <span className="chip-count">{sp.count}</span>
-                  </button>
-                ))}
             </div>
+          ) : (
+            <button
+              type="button"
+              className="tr-tool-btn"
+              onClick={() => {
+                setSearchOpen(true);
+                window.setTimeout(() => searchInputRef.current?.focus(), 15);
+              }}
+              title="Search transcript (⌘F)"
+            >
+              <SearchIcon size={12} />
+              <span>Filter</span>
+            </button>
           )}
+        </div>
+
+        <div className="tr-toolbar-right">
+          {showEnglish && (
+            <button
+              type="button"
+              className={`tr-tool-btn${showSource ? " active" : ""}`}
+              onClick={() => setShowSource((v) => !v)}
+              title="Toggle original source line"
+            >
+              <span>{showSource ? `${targetLabel} + ${sourceLabel}` : targetLabel}</span>
+            </button>
+          )}
+          {serverConfigured && hasFinal && onReidentifySpeakers && (
+            <button
+              type="button"
+              className="tr-tool-btn"
+              disabled={reidentifying}
+              onClick={handleReidentify}
+              title="Re-match voices against saved profiles"
+            >
+              <RefreshIcon size={11} className={reidentifying ? "spin" : undefined} />
+              <span>{reidentifying ? "Matching…" : "Re-ID"}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {(meetingSpeakers.length > 1 || flaggedCount > 0 || flaggedOnly) && (
+        <div className="tr-filter-strip">
+          <button
+            type="button"
+            className={`sb-chip${speakerFilter === null && !flaggedOnly ? " active" : ""}`}
+            onClick={() => {
+              setSpeakerFilter(null);
+              setFlaggedOnly(false);
+            }}
+          >
+            All
+          </button>
+          {(flaggedCount > 0 || flaggedOnly) && (
+            <button
+              type="button"
+              className={`sb-chip${flaggedOnly ? " active" : ""}`}
+              onClick={() => setFlaggedOnly((v) => !v)}
+            >
+              <FlagIcon size={10} />
+              <span>{flaggedCount}</span>
+            </button>
+          )}
+          {meetingSpeakers.slice(0, 8).map((sp) => (
+            <button
+              key={sp.name}
+              type="button"
+              className={`sb-chip${speakerFilter === sp.name ? " active" : ""}`}
+              onClick={() =>
+                setSpeakerFilter((cur) => (cur === sp.name ? null : sp.name))
+              }
+            >
+              <span className="spk-dot" style={{ background: sp.color }} />
+              <span>{sp.name}</span>
+            </button>
+          ))}
         </div>
       )}
 
       {isWaking && (
-        <div className="wake-banner">
-          <span className="wake-spinner" />
-          <div className="wake-banner-text">
-            <strong>
-              {serverState === "downloading"
-                ? `Downloading ${modelDisplay} on private server…`
-                : `Waking private GPU & loading ${modelDisplay}…`}
-            </strong>
-            <span>
-              {serverStatusDetail ||
-                (serverState === "downloading"
-                  ? "One-time weight download — cached for instant future starts."
-                  : "Cold-starting from 0 MiB idle VRAM (~2–4 seconds).")}
-            </span>
-          </div>
+        <div className="tr-wake-pill">
+          <span className="mini-spinner" />
+          <span>
+            {serverStatusDetail ||
+              `Preparing ${shortModelLabel(activeModel)} transcription…`}
+          </span>
         </div>
       )}
 
-      {toast && <div className="pane-toast">{toast}</div>}
-
-      <div className="transcript-scroll-wrap">
-        <div className="pane-body scroll" ref={scrollRef} onScroll={onScroll}>
+      <div className="tr-scroll-wrap">
+        <div className="tr-scroll scroll" ref={scrollRef} onScroll={onScroll}>
           {preparedRows.length === 0 && !hasLivePending && (
-            <div className="empty-state">
-              <div className="empty-title">
-                {segments.length === 0
-                  ? running
-                    ? isWaking
-                      ? `Loading ${modelDisplay}…`
-                      : "Listening for speech…"
-                    : "Ready to transcribe"
-                  : "No matching segments"}
-              </div>
-              <p className="muted">
-                {segments.length === 0
-                  ? running
-                    ? isWaking
-                      ? "Audio capture is active — live captions will appear as soon as the model finishes loading."
-                      : "Your private GPU server will transcribe, identify speakers, and translate live."
-                    : "Press Start (⌘⇧R) to begin live private transcription and translation."
-                  : "Try clearing the search query or speaker filter."}
-              </p>
+            <div className="tr-empty">
+              {segments.length === 0
+                ? running
+                  ? isWaking
+                    ? "Waking transcription engine…"
+                    : "Listening for speech…"
+                  : "No transcript recorded."
+                : "No matching lines."}
             </div>
           )}
 
@@ -1553,24 +1271,38 @@ export const TranscriptPane = memo(function TranscriptPane({
             <div style={{ height: virtualSlice.topPad }} aria-hidden="true" />
           )}
 
-          {renderedRows.map(({ seg, groupedWithPrev, timeLabel }) => (
+          {renderedRows.map(({ seg, groupedWithPrev, timeLabel, attachedSlides }) => (
             <SegmentRow
               key={seg.id}
               seg={seg}
               meetingId={meetingId}
               groupedWithPrev={groupedWithPrev}
               timeLabel={timeLabel}
+              attachedSlides={attachedSlides}
+              idiomNotes={idiomBySegId.get(seg.id) ?? EMPTY_IDIOMS}
               showEnglish={showEnglish}
+              showSource={showSource}
               sourceLabel={sourceLabel}
               targetLabel={targetLabel}
               searchQuery={deferredQuery}
               isEditing={editingSegmentId === seg.id}
               highlighted={pulsingSegmentId === seg.id}
+              hasAudio={hasAudio}
+              isPlaying={
+                playingOffsetMs !== null &&
+                typeof seg.offset_ms === "number" &&
+                Math.abs(playingOffsetMs - seg.offset_ms) < 500
+              }
+              onPlayAudioAt={onPlayAudioAt}
               onClickSpeaker={openSpeakerPopover}
               onToggleBookmark={onToggleBookmark}
-              onStartEdit={handleStartEdit}
-              onCancelEdit={handleCancelEdit}
-              onSavedEdit={handleSavedEdit}
+              onStartEdit={setEditingSegmentId}
+              onCancelEdit={() => setEditingSegmentId(null)}
+              onSavedEdit={(updated, kw) => {
+                setEditingSegmentId(null);
+                onSegmentEdited?.(updated, kw);
+              }}
+              onOpenSlide={onOpenSlide}
               onError={onError}
               onMeasureHeight={isVirtualized ? measureRowHeight : undefined}
             />
@@ -1582,32 +1314,30 @@ export const TranscriptPane = memo(function TranscriptPane({
 
           <LivePendingSection
             running={running}
-            hidden={!!speakerFilter || starredOnly || !!deferredQuery}
+            hidden={!!speakerFilter || flaggedOnly || !!deferredQuery}
             onActivity={scrollToBottomNow}
             onHasPendingChange={setHasLivePending}
           />
         </div>
 
         {!atBottom && (
-          <button className="jump-live-btn" onClick={jumpToBottom}>
-            ↓ Jump to live{unreadCount > 0 ? ` · ${unreadCount} new` : ""}
+          <button type="button" className="jump-live-btn" onClick={jumpToBottom}>
+            <ArrowDownIcon size={12} />
+            <span>Jump to live{unreadCount > 0 ? ` · ${unreadCount}` : ""}</span>
           </button>
         )}
       </div>
 
+      {/* Plain-English 2-choice speaker popover (with quiet Advanced split) */}
       {popover && (
-        <div
-          className="popover-backdrop"
-          onClick={() => setPopover(null)}
-        >
+        <div className="popover-backdrop subtle" onClick={() => setPopover(null)}>
           <div
-            className="speaker-popover"
+            className="speaker-popover-v2"
             style={{ top: popover.top, left: popover.left }}
+            role="dialog"
+            aria-label="Identify speaker"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="popover-title">
-              {popover.isMidTurn ? "Split & Identify Speaker Here" : "Identify Speaker"}
-            </div>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1617,123 +1347,77 @@ export const TranscriptPane = memo(function TranscriptPane({
               <input
                 type="text"
                 autoFocus
-                placeholder="Type speaker name (e.g. David)…"
+                placeholder="Speaker name…"
                 value={popName}
                 onChange={(e) => setPopName(e.target.value)}
                 disabled={popSaving}
               />
 
               {knownSpeakers.length > 0 && (
-                <div className="known-speakers-list">
-                  <div className="popover-sub">Or pick a remembered voice:</div>
-                  <div className="known-chips">
-                    {knownSpeakers.map((ks) => (
-                      <button
-                        key={ks.id}
-                        type="button"
-                        className="known-chip"
-                        disabled={popSaving}
-                        onClick={() => submitSpeaker(ks.id, ks.name)}
-                      >
-                        <span
-                          className="speaker-dot"
-                          style={{ background: ks.color }}
-                        />
-                        <span>{ks.name}</span>
-                        {ks.is_self && <span className="pill-tiny">You</span>}
-                      </button>
-                    ))}
-                  </div>
+                <div className="spk-quick-chips">
+                  {knownSpeakers.slice(0, 5).map((ks) => (
+                    <button
+                      key={ks.id}
+                      type="button"
+                      className="sb-chip"
+                      disabled={popSaving}
+                      onClick={() => submitSpeaker(ks.id, ks.name)}
+                    >
+                      <span className="spk-dot" style={{ background: ks.color }} />
+                      <span>{ks.name}</span>
+                    </button>
+                  ))}
                 </div>
               )}
 
-              <div className="popover-scope">
-                <div className="popover-sub">Apply to:</div>
-                {popover.fromHereCount > 1 && (
-                  <label className={`scope-option${popScope === "from_here" ? " active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="spk-scope"
-                      checked={popScope === "from_here"}
-                      onChange={() => setPopScope("from_here")}
-                    />
-                    <span>
-                      Split from here in this turn{" "}
-                      <span className="muted">({popover.fromHereCount} lines)</span>
-                    </span>
-                  </label>
-                )}
-                {popover.seg.speaker_cluster_id &&
-                  popover.fromHereAllCount > popover.fromHereCount && (
-                    <label
-                      className={`scope-option${popScope === "from_here_all" ? " active" : ""}`}
-                    >
-                      <input
-                        type="radio"
-                        name="spk-scope"
-                        checked={popScope === "from_here_all"}
-                        onChange={() => setPopScope("from_here_all")}
-                      />
-                      <span>
-                        From here onward for this voice{" "}
-                        <span className="muted">({popover.fromHereAllCount} lines)</span>
-                      </span>
-                    </label>
-                  )}
-                <label className={`scope-option${popScope === "single" ? " active" : ""}`}>
-                  <input
-                    type="radio"
-                    name="spk-scope"
-                    checked={popScope === "single"}
-                    onChange={() => setPopScope("single")}
-                  />
-                  <span>Only this line</span>
-                </label>
-                {popover.seg.speaker_cluster_id && popover.clusterCount > 1 && (
-                  <label className={`scope-option${popScope === "cluster" ? " active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="spk-scope"
-                      checked={popScope === "cluster"}
-                      onChange={() => setPopScope("cluster")}
-                    />
-                    <span>
-                      All &ldquo;{popover.seg.speaker || "Speaker"}&rdquo; in meeting{" "}
-                      <span className="muted">({popover.clusterCount} lines)</span>
-                    </span>
-                  </label>
-                )}
+              <div className="spk-seg-toggle" role="radiogroup">
+                <button
+                  type="button"
+                  className={popScope === "single" ? "active" : ""}
+                  onClick={() => setPopScope("single")}
+                >
+                  Just this turn
+                </button>
+                <button
+                  type="button"
+                  className={popScope === "cluster" ? "active" : ""}
+                  onClick={() => setPopScope("cluster")}
+                >
+                  All ({popover.clusterCount})
+                </button>
               </div>
 
-              <div className="popover-checks">
-                <label className="inline-check">
-                  <input
-                    type="checkbox"
-                    checked={popRemember}
-                    onChange={(e) => setPopRemember(e.target.checked)}
-                  />
-                  <span>Remember voiceprint for future meetings</span>
-                </label>
-                <label className="inline-check">
-                  <input
-                    type="checkbox"
-                    checked={popIsSelf}
-                    onChange={(e) => setPopIsSelf(e.target.checked)}
-                  />
-                  <span>This is me (You)</span>
-                </label>
-              </div>
+              {popover.fromHereCount > 1 && (
+                <button
+                  type="button"
+                  className="spk-adv-link"
+                  onClick={() => setPopAdvanced((v) => !v)}
+                >
+                  {popAdvanced ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
+                  <span>Advanced: split from here</span>
+                </button>
+              )}
 
-              <div className="popover-actions">
-                <button type="button" onClick={() => setPopover(null)}>
+              {popAdvanced && popover.fromHereCount > 1 && (
+                <button
+                  type="button"
+                  className={`spk-split-btn${popScope === "from_here" ? " active" : ""}`}
+                  onClick={() => setPopScope("from_here")}
+                >
+                  Split turn here onward ({popover.fromHereCount} lines)
+                </button>
+              )}
+
+              <div className="spk-pop-actions">
+                <button type="button" className="btn-ghost-xs" onClick={() => setPopover(null)}>
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="primary"
+                  className="btn-accent-xs"
                   disabled={popSaving || !popName.trim()}
                 >
-                  {popSaving ? "Learning…" : "Save & Learn"}
+                  {popSaving ? "Saving…" : "Save"}
                 </button>
               </div>
             </form>

@@ -17,6 +17,11 @@ export interface Segment {
   stt_ms?: number | null;
   is_final: boolean;
   bookmarked?: boolean;
+  // v2.0 additive fields
+  user_edited?: boolean;
+  manual_speaker_lock?: boolean;
+  offset_ms?: number | null;
+  revision?: "draft" | "polished" | null;
 }
 
 export interface ChatMessage {
@@ -39,6 +44,34 @@ export type SummaryTemplateId =
   | "technical"
   | "followup_email";
 
+export interface SummaryRecord {
+  template: string;
+  summary: string;
+  updated_at: string;
+}
+
+export interface MeetingBeat {
+  id: string;
+  meeting_id: string;
+  title: string;
+  summary: string;
+  start_ms: number;
+  cited_segment_ids: string[];
+}
+
+export interface MeetingSlide {
+  id: string;
+  meeting_id: string;
+  offset_ms: number;
+  captured_at: string;
+  app_bundle: string;
+  window_title: string;
+  text: string;
+  terms: string[];
+  thumb_path: string;
+  thumb_url: string;
+}
+
 export interface Meeting {
   id: string;
   title: string;
@@ -52,8 +85,149 @@ export interface Meeting {
   chat: ChatMessage[];
   notes?: string;
   tags?: string[];
-  speaker_names?: Record<string, string>;
   cost?: MeetingCost;
+  // v2.0 additive fields
+  no_mcp?: boolean;
+  has_audio?: boolean;
+  audio_duration_ms?: number | null;
+  polish_state?: string | null;
+  beats?: MeetingBeat[];
+  calendar_event_id?: string | null;
+  attendees?: string[];
+  summaries_by_template?: Record<string, SummaryRecord>;
+}
+
+export interface IdiomNote {
+  term: string;
+  explanation: string;
+  seg_id: string | null;
+  seg_alias: string;
+}
+
+export interface LivePulse {
+  meeting_id: string;
+  now_topic: string;
+  rolling_2m_digest: string;
+  open_question_for_me: string | null;
+  idiom_notes: IdiomNote[];
+  cited_segment_ids: string[];
+  updated_at: string;
+  source: "server" | "local" | "fallback" | string;
+}
+
+export type LiveRescueMode = "catch_up" | "explain_last" | "draft_reply" | "ask";
+
+export interface LiveRescueResult {
+  mode: LiveRescueMode | string;
+  answer: string;
+  cited_segment_ids: string[];
+  source_segment_id: string | null;
+  source: "server" | "local" | "cloud" | string;
+  latency_ms: number;
+}
+
+export interface PolishStatus {
+  meeting_id: string | null;
+  state:
+    | "idle"
+    | "queued"
+    | "running"
+    | "preempted"
+    | "completed"
+    | "deferred"
+    | "error"
+    | string;
+  engine?: string | null;
+  detail?: string | null;
+  progress_pct?: number | null;
+  reason?: string | null;
+  queued_count: number;
+}
+
+export interface PolishAppliedPayload {
+  meeting_id: string;
+  clusters: UnknownSpeakerCluster[];
+  beats: MeetingBeat[];
+}
+
+export interface UnknownSpeakerCluster {
+  cluster_id: string;
+  suggested_name?: string | null;
+  segment_count: number;
+  total_ms: number;
+  sample_segment_ids: string[];
+  sample_text: string;
+  speaker_confidence?: number | null;
+}
+
+export interface DossierRecentMeeting {
+  meeting_id: string;
+  title: string;
+  started_at: string;
+  snippet: string;
+}
+
+export interface SpeakerDossier {
+  profile_id?: string | null;
+  name: string;
+  meeting_count: number;
+  last_seen_at?: string | null;
+  recent_meetings: DossierRecentMeeting[];
+  open_items: string[];
+}
+
+export interface MeetingAudioInfo {
+  exists: boolean;
+  path?: string | null;
+  url?: string | null;
+  duration_ms?: number | null;
+  size_bytes: number;
+  retention: ArchiveRetention | string;
+}
+
+export type ComputeMode = "auto" | "server" | "local";
+export type ArchiveRetention = "off" | "after_polish" | "7d" | "30d" | "forever";
+
+export interface SystemComputeStatus {
+  compute_mode: ComputeMode | string;
+  ac_power: boolean;
+  available_ram_mb: number;
+  thermal_state: string;
+  local_llm_detected: boolean;
+  local_llm_bin: string;
+  server_reachable: boolean;
+  active_route: string;
+}
+
+export interface ArchiveStats {
+  total_bytes: number;
+  file_count: number;
+  retention: ArchiveRetention | string;
+}
+
+export interface McpClientConfig {
+  url: string;
+  token: string;
+  port: number;
+  running: boolean;
+  claude_json: string;
+  cursor_json: string;
+}
+
+export interface UpcomingMeeting {
+  id: string;
+  title: string;
+  starts_at: string;
+  ends_at: string;
+  attendees: string[];
+  meeting_url?: string | null;
+  notes_hint?: string | null;
+}
+
+export interface CalendarStatusResult {
+  status: string;
+  enabled: boolean;
+  upcoming?: UpcomingMeeting[];
 }
 
 export interface SttModelInfo {
@@ -112,6 +286,20 @@ export interface SettingsView {
   allowed_languages: string[];
   silence_alert_mins: number;
   call_detect_enabled: boolean;
+  // v2.0 additive fields
+  compute_mode?: ComputeMode;
+  m5_ac_synthesis_enabled?: boolean;
+  local_llm_path?: string;
+  local_llm_model_path?: string;
+  archive_retention?: ArchiveRetention;
+  visual_ocr_enabled?: boolean;
+  audio_only_default?: boolean;
+  calendar_enabled?: boolean;
+  mcp_enabled?: boolean;
+  mcp_port?: number;
+  mcp_token_set?: boolean;
+  silence_auto_stop_mins?: number;
+  overlay_sharing_hidden?: boolean;
 }
 
 export interface GpuInfo {
@@ -221,6 +409,13 @@ export interface MeetingSummaryRow {
   tags?: string[];
   speakers: string[];
   has_bookmarks: boolean;
+  // v2.0 additive fields
+  duration_ms?: number | null;
+  has_audio?: boolean;
+  has_slides?: boolean;
+  no_mcp?: boolean;
+  polish_state?: string | null;
+  dominant_languages?: string[];
 }
 
 export interface MeetingSearchHit {
@@ -233,6 +428,10 @@ export interface MeetingSearchHit {
   matched_speaker: string | null;
   snippet: string;
   match_count: number;
+  // v2.0 additive fields
+  score?: number;
+  match_source?: "transcript" | "notes" | "summary" | "slide" | "semantic" | "title" | string;
+  offset_ms?: number | null;
 }
 
 export interface AutoTitleResult {
@@ -256,12 +455,45 @@ export interface SilenceAlertPayload {
   silent_secs: number;
 }
 
+export interface SilenceCountdownPayload {
+  silent_secs: number;
+  stopping_in_secs: number;
+  cancelled?: boolean;
+}
+
 export interface CallDetectedPayload {
   app_hint: string;
+  meeting_title?: string | null;
+  attendees?: string[] | null;
+}
+
+export interface CallPreBriefPayload {
+  meeting: UpcomingMeeting;
+  bullets: string[];
+  attendees_known: string[];
+}
+
+export interface HudRescueTogglePayload {
+  open: boolean;
+  initial_mode?: LiveRescueMode | string | null;
+}
+
+export interface HudOptionHeldPayload {
+  held: boolean;
+}
+
+export interface VisualStatePayload {
+  capturing: boolean;
+  reason: string;
+}
+
+export interface FlagFlashPayload {
+  segment_id?: string | null;
+  at: string;
 }
 
 export interface TrayActionPayload {
-  action: "start" | "stop" | "toggle_pause" | "toggle_overlay" | string;
+  action: "start" | "stop" | "toggle_pause" | "toggle_overlay" | "catch_up" | "flag" | string;
 }
 
 export type DgStatus = "connected" | "reconnecting" | "disconnected";

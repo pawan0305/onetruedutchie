@@ -1,7 +1,7 @@
 [package]
 name = "onetruedutchie"
-version = "1.0.0"
-description = "Private GPU real-time transcription, speaker fingerprinting, translation, and meeting assistant."
+version = "2.0.0"
+description = "Private hybrid Apple Silicon + GPU real-time transcription, speaker fingerprinting, translation, live rescue, and sovereign meeting intelligence."
 authors = ["pawan0305"]
 edition = "2021"
 
@@ -13,7 +13,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
+tauri = { version = "2", features = ["macos-private-api", "tray-icon", "protocol-asset"] }
+tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -21,7 +22,8 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 url = "2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 anyhow = "1"
 thiserror = "1"
 tracing = "0.1"

@@ -1,58 +1,71 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { langShort } from "../lib/lang";
 import { shortModelLabel } from "../lib/models";
 import type {
   DgStatus,
-  MeetingCost,
-  ServerHealth,
+  PolishStatus,
   SettingsView,
+  SttModelInfo,
 } from "../lib/types";
-import { AudioMeter } from "./AudioMeter";
+import {
+  CaptionsIcon,
+  CheckIcon,
+  DownloadIcon,
+  EyeOffIcon,
+  FlagIcon,
+  GlobeIcon,
+  HeadphonesIcon,
+  MicIcon,
+  MicOffIcon,
+  MoreIcon,
+  PauseIcon,
+  PlayIcon,
+  SearchIcon,
+  SettingsIcon,
+  SidebarIcon,
+  StopIcon,
+  UsersIcon,
+  WifiOffIcon,
+} from "./Icons";
 
 interface Props {
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
   meetingId: string | null;
   meetingTitle: string | null;
   meetingStartedAt: string | null;
-  hasTranscript: boolean;
-  autoTitling: boolean;
   running: boolean;
   starting: boolean;
   paused: boolean;
   micMuted: boolean;
+  audioOnly: boolean;
+  visualCapturing: boolean;
   settings: SettingsView | null;
   dgStatus: DgStatus;
   serverState: string;
   activeModel: string;
-  lastSttMs: number | null;
-  serverHealth: ServerHealth | null;
-  speakersCount: number;
-  cost: MeetingCost | null;
+  availableModels: SttModelInfo[];
+  polishStatus: PolishStatus | null;
+  isPeekingPast: boolean;
+  onBackToLive: () => void;
   onStart: () => void;
   onStop: () => void;
   onTogglePause: () => void;
   onToggleMicMute: () => void;
-  onOpenSettings: () => void;
-  onOpenSpeakers: () => void;
-  onOpenHistory: () => void;
+  onToggleAudioOnly: () => void;
+  onToggleVisualOcr: () => void;
+  onFlagMoment: () => void;
   onRenameMeeting: (title: string) => void;
-  onAutoTitle: () => void;
   onToggleTranslate: (enabled: boolean) => void;
   onToggleAudioMode: () => void;
   onCycleOverlay: () => void;
-  onChangeOverlayFontSize: (delta: number) => void;
-  onToggleOverlayLocked: () => void;
+  onSelectModel: (presetId: string) => void;
+  onOpenCommandPalette: () => void;
+  onOpenSpeakers: () => void;
+  onOpenSettings: () => void;
+  onExportMarkdown: () => void;
 }
 
-function estimateCost(c: MeetingCost): number {
-  const dg = (c.deepgram_audio_secs / 60) * 0.0043;
-  const an =
-    (c.anthropic_input_tokens / 1_000_000) * 1.0 +
-    (c.anthropic_output_tokens / 1_000_000) * 5.0 +
-    (c.anthropic_cache_read_tokens / 1_000_000) * 0.1;
-  return dg + an;
-}
-
-/** Isolated 1Hz elapsed clock so TopBar/App never re-render every second. */
 const ElapsedClock = memo(function ElapsedClock({
   startedAt,
   running,
@@ -86,103 +99,106 @@ const ElapsedClock = memo(function ElapsedClock({
   return <span className="elapsed-clock">{label}</span>;
 });
 
+/**
+ * Calm 5-control native macOS titlebar:
+ *   Left:  [Sidebar toggle] · [Title + quiet live/refining/offline dot]
+ *   Right: [Mic Mute] · [Start / End] · [⌘K] · [⋯ Overflow Popover]
+ */
 export const TopBar = memo(function TopBar({
+  sidebarOpen,
+  onToggleSidebar,
   meetingId,
   meetingTitle,
   meetingStartedAt,
-  hasTranscript,
-  autoTitling,
   running,
   starting,
   paused,
   micMuted,
+  audioOnly,
+  visualCapturing,
   settings,
   dgStatus,
   serverState,
   activeModel,
-  lastSttMs,
-  serverHealth,
-  speakersCount,
-  cost,
+  availableModels,
+  polishStatus,
+  isPeekingPast,
+  onBackToLive,
   onStart,
   onStop,
   onTogglePause,
   onToggleMicMute,
-  onOpenSettings,
-  onOpenSpeakers,
-  onOpenHistory,
+  onToggleAudioOnly,
+  onToggleVisualOcr,
+  onFlagMoment,
   onRenameMeeting,
-  onAutoTitle,
   onToggleTranslate,
   onToggleAudioMode,
   onCycleOverlay,
-  onChangeOverlayFontSize,
-  onToggleOverlayLocked,
+  onSelectModel,
+  onOpenCommandPalette,
+  onOpenSpeakers,
+  onOpenSettings,
+  onExportMarkdown,
 }: Props) {
   const [editingTitle, setEditingTitle] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setEditingTitle(null);
   }, [meetingId]);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
   const ready = settings?.ready_to_start ?? false;
-  const isPrivate = settings?.is_fully_private ?? false;
   const usingServer = settings?.stt_provider === "server";
   const audioMode = settings?.audio_mode === "room" ? "room" : "call";
   const targetShort = langShort(settings?.target_language, "EN");
-  const modelShort = shortModelLabel(activeModel);
-
-  const isSleeping = serverHealth?.ok && serverHealth.gpu_state === "sleeping";
-  const isWaking =
-    running && (serverState === "waking" || serverState === "downloading");
+  const modelLabel = shortModelLabel(activeModel);
   const isReconnecting =
     running && (dgStatus === "reconnecting" || serverState === "reconnecting");
-
-  const statusDotClass = (() => {
-    if (running) {
-      if (isWaking || isReconnecting) return "dg-status-reconnecting";
-      if (serverState === "error") return "dg-status-disconnected";
-      return `dg-status-${dgStatus === "disconnected" && serverState === "ready" ? "connected" : dgStatus}`;
-    }
-    if (serverHealth?.ok) return "dg-status-connected";
-    return isPrivate ? "dg-status-idle" : "dg-status-cloud";
-  })();
-
-  const pillLabel = (() => {
-    if (!isPrivate) return "Cloud API";
-    if (running) {
-      if (serverState === "downloading") return `Downloading ${modelShort}…`;
-      if (serverState === "waking") return `Waking GPU…`;
-      if (isReconnecting) return "Reconnecting…";
-      if (lastSttMs && lastSttMs > 0) return `${modelShort} · ${lastSttMs}ms`;
-      if (serverHealth?.ok) return `${modelShort} · ${serverHealth.latency_ms}ms`;
-      return modelShort;
-    }
-    if (serverHealth?.ok) {
-      return isSleeping
-        ? `GPU Idle · ${modelShort}`
-        : `${modelShort} · ${serverHealth.latency_ms}ms`;
-    }
-    return `Private · ${modelShort}`;
-  })();
-
-  const serverTitle = serverHealth
-    ? `${serverHealth.gpu?.name || "Private GPU"} (${isSleeping ? "Sleeping · 0 MiB VRAM — wakes on Start" : `Active · ${serverHealth.gpu?.vram_used_mib ?? 0}/${serverHealth.gpu?.vram_total_mib ?? 0} MiB`}) · STT ${serverHealth.stt_model} · Voices ${serverHealth.speaker_model || "WeSpeaker"} · ${serverHealth.latency_ms}ms — click to configure`
-    : isPrivate
-      ? `Private GPU Server (${settings?.server_url || "configured"}) — click to configure`
-      : "Cloud API mode (click Settings to switch to Private GPU Server)";
+  const isWaking =
+    running && (serverState === "waking" || serverState === "downloading");
+  const isPolishing =
+    !running &&
+    polishStatus &&
+    polishStatus.meeting_id === meetingId &&
+    (polishStatus.state === "running" || polishStatus.state === "queued");
 
   return (
-    <header className="topbar">
-      <div className="topbar-left">
-        <span className="brand" title="OneTrueDutchie v1.3">
-          <span className="brand-dot" />
-          <span className="brand-name">OneTrueDutchie</span>
-        </span>
+    <header className="topbar" data-tauri-drag-region>
+      <div className="topbar-left" data-tauri-drag-region>
+        <button
+          type="button"
+          className={`tb-icon-btn${sidebarOpen ? " active" : ""}`}
+          onClick={onToggleSidebar}
+          title="Toggle library sidebar (⌘[)"
+          aria-label="Toggle library sidebar"
+        >
+          <SidebarIcon size={15} />
+        </button>
+
         {meetingId && meetingTitle !== null ? (
           editingTitle !== null ? (
             <input
-              className="title-input"
+              className="tb-title-input"
               value={editingTitle}
               autoFocus
               onChange={(e) => setEditingTitle(e.target.value)}
@@ -197,244 +213,331 @@ export const TopBar = memo(function TopBar({
               }}
             />
           ) : (
-            <div className="title-cluster">
-              <span
-                className="title"
+            <div className="tb-title-group">
+              <button
+                type="button"
+                className="tb-title"
                 onClick={() => setEditingTitle(meetingTitle)}
-                title="Click to rename meeting"
+                title="Click to rename"
               >
-                <span className="title-text">{meetingTitle}</span>
-                {running && !paused && <span className="rec-dot" title="Recording live" />}
-                {running && meetingStartedAt && (
-                  <ElapsedClock
-                    startedAt={meetingStartedAt}
-                    running={running}
-                    paused={paused}
+                {running && !isPeekingPast && (
+                  <span
+                    className={`tb-live-dot${paused ? " paused" : isReconnecting || isWaking ? " warn" : ""}`}
                   />
                 )}
-                {running && paused && <span className="paused-badge">PAUSED</span>}
-              </span>
-              {hasTranscript && (
+                <span className="tb-title-text">{meetingTitle}</span>
+              </button>
+
+              {running && meetingStartedAt && !isPeekingPast && (
+                <ElapsedClock
+                  startedAt={meetingStartedAt}
+                  running={running}
+                  paused={paused}
+                />
+              )}
+
+              {isPeekingPast && (
                 <button
-                  className={`title-auto-btn${autoTitling ? " busy" : ""}`}
-                  onClick={onAutoTitle}
-                  disabled={autoTitling}
-                  title="Auto-generate meeting title & tags from transcript"
-                  aria-label="Auto-generate meeting title and tags"
+                  type="button"
+                  className="tb-status-pill live-return"
+                  onClick={onBackToLive}
                 >
-                  {autoTitling ? "…" : "✨"}
+                  <span className="tb-live-dot" />
+                  <span>Return to live</span>
                 </button>
+              )}
+
+              {!isPeekingPast && isWaking && (
+                <span className="tb-status-pill warn">
+                  <span className="mini-spinner" />
+                  <span>Starting…</span>
+                </span>
+              )}
+
+              {!isPeekingPast && isReconnecting && (
+                <span className="tb-status-pill warn">
+                  <WifiOffIcon size={11} />
+                  <span>Buffered locally</span>
+                </span>
+              )}
+
+              {!isPeekingPast && paused && (
+                <span className="tb-status-pill warn">Paused</span>
+              )}
+
+              {isPolishing && (
+                <span className="tb-status-pill quiet">
+                  <span className="mini-spinner" />
+                  <span>Refining…</span>
+                </span>
               )}
             </div>
           )
         ) : (
-          <span className="title muted">Ready</span>
+          <span className="tb-wordmark" data-tauri-drag-region>
+            OneTrueDutchie
+          </span>
         )}
       </div>
 
       <div className="topbar-right">
-        {running && <AudioMeter active={running && !paused} micMuted={micMuted} />}
+        {!ready && (
+          <button
+            type="button"
+            className="tb-warn-btn"
+            onClick={onOpenSettings}
+          >
+            Set up
+          </button>
+        )}
 
         <button
-          className={`privacy-pill ${isPrivate ? (isWaking ? "waking" : "private") : "cloud"}`}
-          onClick={onOpenSettings}
-          title={serverTitle}
+          type="button"
+          className={`tb-icon-btn${micMuted ? " muted" : ""}`}
+          onClick={onToggleMicMute}
+          aria-pressed={micMuted}
+          title={
+            micMuted
+              ? "Unmute your mic (⌘⇧M)"
+              : "Mute your mic only — call audio continues (⌘⇧M)"
+          }
         >
-          <span className={`status-dot ${statusDotClass}`} />
-          <span>{pillLabel}</span>
+          {micMuted ? <MicOffIcon size={15} /> : <MicIcon size={15} />}
         </button>
 
-        {!isPrivate &&
-          cost &&
-          (cost.deepgram_audio_secs > 0 || cost.anthropic_output_tokens > 0) && (
-            <span
-              className="pane-sub"
-              title={`Deepgram ${(cost.deepgram_audio_secs / 60).toFixed(1)} min · LLM ${cost.anthropic_input_tokens} in / ${cost.anthropic_output_tokens} out`}
-            >
-              ${estimateCost(cost).toFixed(3)}
-            </span>
-          )}
-
-        {!ready && (
-          <button className="warn" onClick={onOpenSettings}>
-            ⚠ Configure
+        {running ? (
+          <button
+            type="button"
+            className="tb-primary-btn stop"
+            onClick={onStop}
+            title="End & save meeting (⌘⇧R)"
+          >
+            <StopIcon size={11} />
+            <span>End</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="tb-primary-btn start"
+            onClick={onStart}
+            disabled={!ready || starting}
+            title={ready ? "Start meeting (⌘⇧R)" : "Configure Settings first"}
+          >
+            <span className="rec-circle" />
+            <span>{starting ? "Starting…" : "Start"}</span>
           </button>
         )}
 
-        <div className="pill-group">
-          {usingServer && (
-            <button
-              className="pill-btn"
-              onClick={onToggleAudioMode}
-              title={
-                audioMode === "call"
-                  ? "Call Mode: Mic = You, System Audio = Remote speakers (echo-suppressed). Click for In-Person Room Mode."
-                  : "Room Mode: Multi-speaker voice fingerprinting on Microphone. Click for Online Call Mode."
-              }
-            >
-              {audioMode === "call" ? "🎧 Call" : "🎙 Room"}
-            </button>
-          )}
-          <button
-            className={`pill-btn${settings?.translate ? " active" : ""}`}
-            onClick={() => onToggleTranslate(!(settings?.translate ?? true))}
-            title={
-              settings?.translate
-                ? `Live translation to ${settings?.target_language || "English"} is ON`
-                : "Live translation is OFF"
-            }
-          >
-            🌐 {settings?.translate ? targetShort : "Off"}
-          </button>
-          <button
-            className={`pill-btn${settings?.overlay_mode !== "off" ? " active" : ""}`}
-            onClick={onCycleOverlay}
-            title="Floating subtitle overlay: Off → Dual → Translated only (⌘⇧S)"
-          >
-            CC:{" "}
-            {settings?.overlay_mode === "dual"
-              ? "Dual"
-              : settings?.overlay_mode === "en"
-                ? targetShort
-                : "Off"}
-          </button>
-          {settings?.overlay_mode !== "off" && (
-            <>
-              <button
-                className="pill-btn compact"
-                onClick={() => onChangeOverlayFontSize(-2)}
-                title="Smaller subtitles"
-              >
-                A−
-              </button>
-              <button
-                className="pill-btn compact"
-                onClick={() => onChangeOverlayFontSize(2)}
-                title="Larger subtitles"
-              >
-                A+
-              </button>
-              <button
-                className={`pill-btn compact${settings?.overlay_locked ? "" : " active"}`}
-                onClick={onToggleOverlayLocked}
-                title={
-                  settings?.overlay_locked
-                    ? "Overlay locked (click-through). Click to unlock & reposition."
-                    : "Overlay unlocked. Click to lock click-through."
-                }
-              >
-                {settings?.overlay_locked ? "🔒" : "🔓"}
-              </button>
-            </>
-          )}
-        </div>
-
-        {usingServer && (
-          <button
-            className="ghost-btn"
-            onClick={onOpenSpeakers}
-            title="Manage learned speaker voiceprints & enroll your voice"
-          >
-            Voices{speakersCount > 0 ? ` (${speakersCount})` : ""}
-          </button>
-        )}
-        <button className="ghost-btn" onClick={onOpenHistory} title="Past meetings">
-          History
+        <button
+          type="button"
+          className="tb-kbd-btn"
+          onClick={onOpenCommandPalette}
+          title="Command palette & search (⌘K)"
+        >
+          <SearchIcon size={13} />
+          <span className="kbd-hint">⌘K</span>
         </button>
 
-        <div className="live-controls">
+        <div className="tb-menu-anchor" ref={menuRef}>
           <button
-            className={`mic-mute-btn${micMuted ? " muted" : ""}`}
-            onClick={onToggleMicMute}
-            aria-pressed={micMuted}
-            aria-label={micMuted ? "Unmute your microphone" : "Mute your microphone"}
-            title={
-              micMuted
-                ? audioMode === "room"
-                  ? "Microphone is muted (Room Mode captures mic only). Click to unmute (⌘⇧M)"
-                  : "Your mic is muted — remote call audio is still recorded. Click to unmute (⌘⇧M)"
-                : audioMode === "room"
-                  ? "Mute microphone capture (⌘⇧M)"
-                  : "Mute your mic only — remote call audio stays recorded (⌘⇧M)"
-            }
+            type="button"
+            className={`tb-icon-btn${menuOpen ? " active" : ""}`}
+            onClick={() => setMenuOpen((v) => !v)}
+            title="More controls"
+            aria-label="More controls"
+            aria-expanded={menuOpen}
           >
-            {micMuted ? (
-              <svg
-                className="mic-svg"
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <line x1="2" y1="2" x2="22" y2="22" />
-                <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" />
-                <path d="M5 10v2a7 7 0 0 0 12 5" />
-                <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
-                <path d="M9 9v3a3 3 0 0 0 5.12 2.12" />
-                <line x1="12" y1="19" x2="12" y2="22" />
-              </svg>
-            ) : (
-              <svg
-                className="mic-svg"
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.1"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                <line x1="12" y1="19" x2="12" y2="22" />
-              </svg>
-            )}
-            <span className="mic-mute-label">{micMuted ? "Muted" : "Mic"}</span>
+            <MoreIcon size={16} />
           </button>
 
-          {running ? (
-            <>
+          {menuOpen && (
+            <div className="popover-menu" role="menu">
+              {running && (
+                <>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      onTogglePause();
+                      setMenuOpen(false);
+                    }}
+                  >
+                    {paused ? <PlayIcon size={13} /> : <PauseIcon size={13} />}
+                    <span>{paused ? "Resume recording" : "Pause recording"}</span>
+                    <kbd>⌘⇧P</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      onFlagMoment();
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <FlagIcon size={13} />
+                    <span>Flag moment</span>
+                    <kbd>⌘⇧B</kbd>
+                  </button>
+                  <div className="menu-sep" />
+                </>
+              )}
+
+              {usingServer && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    onToggleAudioMode();
+                    setMenuOpen(false);
+                  }}
+                >
+                  <HeadphonesIcon size={13} />
+                  <span>
+                    {audioMode === "call"
+                      ? "Switch to In-Person Room"
+                      : "Switch to Online Call"}
+                  </span>
+                </button>
+              )}
+
               <button
-                className={paused ? "primary" : "ghost-btn"}
-                onClick={onTogglePause}
-                title={paused ? "Resume recording (⌘⇧P)" : "Pause recording (⌘⇧P)"}
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  onToggleAudioOnly();
+                  setMenuOpen(false);
+                }}
               >
-                {paused ? "▶ Resume" : "⏸ Pause"}
+                <EyeOffIcon size={13} />
+                <span>Audio only for this call</span>
+                {audioOnly && <CheckIcon size={13} className="menu-check" />}
               </button>
+
+              {!audioOnly && settings?.visual_ocr_enabled && running && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    onToggleVisualOcr();
+                    setMenuOpen(false);
+                  }}
+                >
+                  <EyeOffIcon size={13} />
+                  <span>
+                    {visualCapturing
+                      ? "Pause slide capture"
+                      : "Resume slide capture"}
+                  </span>
+                </button>
+              )}
+
               <button
-                className="primary danger"
-                onClick={onStop}
-                title="Stop & save meeting (⌘⇧R)"
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  onToggleTranslate(!(settings?.translate ?? true));
+                  setMenuOpen(false);
+                }}
               >
-                ◼ Stop
+                <GlobeIcon size={13} />
+                <span>Translate to {targetShort}</span>
+                {settings?.translate && (
+                  <CheckIcon size={13} className="menu-check" />
+                )}
               </button>
-            </>
-          ) : (
-            <button
-              className="primary"
-              onClick={onStart}
-              disabled={!ready || starting}
-              title={
-                ready
-                  ? "Start live meeting (⌘⇧R)"
-                  : "Configure Private GPU Server or API keys first"
-              }
-            >
-              {starting ? "Starting…" : "● Start"}
-            </button>
+
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  onCycleOverlay();
+                  setMenuOpen(false);
+                }}
+              >
+                <CaptionsIcon size={13} />
+                <span>
+                  Subtitles:{" "}
+                  {settings?.overlay_mode === "dual"
+                    ? "Dual"
+                    : settings?.overlay_mode === "en"
+                      ? targetShort
+                      : "Off"}
+                </span>
+                <kbd>⌘⇧S</kbd>
+              </button>
+
+              {usingServer && availableModels.length > 0 && (
+                <>
+                  <div className="menu-sep" />
+                  <div className="menu-section-label">
+                    Speed · {modelLabel}
+                  </div>
+                  {availableModels.map((m) => {
+                    const active = (settings?.stt_model || activeModel) === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className="menu-item"
+                        onClick={() => {
+                          onSelectModel(m.id);
+                          setMenuOpen(false);
+                        }}
+                      >
+                        <span className="menu-spacer" />
+                        <span>{shortModelLabel(m.id)}</span>
+                        {active && <CheckIcon size={13} className="menu-check" />}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+
+              <div className="menu-sep" />
+
+              {meetingId && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    onExportMarkdown();
+                    setMenuOpen(false);
+                  }}
+                >
+                  <DownloadIcon size={13} />
+                  <span>Copy Markdown</span>
+                </button>
+              )}
+
+              {usingServer && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    onOpenSpeakers();
+                    setMenuOpen(false);
+                  }}
+                >
+                  <UsersIcon size={13} />
+                  <span>Voices &amp; Profiles</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  onOpenSettings();
+                  setMenuOpen(false);
+                }}
+              >
+                <SettingsIcon size={13} />
+                <span>Settings</span>
+                <kbd>⌘,</kbd>
+              </button>
+            </div>
           )}
         </div>
-
-        <button className="icon-btn" onClick={onOpenSettings} title="Settings (⌘,)">
-          ⚙
-        </button>
       </div>
     </header>
   );

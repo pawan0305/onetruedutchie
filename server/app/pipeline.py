@@ -16,11 +16,12 @@ from typing import Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .config import ServerConfig, normalize_allowed_languages
+from .config import ServerConfig, filter_glossary_terms, normalize_allowed_languages
 from .echo import EchoBleedSuppressor
+from .smart_turn import SmartTurnV3
 from .speakers import SpeakerEmbedder, SpeakerProfile, SpeakerStore, SessionSpeakerTracker
 from .stt import SttEngine, WordTiming
-from .translator import LocalTranslator, languages_match
+from .translator import LocalTranslator, needs_mixed_language_translation
 from .vad import SAMPLE_RATE, WINDOW_SAMPLES, SileroVadModel, VadStream
 
 logger = logging.getLogger("dutchie.pipeline")
@@ -40,6 +41,8 @@ class SessionConfig:
     translate: bool = True
     keywords: List[str] = field(default_factory=list)
     allowed_languages: List[str] = field(default_factory=list)
+    attendee_names: List[str] = field(default_factory=list)
+    glossary_terms: List[str] = field(default_factory=list)
     stt_model: Optional[str] = None
 
 
@@ -161,16 +164,25 @@ def strip_leading_overlap(prev_text: str, curr_text: str, max_overlap_words: int
 class ChannelTracker:
     """Streaming VAD + snappy sentence-boundary utterance state for one audio channel."""
 
-    def __init__(self, name: str, vad_model: SileroVadModel, cfg: ServerConfig):
+    def __init__(
+        self,
+        name: str,
+        vad_model: SileroVadModel,
+        cfg: ServerConfig,
+        smart_turn: Optional[SmartTurnV3] = None,
+    ):
         self.name = name
         self.cfg = cfg
         self.vad: VadStream = vad_model.create_stream()
+        self.smart_turn = smart_turn
         self.frame_carry = np.zeros(0, dtype=np.float32)
         self.pre_roll: Deque[np.ndarray] = deque(maxlen=PRE_ROLL_FRAMES)
         self.in_speech = False
         self.speech_onset_frames = 0
         self.speech_frames = 0
         self.silence_frames = 0
+        self.last_turn_check_silence = 0
+        self.smart_turn_incomplete = False
         self.utterance_frames: List[np.ndarray] = []
         self.segment_id: Optional[str] = None
         self.started_at: Optional[datetime] = None
@@ -189,6 +201,8 @@ class ChannelTracker:
         self.speech_onset_frames = 0
         self.speech_frames = 0
         self.silence_frames = 0
+        self.last_turn_check_silence = 0
+        self.smart_turn_incomplete = False
         self.utterance_frames.clear()
         self.segment_id = None
         self.started_at = None
@@ -232,6 +246,10 @@ class ChannelTracker:
         finalized: List[FinalizedChunk] = []
         frame_ms = (WINDOW_SAMPLES / SAMPLE_RATE) * 1000.0  # 32ms
         min_silence_frames = max(4, int(self.cfg.vad_min_silence_ms / frame_ms))
+        smart_max_silence_frames = max(
+            min_silence_frames,
+            int(self.cfg.vad_smart_max_silence_ms / frame_ms),
+        )
         min_speech_frames = max(3, int(self.cfg.vad_min_speech_ms / frame_ms))
         soft_max_frames = int(self.cfg.vad_soft_utterance_s * 1000.0 / frame_ms)
         hard_max_frames = int(self.cfg.vad_max_utterance_s * 1000.0 / frame_ms)
@@ -265,13 +283,43 @@ class ChannelTracker:
                 if prob >= thresh_off:
                     self.speech_frames += 1
                     self.silence_frames = 0
+                    self.last_turn_check_silence = 0
+                    self.smart_turn_incomplete = False
                 else:
                     self.silence_frames += 1
 
                 total_frames = len(self.utterance_frames)
-                natural_pause = self.silence_frames >= min_silence_frames
-                # After ~3.8s, even a tiny 160ms (5 frames) breath pause triggers clean finalization.
-                soft_pause = total_frames >= soft_max_frames and self.silence_frames >= 5
+                raw_pause = self.silence_frames >= min_silence_frames
+                natural_pause = raw_pause
+                # Semantic end-of-turn check (Smart Turn v3): avoid chopping mid-thought on
+                # Dutch SOV verb-final pauses! Only fires once acoustic silence >= min_silence_ms.
+                if (
+                    raw_pause
+                    and self.smart_turn is not None
+                    and self.smart_turn.available
+                    and self.speech_frames >= min_speech_frames
+                    and self.silence_frames < smart_max_silence_frames
+                    and total_frames < hard_max_frames
+                ):
+                    if (
+                        self.last_turn_check_silence == 0
+                        or (self.silence_frames - self.last_turn_check_silence) >= 8
+                    ):
+                        self.last_turn_check_silence = self.silence_frames
+                        clip = np.concatenate(self.utterance_frames)
+                        is_done, _prob = self.smart_turn.is_turn_complete(
+                            clip, threshold=self.cfg.smart_turn_threshold
+                        )
+                        self.smart_turn_incomplete = not is_done
+                    if self.smart_turn_incomplete:
+                        natural_pause = False
+
+                # After ~3.8s, a tiny 160ms breath pause triggers clean finalization unless Smart Turn says incomplete.
+                soft_pause = (
+                    total_frames >= soft_max_frames
+                    and self.silence_frames >= 5
+                    and not self.smart_turn_incomplete
+                )
                 hard_cap = total_frames >= hard_max_frames
 
                 if natural_pause or soft_pause or hard_cap:
@@ -349,13 +397,17 @@ class StreamingPipeline:
         embedder: SpeakerEmbedder,
         translator: LocalTranslator,
         send_json: Callable[[dict], Awaitable[None]],
+        smart_turn: Optional[SmartTurnV3] = None,
     ):
         self.scfg = session_cfg
         self.scfg.allowed_languages = normalize_allowed_languages(session_cfg.allowed_languages)
+        self.scfg.glossary_terms = filter_glossary_terms(session_cfg.glossary_terms, max_terms=30)
+        self.scfg.attendee_names = [str(n).strip() for n in session_cfg.attendee_names if str(n).strip()]
         self.cfg = server_cfg
         self.whisper = whisper
         self.translator = translator
         self.send_json = send_json
+        self.smart_turn = smart_turn
 
         self.echo = EchoBleedSuppressor(sample_rate=SAMPLE_RATE)
         self.tracker = SessionSpeakerTracker(
@@ -364,21 +416,22 @@ class StreamingPipeline:
             embedder=embedder,
             cfg=server_cfg,
             audio_mode=session_cfg.audio_mode,
+            attendee_names=self.scfg.attendee_names,
         )
         self.channels: Dict[str, ChannelTracker] = {}
         if session_cfg.channels == 2:
-            self.channels["mic"] = ChannelTracker("mic", vad_model, server_cfg)
-            self.channels["sys"] = ChannelTracker("sys", vad_model, server_cfg)
+            self.channels["mic"] = ChannelTracker("mic", vad_model, server_cfg, smart_turn=smart_turn)
+            self.channels["sys"] = ChannelTracker("sys", vad_model, server_cfg, smart_turn=smart_turn)
         else:
-            self.channels["sys"] = ChannelTracker("sys", vad_model, server_cfg)
+            self.channels["sys"] = ChannelTracker("sys", vad_model, server_cfg, smart_turn=smart_turn)
 
         self.recent_context: Deque[str] = deque(maxlen=6)
         # Cross-channel echo-bleed dedup history (Call mode):
-        # stores (monotonic_ts, segment_id, normalized_words, optional_embedding).
+        # stores up to 4 recent sys centroids so multi-speaker bleed from Speaker A isn't missed after Speaker B speaks.
         self._recent_sys_texts: Deque[Tuple[float, str, List[str]]] = deque(maxlen=16)
         self._recent_mic_emitted: Deque[Tuple[float, str, List[str]]] = deque(maxlen=12)
         self._last_sys_interim_words: Tuple[float, List[str]] = (0.0, [])
-        self._last_sys_embedding: Tuple[float, Optional[np.ndarray]] = (0.0, None)
+        self._recent_sys_embeddings: Deque[Tuple[float, np.ndarray]] = deque(maxlen=4)
 
         self._tasks: set[asyncio.Task] = set()
         self._channel_final_locks: Dict[str, asyncio.Lock] = {
@@ -401,6 +454,11 @@ class StreamingPipeline:
             self.tracker.set_audio_mode(self.scfg.audio_mode)
         if "keywords" in msg and isinstance(msg["keywords"], list):
             self.scfg.keywords = [str(k) for k in msg["keywords"]]
+        if "attendee_names" in msg and isinstance(msg["attendee_names"], list):
+            self.scfg.attendee_names = [str(n).strip() for n in msg["attendee_names"] if str(n).strip()]
+            self.tracker.set_attendee_names(self.scfg.attendee_names)
+        if "glossary_terms" in msg and isinstance(msg["glossary_terms"], list):
+            self.scfg.glossary_terms = filter_glossary_terms(msg["glossary_terms"], max_terms=30)
         if "allowed_languages" in msg:
             raw_langs = msg.get("allowed_languages")
             self.scfg.allowed_languages = normalize_allowed_languages(
@@ -543,6 +601,17 @@ class StreamingPipeline:
                 await self.send_json(evt)
         return new_cid
 
+    def _stt_keywords(self) -> List[str]:
+        """Combine user keywords with cautiously filtered acronyms/proper nouns from glossary_terms."""
+        merged = list(self.scfg.keywords)
+        seen = {k.strip().lower() for k in merged if k.strip()}
+        for term in self.scfg.glossary_terms[:16]:
+            # Only feed Whisper multi-char capitalized/acronym terms to avoid WER regressions.
+            if len(term) >= 3 and any(ch.isupper() for ch in term) and term.lower() not in seen:
+                merged.append(term)
+                seen.add(term.lower())
+        return merged[:40]
+
     async def _run_interim(self, ch_name: str, seg_id: str, audio: np.ndarray) -> None:
         ch = self.channels[ch_name]
         try:
@@ -559,7 +628,7 @@ class StreamingPipeline:
                 self.whisper.transcribe_interim,
                 full_audio,
                 self.scfg.source_language,
-                self.scfg.keywords,
+                self._stt_keywords(),
                 ch.prev_final_text,
                 lang_hint,
                 lambda: self._closed or ch.segment_id != seg_id,
@@ -638,6 +707,7 @@ class StreamingPipeline:
                 dur_s = float(audio.size) / SAMPLE_RATE
                 allow_wt = self.whisper.active_preset.allow_word_timestamps
 
+                stt_kw = self._stt_keywords()
                 # 1. Forced continuous-speech split: overlap STT + WeSpeaker concurrently!
                 #    Use word timestamps only on fast/OOM-safe presets (Parakeet & Turbo).
                 if chunk.forced_cut and dur_s >= 4.0:
@@ -645,7 +715,7 @@ class StreamingPipeline:
                         self.whisper.transcribe_final,
                         audio,
                         self.scfg.source_language,
-                        self.scfg.keywords,
+                        stt_kw,
                         ch.prev_final_text,
                         allow_wt,
                         ch.prev_final_lang,
@@ -715,7 +785,7 @@ class StreamingPipeline:
                         self.whisper.transcribe_final,
                         audio,
                         self.scfg.source_language,
-                        self.scfg.keywords,
+                        stt_kw,
                         ch.prev_final_text,
                         True,
                         ch.prev_final_lang,
@@ -772,7 +842,7 @@ class StreamingPipeline:
                     self.whisper.transcribe_final,
                     audio,
                     self.scfg.source_language,
-                    self.scfg.keywords,
+                    stt_kw,
                     ch.prev_final_text,
                     False,
                     ch.prev_final_lang,
@@ -832,12 +902,13 @@ class StreamingPipeline:
                 logger.info("Dropped mic speaker-bleed duplicate: %s", text[:60])
                 return
             now = time.monotonic()
-            sys_ts, sys_emb = self._last_sys_embedding
+            recent_embs = [
+                emb for ts, emb in self._recent_sys_embeddings
+                if (now - ts) <= 6.0 or (self.echo._sys_recent_active_ms > 0.0 and (now - ts) <= 12.0)
+            ]
             # Only treat mic speech as speaker bleed by voiceprint when `sys` actually had
             # recent audio activity — never drop an in-room colleague after `sys` goes silent!
-            if sys_emb is not None and (
-                (now - sys_ts) <= 5.0 or (self.echo._sys_recent_active_ms > 0.0 and (now - sys_ts) <= 10.0)
-            ):
+            if recent_embs:
                 if precomputed_emb is not None:
                     mic_emb, _ = precomputed_emb
                 else:
@@ -846,7 +917,7 @@ class StreamingPipeline:
                     )
                     precomputed_emb = (mic_emb, float(audio.size) / SAMPLE_RATE)
                 if mic_emb is not None:
-                    sys_sim = float(np.dot(mic_emb, sys_emb))
+                    sys_sim = max(float(np.dot(mic_emb, s_emb)) for s_emb in recent_embs)
                     self_prof = self.tracker.store.get_self_profile()
                     self_sim = self_prof.score(mic_emb) if self_prof else 0.0
                     if sys_sim >= 0.48 and sys_sim > self_sim + 0.08:
@@ -873,14 +944,14 @@ class StreamingPipeline:
             self._recent_sys_texts.append((now, seg_id, normalize_words(text)))
             cl = self.tracker._clusters.get(match.speaker_cluster_id)
             if cl is not None:
-                self._last_sys_embedding = (now, cl.centroid.copy())
+                self._recent_sys_embeddings.append((now, cl.centroid.copy()))
             await self._retract_duplicate_mic_segments(text)
         elif ch_name == "mic":
             self._recent_mic_emitted.append((now, seg_id, normalize_words(text)))
 
         needs_translation = (
             self.scfg.translate
-            and not languages_match(language, self.scfg.target_language)
+            and needs_mixed_language_translation(text, language, self.scfg.target_language)
         )
         duration_ms = int((audio.size / SAMPLE_RATE) * 1000)
 
@@ -937,6 +1008,7 @@ class StreamingPipeline:
                 detected_language=language,
                 context_lines=context_lines,
                 speaker=speaker,
+                glossary_terms=self.scfg.glossary_terms,
             )
             if not self._closed:
                 await self.send_json(

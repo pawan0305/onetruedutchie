@@ -1,18 +1,13 @@
 import React, { memo } from "react";
 
 /**
- * Lightweight, zero-dependency, XSS-safe Markdown renderer (pure React nodes)
- * for SummaryPane and ChatPane. Supports headings, bullet/numbered lists,
- * interactive task checkboxes (`- [ ]` / `- [x]`), inline **bold**, *italic*,
- * and `code`.
+ * Zero-dependency, XSS-safe Markdown renderer (pure React nodes).
+ * Supports headings, bullet/numbered lists, inline **bold**, *italic*, `code`,
+ * and clickable evidence citations like `[S42]` when `onCiteAlias` is supplied.
  */
 
 const TASK_ITEM_RE = /^[-*•]\s+\[([ xX])\]\s*(.*)$/;
 
-/**
- * Pure helper to toggle a single `- [ ]` / `- [x]` checkbox at 0-based `lineIndex`
- * while preserving the rest of the Markdown verbatim.
- */
 export function toggleMarkdownTaskLine(
   markdown: string,
   lineIndex: number,
@@ -27,10 +22,13 @@ export function toggleMarkdownTaskLine(
   return lines.join("\n");
 }
 
-function renderInline(text: string): React.ReactNode[] {
+function renderInline(
+  text: string,
+  onCiteAlias?: (alias: string) => void,
+): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  // Matches `code`, **bold**, or *italic* (non-greedy).
-  const regex = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+  const regex =
+    /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[S\d+\])/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -50,6 +48,27 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith("*")) {
       nodes.push(<em key={key++}>{token.slice(1, -1)}</em>);
+    } else if (/^\[S\d+\]$/.test(token)) {
+      const alias = token.slice(1, -1);
+      if (onCiteAlias) {
+        nodes.push(
+          <button
+            key={key++}
+            type="button"
+            className="cite-chip"
+            onClick={() => onCiteAlias(alias)}
+            title="Jump to spoken evidence"
+          >
+            {alias}
+          </button>,
+        );
+      } else {
+        nodes.push(
+          <span key={key++} className="cite-chip static">
+            {alias}
+          </span>,
+        );
+      }
     }
     last = match.index + token.length;
   }
@@ -64,12 +83,14 @@ interface MarkdownTextProps {
   text: string;
   className?: string;
   onToggleTask?: (lineIndex: number, checked: boolean) => void;
+  onCiteAlias?: (alias: string) => void;
 }
 
 export const MarkdownText = memo(function MarkdownText({
   text,
   className,
   onToggleTask,
+  onCiteAlias,
 }: MarkdownTextProps) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
@@ -77,29 +98,24 @@ export const MarkdownText = memo(function MarkdownText({
   let key = 0;
 
   while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
+    const trimmed = lines[i].trim();
     if (!trimmed) {
       i++;
       continue;
     }
 
-    // Headings (#, ##, ###)
     const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      const content = renderInline(headingMatch[2]);
       blocks.push(
         <div key={key++} className={`md-h md-h${level}`}>
-          {content}
+          {renderInline(headingMatch[2], onCiteAlias)}
         </div>,
       );
       i++;
       continue;
     }
 
-    // Unordered list (- item, * item, • item, or task checkbox - [ ] / - [x])
     if (/^[-*•]\s+/.test(trimmed)) {
       const items: React.ReactNode[] = [];
       while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
@@ -122,7 +138,9 @@ export const MarkdownText = memo(function MarkdownText({
                     checked={isChecked}
                     onChange={(e) => onToggleTask(lineIdx, e.target.checked)}
                   />
-                  <span className="md-task-text">{renderInline(taskBody)}</span>
+                  <span className="md-task-text">
+                    {renderInline(taskBody, onCiteAlias)}
+                  </span>
                 </label>
               ) : (
                 <span className="md-task-label static">
@@ -132,14 +150,18 @@ export const MarkdownText = memo(function MarkdownText({
                   >
                     {isChecked ? "✓" : ""}
                   </span>
-                  <span className="md-task-text">{renderInline(taskBody)}</span>
+                  <span className="md-task-text">
+                    {renderInline(taskBody, onCiteAlias)}
+                  </span>
                 </span>
               )}
             </li>,
           );
         } else {
           const itemText = rawTrimmed.replace(/^[-*•]\s+/, "");
-          items.push(<li key={items.length}>{renderInline(itemText)}</li>);
+          items.push(
+            <li key={items.length}>{renderInline(itemText, onCiteAlias)}</li>,
+          );
         }
         i++;
       }
@@ -151,12 +173,13 @@ export const MarkdownText = memo(function MarkdownText({
       continue;
     }
 
-    // Ordered list (1. item)
     if (/^\d+\.\s+/.test(trimmed)) {
       const items: React.ReactNode[] = [];
       while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
         const itemText = lines[i].trim().replace(/^\d+\.\s+/, "");
-        items.push(<li key={items.length}>{renderInline(itemText)}</li>);
+        items.push(
+          <li key={items.length}>{renderInline(itemText, onCiteAlias)}</li>,
+        );
         i++;
       }
       blocks.push(
@@ -167,7 +190,6 @@ export const MarkdownText = memo(function MarkdownText({
       continue;
     }
 
-    // Regular paragraph (group contiguous plain lines)
     const paraLines: string[] = [];
     while (
       i < lines.length &&
@@ -184,12 +206,16 @@ export const MarkdownText = memo(function MarkdownText({
         {paraLines.map((pl, idx) => (
           <React.Fragment key={idx}>
             {idx > 0 && <br />}
-            {renderInline(pl)}
+            {renderInline(pl, onCiteAlias)}
           </React.Fragment>
         ))}
       </p>,
     );
   }
 
-  return <div className={className ? `md-root ${className}` : "md-root"}>{blocks}</div>;
+  return (
+    <div className={className ? `md-root ${className}` : "md-root"}>
+      {blocks}
+    </div>
+  );
 });

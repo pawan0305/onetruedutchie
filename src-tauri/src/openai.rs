@@ -46,6 +46,8 @@ struct ChatReq<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -150,12 +152,13 @@ impl OpenAIClient {
         }
     }
 
-    async fn single(
+    async fn single_with_format(
         &self,
         system: &str,
         user: &str,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
+        json_mode: bool,
     ) -> Result<(String, Usage)> {
         let req = ChatReq {
             model: &self.model,
@@ -166,6 +169,11 @@ impl OpenAIClient {
             max_tokens,
             temperature,
             stream: None,
+            response_format: if json_mode {
+                Some(serde_json::json!({ "type": "json_object" }))
+            } else {
+                None
+            },
         };
         let resp = self
             .auth(self.http.post(self.endpoint()))
@@ -187,6 +195,28 @@ impl OpenAIClient {
             .unwrap_or_default();
         let text = crate::llm::strip_think_tags(&raw).trim().to_string();
         Ok((text, to_usage(body.usage)))
+    }
+
+    async fn single(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> Result<(String, Usage)> {
+        self.single_with_format(system, user, max_tokens, temperature, false)
+            .await
+    }
+
+    pub async fn single_json(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> Result<(String, Usage)> {
+        self.single_with_format(system, user, max_tokens, temperature, true)
+            .await
     }
 
     pub async fn translate(&self, source: &str) -> Result<(String, Usage)> {
@@ -230,7 +260,7 @@ impl OpenAIClient {
         }
         let system = crate::llm::title_tags_system(&self.target_language);
         let user = crate::llm::title_tags_user_prompt(transcript);
-        let (raw, _usage) = self.single(&system, &user, Some(220), Some(0.2)).await?;
+        let (raw, _usage) = self.single_json(&system, &user, Some(220), Some(0.2)).await?;
         let (title, tags) = crate::llm::parse_title_and_tags(&raw);
         if title.is_empty() {
             return Err(anyhow!("LLM returned empty title"));
@@ -279,6 +309,7 @@ impl OpenAIClient {
             max_tokens: Some(1024),
             temperature: Some(0.3),
             stream: Some(true),
+            response_format: None,
         };
 
         let resp = self
