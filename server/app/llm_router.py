@@ -1,14 +1,15 @@
-"""Slot-pinned priority router for local llama-server (P0 rescue > P1 translate > P2 pulse).
+"""4-tier priority router for local llama-server (P0 rescue > P1 translate > P2 repair > P3 pulse).
 
 On RTX 3050 4 GB with `--parallel 2`:
-  - Slot 0 (`P0`): Interactive user `Live Rescue` (`catch_up`, `explain_last`, `draft_reply`, `ask`).
-    Never queues behind a burst of translations; immediately cancels any in-flight `P2` pulse.
-  - Slot 1 (`P1`): Live finalized `NL->EN` translation.
-  - `P2` (`Live Pulse`): Lazy background digest — runs ONLY when both P0 and P1 queues are empty,
-    and returns LlmBusyError (HTTP 429) immediately if higher-priority work is running or queued.
+  - `P0` (`live/rescue`): Slot 0 pinned, dedicated interactive rescue; cancels P2/P3 immediately.
+  - `P1` (`translate_segment`): Uses ANY free slot (`id_slot=None`, concurrency `cfg.llm_concurrency`)
+    so fast back-to-back sentences never serialize behind repair or one stuck slot; cancels P2/P3.
+  - `P2` (`live/repair`): Tier-A background repair — yields immediately (LlmBusyError) if any P0/P1
+    is active or queued, and aborts if P0/P1 arrives mid-flight.
+  - `P3` (`live/pulse`): Lazy background digest — yields immediately (HTTP 429) if P0/P1/P2 is busy.
 
-All grounded endpoints enforce compact `[S##]` segment aliases (never raw UUIDs) so small local
-models produce accurate, zero-hallucination citations validated against the request's alias set.
+ReadTimeout NEVER kills/restarts llama-server (only genuine connection/process death restarts it),
+preventing cascading restart death spirals during bursty or thermally throttled calls.
 """
 
 from __future__ import annotations
@@ -130,11 +131,13 @@ class LlmPriorityRouter:
         self.llama = llama
         self.base_url = cfg.llm_base_url.rstrip("/")
         self._p0_sem = asyncio.Semaphore(1)  # Slot 0: interactive rescue
-        self._p1_sem = asyncio.Semaphore(max(1, cfg.llm_concurrency - 1) if cfg.llm_parallel >= 2 else 1)
+        # P1 translation uses all available parallel slots when no P0 is active!
+        self._p1_sem = asyncio.Semaphore(max(1, cfg.llm_concurrency))
         self._p0_active = 0
         self._p1_active = 0
         self._p2_active = 0
-        self._p2_cancel_event = asyncio.Event()
+        self._p3_active = 0
+        self._bg_cancel_event = asyncio.Event()
         self._supports_id_slot = cfg.llm_parallel >= 2
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -145,9 +148,12 @@ class LlmPriorityRouter:
     async def close(self) -> None:
         await self._client.aclose()
 
-    def _cancel_p2_if_running(self) -> None:
-        if self._p2_active > 0:
-            self._p2_cancel_event.set()
+    def has_high_priority_active(self) -> bool:
+        return self._p0_active > 0 or self._p1_active > 0
+
+    def _cancel_bg_if_running(self) -> None:
+        if self._p2_active > 0 or self._p3_active > 0:
+            self._bg_cancel_event.set()
 
     async def complete(
         self,
@@ -158,36 +164,59 @@ class LlmPriorityRouter:
         temperature: float = 0.15,
         json_mode: bool = False,
         json_schema: Optional[dict] = None,
-        timeout_s: float = 25.0,
+        timeout_s: float = 45.0,
         ensure_running: bool = True,
     ) -> Tuple[str, int]:
-        """Execute a chat completion with slot pinning and strict P0 > P1 > P2 arbitration."""
-        if priority == 2:
-            if self._p0_active > 0 or self._p1_active > 0 or self._p2_active > 0:
+        """Execute a chat completion with strict 4-tier arbitration: P0 > P1 > P2 > P3."""
+        if priority >= 3:
+            if self._p0_active > 0 or self._p1_active > 0 or self._p2_active > 0 or self._p3_active > 0:
                 raise LlmBusyError("llm_busy_higher_priority")
-            self._p2_cancel_event.clear()
-            self._p2_active += 1
+            self._bg_cancel_event.clear()
+            self._p3_active += 1
             try:
                 if ensure_running:
                     await self.llama.ensure_running()
-                if self._p0_active > 0 or self._p1_active > 0 or self._p2_cancel_event.is_set():
+                if self._p0_active > 0 or self._p1_active > 0 or self._p2_active > 0 or self._bg_cancel_event.is_set():
                     raise LlmBusyError("llm_preempted_by_higher_priority")
-                slot = 1 if self._supports_id_slot else None
-                return await self._post_cancellable_p2(
+                return await self._post_cancellable_bg(
                     messages=messages,
                     max_tokens=max_tokens,
                     temperature=temperature,
                     json_mode=json_mode,
                     json_schema=json_schema,
-                    id_slot=slot,
+                    id_slot=None,
                     timeout_s=timeout_s,
+                    tier=3,
+                )
+            finally:
+                self._p3_active -= 1
+
+        if priority == 2:
+            if self._p0_active > 0 or self._p1_active > 0 or self._p2_active > 0:
+                raise LlmBusyError("llm_busy_higher_priority")
+            self._bg_cancel_event.clear()
+            self._p2_active += 1
+            try:
+                if ensure_running:
+                    await self.llama.ensure_running()
+                if self._p0_active > 0 or self._p1_active > 0 or self._bg_cancel_event.is_set():
+                    raise LlmBusyError("llm_preempted_by_higher_priority")
+                return await self._post_cancellable_bg(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    json_mode=json_mode,
+                    json_schema=json_schema,
+                    id_slot=None,
+                    timeout_s=timeout_s,
+                    tier=2,
                 )
             finally:
                 self._p2_active -= 1
 
         if priority == 0:
             self._p0_active += 1
-            self._cancel_p2_if_running()
+            self._cancel_bg_if_running()
             try:
                 async with self._p0_sem:
                     if ensure_running:
@@ -205,21 +234,20 @@ class LlmPriorityRouter:
             finally:
                 self._p0_active -= 1
 
-        # Default P1: live translation
+        # P1: Live Translation — allowed on ANY free slot (id_slot=None), cancels background P2/P3!
         self._p1_active += 1
-        self._cancel_p2_if_running()
+        self._cancel_bg_if_running()
         try:
             async with self._p1_sem:
                 if ensure_running:
                     await self.llama.ensure_running()
-                slot = 1 if self._supports_id_slot else None
                 return await self._post_with_retry(
                     messages=messages,
                     max_tokens=max_tokens,
                     temperature=temperature,
                     json_mode=json_mode,
                     json_schema=json_schema,
-                    id_slot=slot,
+                    id_slot=None,
                     timeout_s=timeout_s,
                 )
         finally:
@@ -255,7 +283,7 @@ class LlmPriorityRouter:
             payload["response_format"] = {"type": "json_object"}
         return payload
 
-    async def _post_cancellable_p2(
+    async def _post_cancellable_bg(
         self,
         *,
         messages: List[Dict[str, str]],
@@ -265,6 +293,7 @@ class LlmPriorityRouter:
         json_schema: Optional[dict],
         id_slot: Optional[int],
         timeout_s: float,
+        tier: int,
     ) -> Tuple[str, int]:
         t0 = time.perf_counter()
         payload = self._build_payload(
@@ -278,7 +307,7 @@ class LlmPriorityRouter:
         req_task = asyncio.create_task(
             self._client.post("/chat/completions", json=payload, timeout=timeout_s)
         )
-        cancel_task = asyncio.create_task(self._p2_cancel_event.wait())
+        cancel_task = asyncio.create_task(self._bg_cancel_event.wait())
         done, pending = await asyncio.wait(
             {req_task, cancel_task},
             return_when=asyncio.FIRST_COMPLETED,
@@ -286,7 +315,12 @@ class LlmPriorityRouter:
         for p in pending:
             p.cancel()
         if cancel_task in done and req_task not in done:
-            raise LlmBusyError("llm_preempted_by_higher_priority")
+            # Suppress unhandled CancelledError noise on cancelled background request.
+            try:
+                await req_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            raise LlmBusyError(f"llm_preempted_p{tier}")
         resp = req_task.result()
         if resp.status_code == 400 and ("id_slot" in payload or "response_format" in payload):
             payload.pop("id_slot", None)
@@ -340,16 +374,23 @@ class LlmPriorityRouter:
                 self.llama.touch()
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 return _extract_content(data), elapsed_ms
-            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+            except httpx.TimeoutException as exc:
+                # NEVER kill/restart llama-server on ReadTimeout — restarting wipes all other
+                # live in-flight translations and causes cascading timeout death spirals!
+                logger.warning("Local LLM request timed out (%s, %.1fs); NOT restarting llama-server", type(exc).__name__, timeout_s)
+                raise RuntimeError(f"llm_timeout: {type(exc).__name__}") from exc
+            except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_exc = exc
                 status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-                retryable = status is None or status >= 500
-                if attempt == 0 and retryable:
+                proc_dead = not getattr(self.llama, "is_running", True)
+                is_conn_death = isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError)) or proc_dead
+                is_server_5xx = status is not None and status >= 500 and status != 503
+                if attempt == 0 and (is_conn_death or is_server_5xx):
                     logger.warning(
-                        "Local LLM request failed (%s); auto-restarting llama-server and retrying once",
-                        type(exc).__name__,
+                        "Local LLM connection/process failure (%s); restarting llama-server once",
+                        type(exc).__name__ if status is None else f"HTTP {status}",
                     )
-                    await self.llama.restart(reason=type(exc).__name__)
+                    await self.llama.restart(reason=type(exc).__name__ if status is None else f"HTTP {status}")
                     continue
                 raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
         raise RuntimeError(f"LLM request failed: {last_exc!r}")
@@ -396,7 +437,7 @@ class LlmPriorityRouter:
         user_prompt = f"{alias_hint}{prev_line}\n\nTranscript:\n{transcript}\n\nReturn JSON now."
 
         raw, latency_ms = await self.complete(
-            priority=2,
+            priority=3,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},

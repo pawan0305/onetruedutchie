@@ -266,7 +266,7 @@ export function Overlay() {
               ? {
                   ...s,
                   dutch,
-                  ...(english !== undefined ? { english } : {}),
+                  ...(typeof english === "string" && english.trim().length > 0 ? { english } : {}),
                 }
               : s,
           ),

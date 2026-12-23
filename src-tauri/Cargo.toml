@@ -1,6 +1,6 @@
 [package]
 name = "onetruedutchie"
-version = "2.1.0"
+version = "2.1.1"
 description = "Private hybrid Apple Silicon + GPU real-time transcription, speaker fingerprinting, translation, live rescue, and sovereign meeting intelligence."
 authors = ["pawan0305"]
 edition = "2021"

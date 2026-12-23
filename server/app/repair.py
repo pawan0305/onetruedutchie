@@ -22,7 +22,7 @@ import uuid
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .config import ServerConfig, filter_glossary_terms
-from .llm_router import LlmPriorityRouter, extract_json_object
+from .llm_router import LlmBusyError, LlmPriorityRouter, extract_json_object
 
 logger = logging.getLogger("dutchie.repair")
 
@@ -372,7 +372,8 @@ class LiveTranscriptRepairer:
         remaining_flags = [f for f in merged_flags if f.lower() not in used_fuzzy_surfs]
         needs_agent_lookup = ambiguous_fuzzy
 
-        # Stage 2B: Tier-A P1 span-only LLM repair ONLY for remaining unresolved suspect spans.
+        # Stage 2B: Tier-A P2 span-only LLM repair ONLY for remaining unresolved suspect spans
+        # (yields cleanly whenever P0 rescue or P1 live translation is active!).
         model_used = "deterministic-fuzzy"
         if remaining_flags and use_llm:
             hint_lines = [f"- '{s}' might be '{c}'" for s, c, _d, _r in fuzzy_hits[:6]]
@@ -397,7 +398,7 @@ class LiveTranscriptRepairer:
             )
             try:
                 raw_resp, _ms = await self.router.complete(
-                    priority=1,
+                    priority=2,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -442,6 +443,8 @@ class LiveTranscriptRepairer:
                                     "evidence_ref": str(ev_ref)[:120] if ev_ref else None,
                                 }
                             )
+            except LlmBusyError:
+                logger.debug("Tier-A LLM repair yielded to active P0/P1 traffic")
             except Exception as exc:
                 logger.debug("Tier-A LLM repair skipped (%s)", exc)
                 needs_agent_lookup = bool(remaining_flags)

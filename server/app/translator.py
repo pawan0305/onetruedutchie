@@ -94,6 +94,22 @@ def needs_mixed_language_translation(
     return False
 
 
+def _clean_translation_output(raw: str, speaker: Optional[str]) -> str:
+    out = raw.strip()
+    for prefix in ("[TRANSLATE]", "Translation:"):
+        if out.startswith(prefix):
+            out = out[len(prefix) :].strip()
+    if speaker and out.startswith(f"{speaker}:"):
+        out = out[len(speaker) + 1 :].strip()
+    if len(out) >= 2 and out[0] == '"' and out[-1] == '"':
+        out = out[1:-1].strip()
+    return out
+
+
+def _norm_cmp(s: str) -> str:
+    return " ".join(WORD_TOKEN_RE.findall(s.lower()))
+
+
 class LocalTranslator:
     """Fast, context-aware P1 local GPU translator routed through LlmPriorityRouter."""
 
@@ -154,22 +170,54 @@ class LocalTranslator:
         else:
             user_prompt = f"[TRANSLATE]\n{cleaned}"
 
-        out, elapsed_ms = await self.router.complete(
-            priority=1,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            max_tokens=384,
-            temperature=0.15,
-            timeout_s=25.0,
-        )
-        out = out.strip()
-        for prefix in ("[TRANSLATE]", "Translation:"):
-            if out.startswith(prefix):
-                out = out[len(prefix) :].strip()
-        if speaker and out.startswith(f"{speaker}:"):
-            out = out[len(speaker) + 1 :].strip()
-        if len(out) >= 2 and out[0] == '"' and out[-1] == '"':
-            out = out[1:-1].strip()
-        return out or cleaned, elapsed_ms
+        clearly_foreign = bool(detected_language) and not languages_match(detected_language, target_language)
+        src_norm = _norm_cmp(cleaned)
+        src_word_count = len(src_norm.split())
+        total_ms = 0
+
+        for attempt in range(2):
+            cur_user = user_prompt
+            if attempt == 1:
+                cur_user = (
+                    f"[TRANSLATE]\n{cleaned}\n\n"
+                    f"CRITICAL: The utterance above is in {detected_language or 'a foreign language'}. "
+                    f"Translate EVERY word into natural {target_language}. Do NOT output empty text or echo the original."
+                )
+            raw_out, elapsed_ms = await self.router.complete(
+                priority=1,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": cur_user},
+                ],
+                max_tokens=384,
+                temperature=0.15 if attempt == 0 else 0.1,
+                timeout_s=45.0,
+            )
+            total_ms += elapsed_ms
+            out = _clean_translation_output(raw_out, speaker)
+            is_empty = not out
+            is_echo = clearly_foreign and src_word_count >= 3 and _norm_cmp(out) == src_norm
+            if not is_empty and not is_echo:
+                return out, total_ms
+            if attempt == 0 and (is_empty or is_echo):
+                logger.warning(
+                    "Translation %s on attempt 1 (src=%s -> tgt=%s, words=%d); retrying once",
+                    "empty" if is_empty else "echoed_source",
+                    detected_language or "unknown",
+                    target_language,
+                    src_word_count,
+                )
+                continue
+            if not is_empty and not clearly_foreign:
+                return out, total_ms
+            reason = "translation_empty" if is_empty else "translation_unchanged"
+            logger.warning(
+                "Translation failed (%s, src=%s -> tgt=%s, words=%d)",
+                reason,
+                detected_language or "unknown",
+                target_language,
+                src_word_count,
+            )
+            raise RuntimeError(reason)
+
+        raise RuntimeError("translation_empty")

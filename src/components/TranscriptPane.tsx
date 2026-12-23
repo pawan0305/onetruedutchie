@@ -593,6 +593,9 @@ const SegmentRow = memo(function SegmentRow({
                   <span className="seg-translating">{seg.dutch}</span>
                 )}
               </div>
+              {showEnglish && seg.translation_error && (
+                <div className="seg-tr-error">Translation unavailable</div>
+              )}
               {showSecondarySource && (
                 <div
                   className="seg-secondary"

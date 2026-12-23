@@ -343,8 +343,15 @@ export function App() {
         patchMeeting(liveId, (prev) => {
           const idx = findSegmentIndexFromEnd(prev.segments, seg.id);
           if (idx >= 0) {
+            const cur = prev.segments[idx];
             const segments = prev.segments.slice();
-            segments[idx] = seg;
+            const keepEnglish =
+              (!seg.english || !seg.english.trim()) &&
+              !!cur.english &&
+              seg.dutch === cur.dutch;
+            segments[idx] = keepEnglish
+              ? { ...seg, english: cur.english, translation_error: cur.translation_error }
+              : seg;
             return { ...prev, segments };
           }
           return { ...prev, segments: [...prev.segments, seg] };
@@ -435,7 +442,7 @@ export function App() {
             raw_dutch: cur.raw_dutch ?? cur.dutch,
             raw_english: cur.raw_english ?? cur.english ?? null,
             dutch,
-            ...(english !== undefined ? { english } : {}),
+            ...(typeof english === "string" && english.trim().length > 0 ? { english } : {}),
             ai_corrections,
           };
           return { ...prev, segments };

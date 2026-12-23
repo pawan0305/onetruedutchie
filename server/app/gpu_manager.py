@@ -24,6 +24,40 @@ from .config import ServerConfig
 logger = logging.getLogger("dutchie.gpu")
 
 
+def build_llama_cmd(
+    cfg: ServerConfig,
+    *,
+    ngl: int,
+    kv_type: str,
+    with_spec: bool,
+) -> list[str]:
+    """Build llama-server argv; guard ngram-mod strictly to full-GPU offload (ngl >= 32)."""
+    base = [
+        cfg.llm_bin,
+        "--model", str(cfg.llm_model_path),
+        "--alias", cfg.llm_model_name,
+        "--host", "127.0.0.1",
+        "--port", str(cfg.llm_port),
+        "--n-gpu-layers", str(ngl),
+        "--ctx-size", str(cfg.llm_ctx_size),
+        "--parallel", str(cfg.llm_parallel),
+        "--kv-unified",
+        "--flash-attn", "on",
+        "--cache-type-k", kv_type,
+        "--cache-type-v", kv_type,
+        "--cache-reuse", str(max(0, cfg.llm_cache_reuse)),
+        "--threads", str(cfg.llm_threads),
+    ]
+    if with_spec and ngl >= 32 and cfg.llm_spec_type.lower() == "ngram-mod":
+        base.extend([
+            "--spec-type", "ngram-mod",
+            "--spec-ngram-mod-n-match", str(cfg.llm_spec_ngram_match),
+            "--spec-ngram-mod-n-min", str(cfg.llm_spec_ngram_min),
+            "--spec-ngram-mod-n-max", str(cfg.llm_spec_ngram_max),
+        ])
+    return base
+
+
 class ManagedLlamaServer:
     """Spawns llama-server on GPU only when needed and terminates it when idle (0 MiB VRAM)."""
 
@@ -145,46 +179,28 @@ class ManagedLlamaServer:
             kv_type = "q8_0" if ngl >= 32 else "q4_0"
 
             def _build_cmd(with_spec: bool) -> list[str]:
-                base = [
-                    self.cfg.llm_bin,
-                    "--model", str(model_path),
-                    "--alias", self.cfg.llm_model_name,
-                    "--host", "127.0.0.1",
-                    "--port", str(self.cfg.llm_port),
-                    "--n-gpu-layers", str(ngl),
-                    "--ctx-size", str(self.cfg.llm_ctx_size),
-                    "--parallel", str(self.cfg.llm_parallel),
-                    "--kv-unified",
-                    "--flash-attn", "on",
-                    "--cache-type-k", kv_type,
-                    "--cache-type-v", kv_type,
-                    "--cache-reuse", str(max(0, self.cfg.llm_cache_reuse)),
-                    "--threads", str(self.cfg.llm_threads),
-                ]
-                if with_spec and self.cfg.llm_spec_type.lower() == "ngram-mod":
-                    base.extend([
-                        "--spec-type", "ngram-mod",
-                        "--spec-ngram-mod-n-match", str(self.cfg.llm_spec_ngram_match),
-                        "--spec-ngram-mod-n-min", str(self.cfg.llm_spec_ngram_min),
-                        "--spec-ngram-mod-n-max", str(self.cfg.llm_spec_ngram_max),
-                    ])
-                return base
+                return build_llama_cmd(self.cfg, ngl=ngl, kv_type=kv_type, with_spec=with_spec)
 
             env = os.environ.copy()
             llama_dir = os.path.dirname(self.cfg.llm_bin)
             prev_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{llama_dir}:{prev_ld}" if prev_ld else llama_dir
 
+            # Only enable ngram-mod speculative decoding when GPU offload is full (ngl >= 32).
+            # On partial CPU/GPU splits (e.g. ngl=24 co-resident with Whisper Turbo), verifying 64 drafted
+            # tokens across 12 CPU layers pegs CPU at ~460% and triggers thermal throttling (87C / 6.5 t/s).
+            spec_eligible = self._spec_supported and ngl >= 32
             for attempt in range(2):
-                use_spec = self._spec_supported and attempt == 0
+                use_spec = spec_eligible and attempt == 0
                 cmd = _build_cmd(use_spec)
+                spec_label = "ngram-mod" if use_spec else ("off(ngl<32)" if (self._spec_supported and ngl < 32) else "off")
                 logger.info(
                     "Waking local GPU LLM (%s, ngl=%d, ctx=%d, kv=%s, spec=%s)...",
                     self.cfg.llm_model_name,
                     ngl,
                     self.cfg.llm_ctx_size,
                     kv_type,
-                    "ngram-mod" if use_spec else "off",
+                    spec_label,
                 )
                 t0 = time.perf_counter()
                 self._starting = True

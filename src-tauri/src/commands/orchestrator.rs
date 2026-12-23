@@ -488,6 +488,7 @@ pub async fn run_private_server(
                 );
                 if should_stop {
                     tracing::info!(meeting_id = %meeting_id, "auto-stopping silent runaway recording");
+                    handle.cancel.cancel();
                     break;
                 }
             }
@@ -678,6 +679,8 @@ pub async fn run_deepgram(
                     &mut auto_stop_deadline,
                     &mut last_countdown_sec,
                 ) {
+                    tracing::info!(meeting_id = %meeting_id, "auto-stopping silent runaway recording");
+                    handle.cancel.cancel();
                     break;
                 }
             }
@@ -694,6 +697,18 @@ async fn finalize_meeting(
     meeting: &Arc<RwLock<Meeting>>,
     meeting_id: Uuid,
 ) {
+    // Always stop the sidecar and cancel background WS/forwarder/OCR loops on EVERY exit path
+    // (including silence auto-stop or stream EOF) so no orphan sidecar or reconnect storm lingers.
+    let ctrl_opt = handle.sidecar_ctrl.read().clone();
+    if let Some(ctrl) = ctrl_opt {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            ctrl.send_json(json!({ "cmd": "stop" })),
+        )
+        .await;
+    }
+    handle.cancel.cancel();
+
     {
         let mut m = meeting.write();
         m.ended_at = Some(Utc::now());
@@ -1005,19 +1020,7 @@ async fn handle_server_event(
                         if seg.user_edited {
                             (mid, None, None)
                         } else {
-                            if seg.raw_dutch.is_none() {
-                                seg.raw_dutch = Some(seg.dutch.clone());
-                            }
-                            if seg.raw_english.is_none() && seg.english.is_some() {
-                                seg.raw_english = seg.english.clone();
-                            }
-                            let raw_snap = seg.raw_dutch.clone().unwrap_or_else(|| seg.dutch.clone());
-                            if !repaired_text.trim().is_empty() {
-                                seg.dutch = repaired_text;
-                            }
-                            if let Some(en) = english.filter(|s| !s.trim().is_empty()) {
-                                seg.english = Some(en);
-                            }
+                            let raw_snap = apply_repaired_fields(seg, &repaired_text, english);
                             for e in edits {
                                 let cid = if e.id.trim().is_empty() {
                                     Uuid::new_v4().to_string()
@@ -1038,14 +1041,7 @@ async fn handle_server_event(
                                     });
                                 }
                             }
-                            let payload = json!({
-                                "meeting_id": mid,
-                                "segment_id": id,
-                                "dutch": seg.dutch,
-                                "english": seg.english,
-                                "ai_corrections": seg.ai_corrections,
-                                "needs_agent_lookup": needs_agent_lookup,
-                            });
+                            let payload = build_segment_repaired_payload(mid, seg, needs_agent_lookup);
                             (mid, Some(payload), Some(raw_snap))
                         }
                     } else {
@@ -1079,10 +1075,13 @@ async fn handle_server_event(
             error,
         } => {
             if let Ok(id) = Uuid::parse_str(&segment_id) {
-                if let Some(en) = &translation {
+                if let Some(err) = error.as_deref().filter(|s| !s.trim().is_empty()) {
+                    tracing::warn!(segment_id = %id, error = %err, "server translation failed");
+                }
+                if let Some(en) = translation.as_deref().filter(|s| !s.trim().is_empty()) {
                     let mut m = meeting.write();
                     if let Some(s) = m.segments.iter_mut().rev().find(|s| s.id == id) {
-                        s.english = Some(en.clone());
+                        s.english = Some(en.to_string());
                         dirty.store(true, Ordering::Release);
                     }
                 }
@@ -1481,4 +1480,102 @@ fn lang_matches_target(lang: &Option<String>, target: &str) -> bool {
         _ => tgt.get(..2).unwrap_or(""),
     };
     det_base == tgt_code
+}
+
+pub(crate) fn apply_repaired_fields(
+    seg: &mut Segment,
+    repaired_text: &str,
+    english: Option<String>,
+) -> String {
+    let prev_dutch = seg.dutch.clone();
+    if seg.raw_dutch.is_none() {
+        seg.raw_dutch = Some(prev_dutch.clone());
+    }
+    if seg.raw_english.is_none() && seg.english.is_some() {
+        seg.raw_english = seg.english.clone();
+    }
+    let raw_snap = seg.raw_dutch.clone().unwrap_or_else(|| prev_dutch.clone());
+    if !repaired_text.trim().is_empty() {
+        seg.dutch = repaired_text.to_string();
+    }
+    if let Some(en) = english.filter(|s| !s.trim().is_empty()) {
+        seg.english = Some(en);
+    } else if !repaired_text.trim().is_empty() && seg.english.as_deref() == Some(prev_dutch.as_str()) {
+        // Keep same-language English segments synchronized with repaired text.
+        seg.english = Some(seg.dutch.clone());
+    }
+    raw_snap
+}
+
+pub(crate) fn build_segment_repaired_payload(
+    meeting_id: Uuid,
+    seg: &Segment,
+    needs_agent_lookup: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("meeting_id".into(), json!(meeting_id));
+    obj.insert("segment_id".into(), json!(seg.id));
+    obj.insert("dutch".into(), json!(seg.dutch));
+    if let Some(en) = seg.english.as_deref().filter(|s| !s.trim().is_empty()) {
+        obj.insert("english".into(), json!(en));
+    }
+    obj.insert("ai_corrections".into(), json!(seg.ai_corrections));
+    obj.insert("needs_agent_lookup".into(), json!(needs_agent_lookup));
+    serde_json::Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_seg(dutch: &str, english: Option<&str>) -> Segment {
+        Segment {
+            id: Uuid::new_v4(),
+            started_at: Utc::now(),
+            dutch: dutch.into(),
+            english: english.map(str::to_string),
+            speaker: None,
+            speaker_id: None,
+            speaker_profile_id: None,
+            speaker_cluster_id: None,
+            speaker_color: None,
+            speaker_confidence: None,
+            channel: Some("sys".into()),
+            language: Some("nl".into()),
+            is_self: false,
+            stable_text: None,
+            bookmarked: false,
+            user_edited: false,
+            manual_speaker_lock: false,
+            offset_ms: Some(0),
+            revision: Some("draft".into()),
+            raw_dutch: None,
+            raw_english: None,
+            words: vec![],
+            avg_logprob: None,
+            confidence_source: None,
+            ai_corrections: vec![],
+            is_final: true,
+        }
+    }
+
+    #[test]
+    fn repaired_payload_omits_null_english_and_preserves_existing_translation() {
+        let mid = Uuid::new_v4();
+        let mut pending = mk_seg("We testen Kubernetis", None);
+        apply_repaired_fields(&mut pending, "We testen Kubernetes", None);
+        let p1 = build_segment_repaired_payload(mid, &pending, false);
+        assert!(p1.get("english").is_none(), "must omit english when None");
+
+        let mut translated = mk_seg("We testen Kubernetis", Some("We are testing Kubernetes"));
+        apply_repaired_fields(&mut translated, "We testen Kubernetes", None);
+        assert_eq!(translated.english.as_deref(), Some("We are testing Kubernetes"));
+        let p2 = build_segment_repaired_payload(mid, &translated, false);
+        assert_eq!(p2["english"], "We are testing Kubernetes");
+
+        let mut same_lang = mk_seg("We deploy Kubernetis", Some("We deploy Kubernetis"));
+        apply_repaired_fields(&mut same_lang, "We deploy Kubernetes", None);
+        assert_eq!(same_lang.english.as_deref(), Some("We deploy Kubernetes"));
+        assert_eq!(same_lang.raw_dutch.as_deref(), Some("We deploy Kubernetis"));
+    }
 }

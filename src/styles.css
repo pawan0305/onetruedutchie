@@ -3765,3 +3765,10 @@ mark.search-hl {
   color: var(--muted);
   line-height: 1.48;
 }
+
+.seg-tr-error {
+  font-size: 11px;
+  color: var(--muted);
+  font-style: italic;
+  margin-top: 2px;
+}

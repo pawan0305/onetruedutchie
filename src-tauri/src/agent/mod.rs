@@ -736,19 +736,26 @@ pub async fn maybe_escalate_repair(
         if seg.user_edited {
             return;
         }
+        let prev_dutch = seg.dutch.clone();
         if seg.raw_dutch.is_none() {
-            seg.raw_dutch = Some(seg.dutch.clone());
+            seg.raw_dutch = Some(prev_dutch.clone());
         }
         seg.dutch = updated_text.clone();
+        // Sync same-language English segments when repair updates the source text.
+        if seg.english.as_deref() == Some(prev_dutch.as_str()) {
+            seg.english = Some(updated_text.clone());
+        }
         seg.ai_corrections.extend(applied);
-        json!({
-            "meeting_id": meeting_id,
-            "segment_id": segment_id,
-            "dutch": seg.dutch,
-            "english": seg.english,
-            "ai_corrections": seg.ai_corrections,
-            "needs_agent_lookup": false,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("meeting_id".into(), json!(meeting_id));
+        obj.insert("segment_id".into(), json!(segment_id));
+        obj.insert("dutch".into(), json!(seg.dutch));
+        if let Some(en) = seg.english.as_deref().filter(|s| !s.trim().is_empty()) {
+            obj.insert("english".into(), json!(en));
+        }
+        obj.insert("ai_corrections".into(), json!(seg.ai_corrections));
+        obj.insert("needs_agent_lookup".into(), json!(false));
+        serde_json::Value::Object(obj)
     };
     handle.mark_dirty();
     state.emit_main("segment:repaired", emit_payload);

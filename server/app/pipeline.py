@@ -1114,8 +1114,12 @@ class StreamingPipeline:
                             existing_gloss_low.add(to_term.lower())
 
             repaired_english: Optional[str] = None
+            text_changed = bool(edits) and repaired_text.strip().lower() != raw_text.strip().lower()
+            router = getattr(self.translator, "router", None)
+            queue_busy = bool(router is not None and getattr(router, "has_high_priority_active", lambda: False)())
             if (
-                edits
+                text_changed
+                and not queue_busy
                 and self.scfg.translate
                 and needs_mixed_language_translation(repaired_text, language, self.scfg.target_language)
             ):
@@ -1132,17 +1136,19 @@ class StreamingPipeline:
                     repaired_english = None
 
             if not self._closed:
-                await self.send_json(
-                    {
-                        "type": "segment_repaired",
-                        "segment_id": seg_id,
-                        "edits": edits,
-                        "repaired_text": repaired_text,
-                        "english": repaired_english,
-                        "needs_agent_lookup": needs_agent,
-                        "flagged_spans": flagged,
-                    }
-                )
+                msg = {
+                    "type": "segment_repaired",
+                    "segment_id": seg_id,
+                    "edits": edits,
+                    "repaired_text": repaired_text,
+                    "needs_agent_lookup": needs_agent,
+                    "flagged_spans": flagged,
+                }
+                # Omit `english` unless we actually produced a non-empty re-translation
+                # so existing translations are never wiped to null.
+                if repaired_english and repaired_english.strip():
+                    msg["english"] = repaired_english
+                await self.send_json(msg)
         except asyncio.CancelledError:
             pass
         except Exception as exc:
