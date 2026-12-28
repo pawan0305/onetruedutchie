@@ -759,6 +759,23 @@ export function SettingsModal({
                     <span className="slider" />
                   </label>
                 </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Sound cues</div>
+                    <div className="sr-sub">
+                      Subtle knock sound on start &amp; release.
+                    </div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.dictation_sound_enabled ?? true}
+                      onChange={(e) => updateDictation({ soundEnabled: e.target.checked })}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
               </div>
 
               <div className="settings-group">

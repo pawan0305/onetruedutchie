@@ -398,6 +398,7 @@ export interface SettingsView {
   dictation_trigger?: DictationTrigger;
   dictation_auto_paste?: boolean;
   dictation_instant_cpu?: boolean;
+  dictation_sound_enabled?: boolean;
   accessibility_trusted?: boolean;
 }
 

@@ -202,7 +202,7 @@ async def lifespan(_app: FastAPI):
         await runtime.router.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="2.2.0", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="2.2.2", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -271,7 +271,7 @@ async def health():
     gpu_state = "active" if (stt_loaded or llm_loaded) else "sleeping"
     return {
         "ok": True,
-        "version": "2.2.0",
+        "version": "2.2.2",
         "gpu_state": gpu_state,
         "stt_loaded": stt_loaded,
         "stt_loading": stt_loading,

@@ -24,6 +24,7 @@ pub async fn set_dictation_settings(
     trigger: Option<String>,
     auto_paste: Option<bool>,
     instant_cpu: Option<bool>,
+    sound_enabled: Option<bool>,
 ) -> Result<SettingsView, String> {
     tokio::task::spawn_blocking(move || {
         settings::set_dictation_settings(DictationSettingsPatch {
@@ -32,6 +33,7 @@ pub async fn set_dictation_settings(
             trigger,
             auto_paste,
             instant_cpu,
+            sound_enabled,
         })
     })
     .await

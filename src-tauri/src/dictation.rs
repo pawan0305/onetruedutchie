@@ -282,6 +282,10 @@ pub fn start_dictation_sync(
 
     tracing::info!(session_id, trigger, %mode, during_meeting, "dictation started");
 
+    if settings::read_dictation_sound_enabled() {
+        macos_window::play_dictation_cue(true);
+    }
+
     // Always order pill front BEFORE emitting listening state.
     macos_window::show_dictation_pill(&state.app_handle);
     emit_state(state, "listening", &mode, trigger, during_meeting, None, None);
@@ -377,6 +381,7 @@ async fn run_session(
     stop_fut.as_mut().enable();
 
     let mut draining_until: Option<tokio::time::Instant> = None;
+    let mut stop_cue_played = false;
     let mut cancelled = false;
     loop {
         if cancel.is_cancelled() {
@@ -384,9 +389,16 @@ async fn run_session(
             break;
         }
         if pcm.len() >= MAX_CLIP_BYTES {
+            if !stop_cue_played && settings::read_dictation_sound_enabled() {
+                macos_window::play_dictation_cue(false);
+            }
             break;
         }
         if draining_until.is_none() && stop_signal.is_stopped() {
+            if !stop_cue_played && settings::read_dictation_sound_enabled() {
+                stop_cue_played = true;
+                macos_window::play_dictation_cue(false);
+            }
             draining_until = Some(tokio::time::Instant::now() + Duration::from_millis(TAIL_DRAIN_MS));
         }
         tokio::select! {
@@ -395,6 +407,10 @@ async fn run_session(
                 break;
             }
             _ = &mut stop_fut, if draining_until.is_none() => {
+                if !stop_cue_played && settings::read_dictation_sound_enabled() {
+                    stop_cue_played = true;
+                    macos_window::play_dictation_cue(false);
+                }
                 draining_until = Some(tokio::time::Instant::now() + Duration::from_millis(TAIL_DRAIN_MS));
             }
             _ = async {
@@ -406,6 +422,9 @@ async fn run_session(
                 break;
             }
             _ = tokio::time::sleep_until(max_deadline) => {
+                if !stop_cue_played && settings::read_dictation_sound_enabled() {
+                    macos_window::play_dictation_cue(false);
+                }
                 break;
             }
             _ = silence_tick.tick() => {
@@ -414,6 +433,9 @@ async fn run_session(
                     && saw_speech
                     && last_speech_at.elapsed() >= Duration::from_millis(HANDS_FREE_SILENCE_STOP_MS)
                 {
+                    if settings::read_dictation_sound_enabled() {
+                        macos_window::play_dictation_cue(false);
+                    }
                     break;
                 }
             }

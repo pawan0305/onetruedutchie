@@ -174,7 +174,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v2.2.1 starting");
+    tracing::info!("OneTrueDutchie v2.2.2 starting");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())

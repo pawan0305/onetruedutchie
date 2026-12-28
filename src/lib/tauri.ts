@@ -463,6 +463,7 @@ export const api = {
     trigger?: DictationTrigger;
     autoPaste?: boolean;
     instantCpu?: boolean;
+    soundEnabled?: boolean;
   }) =>
     invoke<SettingsView>("set_dictation_settings", {
       enabled: cfg.enabled,
@@ -470,6 +471,7 @@ export const api = {
       trigger: cfg.trigger,
       autoPaste: cfg.autoPaste,
       instantCpu: cfg.instantCpu,
+      soundEnabled: cfg.soundEnabled,
     }),
   getAccessibilityStatus: () =>
     invoke<{ trusted: boolean }>("get_accessibility_status"),

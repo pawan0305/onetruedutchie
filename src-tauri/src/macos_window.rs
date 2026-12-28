@@ -1183,6 +1183,123 @@ pub fn spawn_dictation_ptt_monitor(
 ) {
 }
 
+// ---------- Synthesized In-Memory Tactile Wooden Knock Cue (`v2.2.2`) ----------
+
+fn build_knock_wav(is_start: bool) -> Vec<u8> {
+    const SR: u32 = 44_100;
+    const DURATION_MS: usize = 24;
+    let num_samples: usize = (SR as usize * DURATION_MS) / 1000; // 1058 samples (~24 ms)
+
+    let (f_start, f_end, tau_s, pitch_tau_s, peak, harm_mix, harm_ratio) = if is_start {
+        (520.0f64, 210.0f64, 0.0055f64, 0.0060f64, 0.35f64, 0.18f64, 2.08f64)
+    } else {
+        (360.0f64, 150.0f64, 0.0065f64, 0.0070f64, 0.28f64, 0.14f64, 2.04f64)
+    };
+
+    let attack_s = 0.0015f64;
+    let tail_taper_samples = (SR as usize * 2) / 1000; // 2 ms clean zero-fade tail
+    let mut phase = 0.0f64;
+    let mut phase_h = 0.0f64;
+    let two_pi = std::f64::consts::TAU;
+
+    let mut samples = Vec::with_capacity(num_samples);
+    for i in 0..num_samples {
+        let t = i as f64 / SR as f64;
+        let freq = f_end + (f_start - f_end) * (-t / pitch_tau_s).exp();
+        phase += two_pi * freq / SR as f64;
+        phase_h += two_pi * (freq * harm_ratio) / SR as f64;
+
+        let attack = if t < attack_s {
+            (0.5 * std::f64::consts::PI * (t / attack_s)).sin()
+        } else {
+            1.0
+        };
+        let decay = (-t / tau_s).exp();
+        let rem = num_samples.saturating_sub(i);
+        let tail = if rem <= tail_taper_samples {
+            (rem.saturating_sub(1)) as f64 / tail_taper_samples as f64
+        } else {
+            1.0
+        };
+
+        let body = (1.0 - harm_mix) * phase.sin() + harm_mix * phase_h.sin();
+        let val = (body * attack * decay * tail * peak).clamp(-0.98, 0.98);
+        samples.push((val * i16::MAX as f64).round() as i16);
+    }
+
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&SR.to_le_bytes());
+    wav.extend_from_slice(&(SR * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    wav
+}
+
+/// Play a tiny, subtle synthesized wooden knock on dictation start (`true`) or release (`false`).
+/// Non-blocking, zero asset files, zero subprocesses, zero extra crates.
+#[cfg(target_os = "macos")]
+pub fn play_dictation_cue(is_start: bool) {
+    static START_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    static STOP_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let wav: &'static [u8] = if is_start {
+        START_WAV.get_or_init(|| build_knock_wav(true))
+    } else {
+        STOP_WAV.get_or_init(|| build_knock_wav(false))
+    };
+    let vol: f32 = if is_start { 0.28 } else { 0.24 };
+
+    let _ = std::thread::Builder::new()
+        .name("dictation-cue".into())
+        .spawn(move || {
+            use objc2::rc::autoreleasepool;
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send};
+
+            autoreleasepool(|_| {
+                // SAFETY: Valid AppKit NSData + NSSound lifecycle; keeps NSSound retained
+                // across playback duration so CoreAudio never cuts off the 24 ms knock.
+                unsafe {
+                    let data: *mut AnyObject = msg_send![
+                        class!(NSData),
+                        dataWithBytes: wav.as_ptr(),
+                        length: wav.len()
+                    ];
+                    if data.is_null() {
+                        return;
+                    }
+                    let alloc: *mut AnyObject = msg_send![class!(NSSound), alloc];
+                    let sound: *mut AnyObject = msg_send![alloc, initWithData: data];
+                    if sound.is_null() {
+                        return;
+                    }
+                    let _: () = msg_send![sound, setVolume: vol];
+                    let started: bool = msg_send![sound, play];
+                    if started {
+                        std::thread::sleep(Duration::from_millis(90));
+                    }
+                    let _: () = msg_send![sound, release];
+                }
+            });
+        });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn play_dictation_cue(_is_start: bool) {}
+
 // ---------- macOS System Sleep Observer (`IORegisterForSystemPower`) ----------
 
 #[cfg(target_os = "macos")]
@@ -1537,5 +1654,39 @@ mod tests {
             therm.as_str(),
             "nominal" | "fair" | "serious" | "critical"
         ));
+    }
+
+    #[test]
+    fn dictation_knock_wavs_are_valid_subtle_and_short() {
+        fn inspect(wav: &[u8]) -> (usize, i16, i16, usize) {
+            assert!(wav.len() > 44);
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            assert_eq!(&wav[36..40], b"data");
+            let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize;
+            assert_eq!(data_len, wav.len() - 44);
+            let samples: Vec<i16> = wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let peak = samples.iter().map(|s| s.saturating_abs()).max().unwrap_or(0);
+            let last = samples.last().copied().unwrap_or(0);
+            let zc = samples
+                .windows(2)
+                .filter(|w| (w[0] < 0 && w[1] >= 0) || (w[0] >= 0 && w[1] < 0))
+                .count();
+            (samples.len(), peak, last, zc)
+        }
+
+        let (n_start, peak_start, last_start, zc_start) = inspect(&build_knock_wav(true));
+        let (n_stop, peak_stop, last_stop, zc_stop) = inspect(&build_knock_wav(false));
+
+        assert!((1000..=1150).contains(&n_start)); // ~24 ms @ 44.1 kHz
+        assert!((1000..=1150).contains(&n_stop));
+        assert!(peak_start > 2_000 && peak_start < 15_000); // subtle, never clipping
+        assert!(peak_stop > 1_500 && peak_stop < peak_start); // release gentler than start
+        assert_eq!(last_start, 0);
+        assert_eq!(last_stop, 0);
+        assert!(zc_start > zc_stop); // start knock higher pitched than release knock
     }
 }

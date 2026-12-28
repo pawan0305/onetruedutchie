@@ -154,6 +154,8 @@ pub struct ApiKeys {
     pub dictation_auto_paste: bool,
     #[serde(default = "default_true")]
     pub dictation_instant_cpu: bool,
+    #[serde(default = "default_true")]
+    pub dictation_sound_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +264,7 @@ impl Default for ApiKeys {
             dictation_trigger: default_dictation_trigger(),
             dictation_auto_paste: true,
             dictation_instant_cpu: true,
+            dictation_sound_enabled: true,
         }
     }
 }
@@ -387,6 +390,8 @@ pub struct SettingsView {
     pub dictation_auto_paste: bool,
     #[serde(default = "default_true")]
     pub dictation_instant_cpu: bool,
+    #[serde(default = "default_true")]
+    pub dictation_sound_enabled: bool,
     #[serde(default)]
     pub accessibility_trusted: bool,
     /// True when BOTH STT and LLM are routed strictly to private / local endpoints.
@@ -604,6 +609,7 @@ pub fn settings_view() -> Result<SettingsView> {
         dictation_trigger: normalize_dictation_trigger(&keys.dictation_trigger).to_string(),
         dictation_auto_paste: keys.dictation_auto_paste,
         dictation_instant_cpu: keys.dictation_instant_cpu,
+        dictation_sound_enabled: keys.dictation_sound_enabled,
         accessibility_trusted: crate::macos_window::is_accessibility_trusted(),
         is_fully_private: stt_private && llm_private,
         ready_to_start: stt_ready && llm_ready,
@@ -770,6 +776,7 @@ pub fn read_dictation_trigger() -> String {
 }
 pub fn read_dictation_auto_paste() -> bool { cache().read().dictation_auto_paste }
 pub fn read_dictation_instant_cpu() -> bool { cache().read().dictation_instant_cpu }
+pub fn read_dictation_sound_enabled() -> bool { cache().read().dictation_sound_enabled }
 
 #[derive(Default)]
 pub struct DictationSettingsPatch {
@@ -778,6 +785,7 @@ pub struct DictationSettingsPatch {
     pub trigger: Option<String>,
     pub auto_paste: Option<bool>,
     pub instant_cpu: Option<bool>,
+    pub sound_enabled: Option<bool>,
 }
 
 pub fn set_dictation_settings(patch: DictationSettingsPatch) -> Result<()> {
@@ -796,6 +804,9 @@ pub fn set_dictation_settings(patch: DictationSettingsPatch) -> Result<()> {
         }
         if let Some(v) = patch.instant_cpu {
             keys.dictation_instant_cpu = v;
+        }
+        if let Some(v) = patch.sound_enabled {
+            keys.dictation_sound_enabled = v;
         }
     })
 }
