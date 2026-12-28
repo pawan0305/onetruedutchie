@@ -166,7 +166,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v2.1.3 starting");
+    tracing::info!("OneTrueDutchie v2.1.4 starting");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -307,6 +307,8 @@ pub fn run() {
             commands::meetings::get_meeting_summaries,
             commands::meetings::get_meeting_beats,
             commands::meetings::get_meeting_slides,
+            commands::meetings::delete_meeting_slide,
+            commands::meetings::delete_all_meeting_slides,
             commands::meetings::get_meeting_audio_info,
             commands::meetings::delete_meeting_audio,
             commands::meetings::wipe_all_audio,

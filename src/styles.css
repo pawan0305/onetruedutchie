@@ -1790,6 +1790,14 @@ kbd {
   opacity: 1;
 }
 
+.doc-section-head,
+.inspector-slides-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .doc-section-label {
   display: inline-flex;
   align-items: center;
@@ -1806,16 +1814,63 @@ kbd {
   padding-bottom: 4px;
 }
 
-.slide-thumb-card {
+.slide-thumb-wrap {
   position: relative;
   flex: 0 0 148px;
   height: 92px;
+}
+
+.slide-thumb-card {
+  position: relative;
+  width: 100%;
+  height: 100%;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--border);
   background: var(--surface);
   padding: 0;
   cursor: pointer;
+}
+
+.slide-thumb-wrap:hover .slide-thumb-card,
+.inspector-slide-wrap:hover .inspector-slide-card {
+  border-color: var(--border-strong);
+}
+
+.slide-delete-fab {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: rgba(12, 14, 19, 0.84);
+  color: var(--text-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms, background 120ms, color 120ms, border-color 120ms;
+}
+
+.slide-thumb-wrap:hover .slide-delete-fab,
+.slide-thumb-wrap:focus-within .slide-delete-fab,
+.inspector-slide-wrap:hover .slide-delete-fab,
+.inspector-slide-wrap:focus-within .slide-delete-fab {
+  opacity: 1;
+}
+
+.slide-delete-fab:hover {
+  background: var(--danger-soft);
+  border-color: rgba(229, 83, 83, 0.5);
+  color: #fecaca;
+}
+
+.inspector-slide-wrap {
+  position: relative;
 }
 
 .slide-thumb-card img {
@@ -1869,6 +1924,7 @@ kbd {
 }
 
 .inspector-slide-card {
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -3210,6 +3266,23 @@ mark.search-hl {
   line-height: 1.5;
   color: var(--text-soft);
   white-space: pre-wrap;
+}
+
+.slide-modal-foot {
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.slide-delete-btn {
+  color: #fca5a5;
+  border-color: rgba(229, 83, 83, 0.35);
+}
+
+.slide-delete-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: rgba(229, 83, 83, 0.55);
+  color: #fecaca;
 }
 
 /* ---------- VU Meter ---------- */

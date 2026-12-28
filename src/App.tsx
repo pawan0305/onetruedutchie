@@ -100,6 +100,7 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showSpeakers, setShowSpeakers] = useState(false);
   const [previewSlide, setPreviewSlide] = useState<MeetingSlide | null>(null);
+  const previewListRef = useRef<MeetingSlide[]>([]);
   const [mergeSource, setMergeSource] = useState<MeetingSummaryRow | null>(null);
   const [dossierAnchor, setDossierAnchor] = useState<{
     name: string;
@@ -482,6 +483,40 @@ export function App() {
         setLiveSlides((prev) =>
           prev.some((s) => s.id === slide.id) ? prev : [...prev, slide],
         );
+        if (
+          previewListRef.current.length > 0 &&
+          previewListRef.current[0].meeting_id === slide.meeting_id &&
+          !previewListRef.current.some((s) => s.id === slide.id)
+        ) {
+          previewListRef.current = [...previewListRef.current, slide];
+        }
+      }),
+    );
+
+    register(
+      on("slide:deleted", ({ meeting_id, slide_id }) => {
+        setLiveSlides((prev) =>
+          prev.filter((s) => !(s.meeting_id === meeting_id && s.id === slide_id)),
+        );
+        const list = previewListRef.current;
+        const idx = list.findIndex((s) => s.meeting_id === meeting_id && s.id === slide_id);
+        const nextList = idx >= 0 ? list.filter((s) => !(s.meeting_id === meeting_id && s.id === slide_id)) : list;
+        previewListRef.current = nextList;
+        setPreviewSlide((cur) => {
+          if (!cur || cur.meeting_id !== meeting_id || cur.id !== slide_id) return cur;
+          if (nextList.length === 0) return null;
+          return nextList[Math.min(Math.max(0, idx), nextList.length - 1)] ?? null;
+        });
+      }),
+    );
+
+    register(
+      on("slides:cleared", ({ meeting_id }) => {
+        setLiveSlides((prev) => prev.filter((s) => s.meeting_id !== meeting_id));
+        if (previewListRef.current.some((s) => s.meeting_id === meeting_id)) {
+          previewListRef.current = [];
+        }
+        setPreviewSlide((cur) => (cur?.meeting_id === meeting_id ? null : cur));
       }),
     );
 
@@ -879,6 +914,67 @@ export function App() {
     [pushError, refreshHistory],
   );
 
+  const openSlidePreview = useCallback((slide: MeetingSlide, list?: MeetingSlide[]) => {
+    if (list && list.length > 0) {
+      previewListRef.current = list;
+    } else if (liveMeetingRef.current?.id === slide.meeting_id) {
+      previewListRef.current = [];
+    } else {
+      previewListRef.current = [slide];
+    }
+    setPreviewSlide(slide);
+  }, []);
+
+  const deleteSlide = useCallback(
+    async (meetingId: string, slideId: string) => {
+      try {
+        await api.deleteMeetingSlide(meetingId, slideId);
+        setLiveSlides((prev) =>
+          prev.filter((s) => !(s.meeting_id === meetingId && s.id === slideId)),
+        );
+        const list = previewListRef.current;
+        const idx = list.findIndex((s) => s.meeting_id === meetingId && s.id === slideId);
+        if (idx >= 0) {
+          const nextList = list.filter((s) => !(s.meeting_id === meetingId && s.id === slideId));
+          previewListRef.current = nextList;
+          setPreviewSlide((cur) => {
+            if (!cur || cur.meeting_id !== meetingId || cur.id !== slideId) return cur;
+            if (nextList.length === 0) return null;
+            return nextList[Math.min(idx, nextList.length - 1)] ?? null;
+          });
+        } else {
+          setPreviewSlide((cur) =>
+            cur?.meeting_id === meetingId && cur.id === slideId ? null : cur,
+          );
+        }
+        refreshHistory();
+        showToast("Slide deleted", "success");
+      } catch (err) {
+        pushError(`Delete slide: ${err}`);
+      }
+    },
+    [pushError, refreshHistory, showToast],
+  );
+
+  const clearAllSlides = useCallback(
+    async (meetingId: string) => {
+      try {
+        const res = await api.deleteAllMeetingSlides(meetingId);
+        setLiveSlides((prev) => prev.filter((s) => s.meeting_id !== meetingId));
+        if (previewListRef.current.some((s) => s.meeting_id === meetingId)) {
+          previewListRef.current = [];
+        }
+        setPreviewSlide((cur) => (cur?.meeting_id === meetingId ? null : cur));
+        refreshHistory();
+        const n = res.deleted_count;
+        showToast(`Cleared ${n} ${n === 1 ? "slide" : "slides"}`, "success");
+      } catch (err) {
+        pushError(`Clear slides: ${err}`);
+      }
+    },
+    [pushError, refreshHistory, showToast],
+  );
+
   const mergeHistoryMeetings = useCallback(
     async (source: string, target: string) => {
       try {
@@ -1232,7 +1328,7 @@ export function App() {
               onCiteSegment={(sid) =>
                 setHighlightSegment({ id: sid, tick: Date.now() })
               }
-              onOpenSlide={setPreviewSlide}
+              onOpenSlide={openSlidePreview}
               onError={pushError}
             />
           )}
@@ -1262,7 +1358,9 @@ export function App() {
               onReidentifySpeakers={reidentifySpeakers}
               onAsk={ask}
               onClickSpeakerPill={(name, rect) => setDossierAnchor({ name, rect })}
-              onOpenSlide={setPreviewSlide}
+              onOpenSlide={openSlidePreview}
+              onDeleteSlide={deleteSlide}
+              onClearSlides={clearAllSlides}
               onRequestMerge={
                 !running || viewedMeeting.id !== liveMeeting?.id
                   ? openMergeForCurrent
@@ -1387,7 +1485,11 @@ export function App() {
       {previewSlide && (
         <SlidePreviewModal
           slide={previewSlide}
-          onClose={() => setPreviewSlide(null)}
+          onDelete={(sl) => deleteSlide(sl.meeting_id, sl.id)}
+          onClose={() => {
+            previewListRef.current = [];
+            setPreviewSlide(null);
+          }}
         />
       )}
 

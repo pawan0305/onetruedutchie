@@ -46,7 +46,7 @@ interface Props {
   onSegmentEdited: (updated: Segment, addedKeyword?: string) => void;
   onReidentifySpeakers: () => Promise<number>;
   onCiteSegment: (segmentId: string) => void;
-  onOpenSlide: (slide: MeetingSlide) => void;
+  onOpenSlide: (slide: MeetingSlide, list?: MeetingSlide[]) => void;
   onError: (msg: string) => void;
 }
 
@@ -260,7 +260,7 @@ export const LiveFocusView = memo(function LiveFocusView({
           onToggleBookmark={onToggleBookmark}
           onSegmentEdited={onSegmentEdited}
           onReidentifySpeakers={onReidentifySpeakers}
-          onOpenSlide={onOpenSlide}
+          onOpenSlide={(sl) => onOpenSlide(sl, slides)}
           onError={onError}
         />
       </div>

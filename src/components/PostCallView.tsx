@@ -40,6 +40,7 @@ import {
   SendIcon,
   ShieldIcon,
   SparkleIcon,
+  TrashIcon,
   UsersIcon,
 } from "./Icons";
 
@@ -67,7 +68,9 @@ interface Props {
   onReidentifySpeakers: () => Promise<number>;
   onAsk: (question: string) => Promise<void>;
   onClickSpeakerPill: (name: string, rect: DOMRect) => void;
-  onOpenSlide: (slide: MeetingSlide) => void;
+  onOpenSlide: (slide: MeetingSlide, list?: MeetingSlide[]) => void;
+  onDeleteSlide?: (meetingId: string, slideId: string) => Promise<void> | void;
+  onClearSlides?: (meetingId: string) => Promise<void> | void;
   onRequestMerge?: () => void;
   onToast: (msg: string) => void;
   onError: (msg: string) => void;
@@ -114,6 +117,8 @@ export const PostCallView = memo(function PostCallView({
   onAsk,
   onClickSpeakerPill,
   onOpenSlide,
+  onDeleteSlide,
+  onClearSlides,
   onRequestMerge,
   onToast,
   onError,
@@ -150,11 +155,83 @@ export const PostCallView = memo(function PostCallView({
   >([]);
   const [playingOffsetMs, setPlayingOffsetMs] = useState<number | null>(null);
   const [localHighlight, setLocalHighlight] = useState<{ id: string; tick: number } | null>(null);
+  const [confirmClearSlides, setConfirmClearSlides] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const recipesRef = useRef<HTMLDivElement>(null);
   const exportRef = useRef<HTMLDivElement>(null);
   const audioStopTimer = useRef<number | null>(null);
+  const clearSlidesTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clearSlidesTimer.current) window.clearTimeout(clearSlidesTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubs: (() => void)[] = [];
+    let cancelled = false;
+    on("slide:deleted", ({ meeting_id, slide_id }) => {
+      if (meeting_id !== meeting.id) return;
+      setSlides((prev) => {
+        const next = prev.filter((s) => s.id !== slide_id);
+        if (next.length === 0) {
+          setInspectorTab((t) => (t === "slides" ? "transcript" : t));
+          setConfirmClearSlides(false);
+        }
+        return next;
+      });
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unsubs.push(fn);
+    });
+    on("slides:cleared", ({ meeting_id }) => {
+      if (meeting_id !== meeting.id) return;
+      setSlides([]);
+      setConfirmClearSlides(false);
+      setInspectorTab((t) => (t === "slides" ? "transcript" : t));
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unsubs.push(fn);
+    });
+    return () => {
+      cancelled = true;
+      for (const fn of unsubs) fn();
+    };
+  }, [meeting.id]);
+
+  const handleOpenSlide = useCallback(
+    (sl: MeetingSlide) => onOpenSlide(sl, slides),
+    [onOpenSlide, slides],
+  );
+
+  const handleDeleteSlide = useCallback(
+    async (sl: MeetingSlide) => {
+      if (!onDeleteSlide) return;
+      await onDeleteSlide(meeting.id, sl.id);
+    },
+    [meeting.id, onDeleteSlide],
+  );
+
+  const handleClearSlidesClick = useCallback(async () => {
+    if (!onClearSlides || slides.length === 0) return;
+    if (!confirmClearSlides) {
+      setConfirmClearSlides(true);
+      if (clearSlidesTimer.current) window.clearTimeout(clearSlidesTimer.current);
+      clearSlidesTimer.current = window.setTimeout(() => {
+        setConfirmClearSlides(false);
+        clearSlidesTimer.current = null;
+      }, 4000);
+      return;
+    }
+    if (clearSlidesTimer.current) {
+      window.clearTimeout(clearSlidesTimer.current);
+      clearSlidesTimer.current = null;
+    }
+    setConfirmClearSlides(false);
+    await onClearSlides(meeting.id);
+  }, [confirmClearSlides, meeting.id, onClearSlides, slides.length]);
 
   // Sync per-meeting async metadata (summaries cache, beats, slides, audio, unknown clusters).
   useEffect(() => {
@@ -173,6 +250,11 @@ export const PostCallView = memo(function PostCallView({
     setTriageOpen(false);
     setTriageIdx(0);
     setLocalHighlight(null);
+    setConfirmClearSlides(false);
+    if (clearSlidesTimer.current) {
+      window.clearTimeout(clearSlidesTimer.current);
+      clearSlidesTimer.current = null;
+    }
 
     api
       .getMeetingSummaries(meeting.id)
@@ -917,27 +999,59 @@ export const PostCallView = memo(function PostCallView({
           {/* Post-call slide strip (only shown when slides exist!) */}
           {slides.length > 0 && (
             <section className="doc-section">
-              <div className="doc-section-label">
-                <ImageIcon size={13} />
-                <span>Captured slides ({slides.length})</span>
+              <div className="doc-section-head">
+                <div className="doc-section-label">
+                  <ImageIcon size={13} />
+                  <span>Captured slides ({slides.length})</span>
+                </div>
+                {onClearSlides && (
+                  <button
+                    type="button"
+                    className={`btn-ghost-xs${confirmClearSlides ? " danger-armed" : ""}`}
+                    onClick={handleClearSlidesClick}
+                    title={
+                      confirmClearSlides
+                        ? "Click again to delete all captured slides"
+                        : "Delete all captured slides"
+                    }
+                  >
+                    <TrashIcon size={11} />
+                    <span>{confirmClearSlides ? `Confirm (${slides.length})?` : "Clear all"}</span>
+                  </button>
+                )}
               </div>
               <div className="slide-strip">
                 {slides.map((sl) => (
-                  <button
-                    key={sl.id}
-                    type="button"
-                    className="slide-thumb-card"
-                    onClick={() => onOpenSlide(sl)}
-                  >
-                    {sl.thumb_url ? (
-                      <img src={sl.thumb_url} alt={sl.window_title || "Slide"} loading="lazy" />
-                    ) : (
-                      <div className="slide-thumb-placeholder">
-                        <ImageIcon size={18} />
-                      </div>
+                  <div key={sl.id} className="slide-thumb-wrap">
+                    <button
+                      type="button"
+                      className="slide-thumb-card"
+                      onClick={() => handleOpenSlide(sl)}
+                    >
+                      {sl.thumb_url ? (
+                        <img src={sl.thumb_url} alt={sl.window_title || "Slide"} loading="lazy" />
+                      ) : (
+                        <div className="slide-thumb-placeholder">
+                          <ImageIcon size={18} />
+                        </div>
+                      )}
+                      <span className="slide-thumb-time">{formatOffsetMs(sl.offset_ms)}</span>
+                    </button>
+                    {onDeleteSlide && (
+                      <button
+                        type="button"
+                        className="slide-delete-fab"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteSlide(sl);
+                        }}
+                        title="Delete slide"
+                        aria-label="Delete slide"
+                      >
+                        <TrashIcon size={11} />
+                      </button>
                     )}
-                    <span className="slide-thumb-time">{formatOffsetMs(sl.offset_ms)}</span>
-                  </button>
+                  </div>
                 ))}
               </div>
             </section>
@@ -1024,7 +1138,7 @@ export const PostCallView = memo(function PostCallView({
               onToggleBookmark={onToggleBookmark}
               onSegmentEdited={onSegmentEdited}
               onReidentifySpeakers={onReidentifySpeakers}
-              onOpenSlide={onOpenSlide}
+              onOpenSlide={handleOpenSlide}
               onError={onError}
             />
           )}
@@ -1094,26 +1208,62 @@ export const PostCallView = memo(function PostCallView({
 
           {inspectorTab === "slides" && (
             <div className="inspector-slides scroll">
+              <div className="inspector-slides-head">
+                <span className="doc-section-label">
+                  <ImageIcon size={12} />
+                  <span>Captured slides ({slides.length})</span>
+                </span>
+                {onClearSlides && slides.length > 0 && (
+                  <button
+                    type="button"
+                    className={`btn-ghost-xs${confirmClearSlides ? " danger-armed" : ""}`}
+                    onClick={handleClearSlidesClick}
+                    title={
+                      confirmClearSlides
+                        ? "Click again to delete all captured slides"
+                        : "Delete all captured slides"
+                    }
+                  >
+                    <TrashIcon size={11} />
+                    <span>{confirmClearSlides ? `Confirm (${slides.length})?` : "Clear all"}</span>
+                  </button>
+                )}
+              </div>
               {slides.map((sl) => (
-                <button
-                  key={sl.id}
-                  type="button"
-                  className="inspector-slide-card"
-                  onClick={() => onOpenSlide(sl)}
-                >
-                  {sl.thumb_url && (
-                    <img src={sl.thumb_url} alt={sl.window_title || "Slide"} loading="lazy" />
-                  )}
-                  <div className="inspector-slide-meta">
-                    <span>{formatOffsetMs(sl.offset_ms)}</span>
-                    <span>{sl.window_title}</span>
-                  </div>
-                  {sl.text && (
-                    <div className="inspector-slide-text">
-                      {sl.text.slice(0, 140)}
+                <div key={sl.id} className="inspector-slide-wrap">
+                  <button
+                    type="button"
+                    className="inspector-slide-card"
+                    onClick={() => handleOpenSlide(sl)}
+                  >
+                    {sl.thumb_url && (
+                      <img src={sl.thumb_url} alt={sl.window_title || "Slide"} loading="lazy" />
+                    )}
+                    <div className="inspector-slide-meta">
+                      <span>{formatOffsetMs(sl.offset_ms)}</span>
+                      <span>{sl.window_title}</span>
                     </div>
+                    {sl.text && (
+                      <div className="inspector-slide-text">
+                        {sl.text.slice(0, 140)}
+                      </div>
+                    )}
+                  </button>
+                  {onDeleteSlide && (
+                    <button
+                      type="button"
+                      className="slide-delete-fab"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteSlide(sl);
+                      }}
+                      title="Delete slide"
+                      aria-label="Delete slide"
+                    >
+                      <TrashIcon size={11} />
+                    </button>
                   )}
-                </button>
+                </div>
               ))}
             </div>
           )}

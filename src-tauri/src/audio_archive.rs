@@ -170,6 +170,44 @@ pub fn delete_meeting_audio(data_dir: &Path, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// Safely unlink a single slide thumbnail strictly inside `media/{id}/slides/`.
+/// Refuses any path outside that directory to prevent path traversal.
+pub fn delete_slide_thumb(data_dir: &Path, id: Uuid, thumb_path: &str) -> Result<bool> {
+    let raw = thumb_path.trim();
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let sdir = slides_dir(data_dir, id);
+    if !sdir.exists() {
+        return Ok(false);
+    }
+    let candidate = Path::new(raw);
+    if !candidate.exists() {
+        return Ok(false);
+    }
+    let sdir_canon = fs::canonicalize(&sdir).with_context(|| format!("canonicalize {sdir:?}"))?;
+    let target_canon =
+        fs::canonicalize(candidate).with_context(|| format!("canonicalize {candidate:?}"))?;
+    if !target_canon.starts_with(&sdir_canon) {
+        anyhow::bail!("refusing to delete file outside meeting slides dir");
+    }
+    if target_canon.is_file() {
+        fs::remove_file(&target_canon)
+            .with_context(|| format!("remove slide thumb {target_canon:?}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Delete all slide thumbnails for a meeting (`media/{id}/slides/`), leaving `audio.m4a` intact.
+pub fn delete_meeting_slides_dir(data_dir: &Path, id: Uuid) -> Result<()> {
+    let sdir = slides_dir(data_dir, id);
+    if sdir.exists() {
+        fs::remove_dir_all(&sdir).with_context(|| format!("remove slides dir {sdir:?}"))?;
+    }
+    Ok(())
+}
+
 /// Delete every stored `.m4a` audio file across all meetings, returning total bytes freed.
 /// Leaves transcripts and slide thumbnails intact.
 pub fn wipe_all_audio(data_dir: &Path) -> Result<u64> {
@@ -340,6 +378,40 @@ mod tests {
         let freed_all = wipe_all_audio(&dir).unwrap();
         assert_eq!(freed_all, 2048);
         assert_eq!(stats(&dir).file_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_slide_thumb_blocks_traversal_and_preserves_audio() {
+        let dir = std::env::temp_dir().join(format!("otd_slide_del_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mid = Uuid::new_v4();
+        prepare_meeting_media_dir(&dir, mid).unwrap();
+
+        let audio = meeting_audio_path(&dir, mid);
+        fs::write(&audio, b"audio-bytes").unwrap();
+        let s1 = slides_dir(&dir, mid).join("slide1.jpg");
+        fs::write(&s1, b"img1").unwrap();
+        let outside = dir.join("secret.txt");
+        fs::write(&outside, b"keep").unwrap();
+
+        assert!(delete_slide_thumb(&dir, mid, outside.to_str().unwrap()).is_err());
+        assert!(outside.exists(), "outside file must never be deleted");
+
+        let traversal = format!("{}/../../../secret.txt", slides_dir(&dir, mid).to_string_lossy());
+        assert!(delete_slide_thumb(&dir, mid, &traversal).is_err() || outside.exists());
+        assert!(outside.exists());
+
+        assert!(delete_slide_thumb(&dir, mid, s1.to_str().unwrap()).unwrap());
+        assert!(!s1.exists());
+        assert!(audio.exists());
+
+        let s2 = slides_dir(&dir, mid).join("slide2.jpg");
+        fs::write(&s2, b"img2").unwrap();
+        delete_meeting_slides_dir(&dir, mid).unwrap();
+        assert!(!s2.exists());
+        assert!(audio.exists(), "clearing slides must preserve audio.m4a");
 
         let _ = fs::remove_dir_all(&dir);
     }

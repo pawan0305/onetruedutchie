@@ -277,6 +277,10 @@ export const api = {
     invoke<MeetingBeat[]>("get_meeting_beats", { id }),
   getMeetingSlides: (id: string) =>
     invoke<MeetingSlide[]>("get_meeting_slides", { id }),
+  deleteMeetingSlide: (meetingId: string, slideId: string) =>
+    invoke<void>("delete_meeting_slide", { meetingId, slideId }),
+  deleteAllMeetingSlides: (meetingId: string) =>
+    invoke<{ deleted_count: number }>("delete_all_meeting_slides", { meetingId }),
   getMeetingAudioInfo: (id: string) =>
     invoke<MeetingAudioInfo>("get_meeting_audio_info", { id }),
   deleteMeetingAudio: (id: string) =>
@@ -476,6 +480,8 @@ export type EventHandlers = {
   "tray:action": TrayActionPayload;
   "live:pulse": LivePulse;
   "slide:captured": MeetingSlide;
+  "slide:deleted": { meeting_id: string; slide_id: string };
+  "slides:cleared": { meeting_id: string };
   "polish:status": PolishStatus;
   "hud:rescue_toggle": HudRescueTogglePayload;
   "hud:option_held": HudOptionHeldPayload;

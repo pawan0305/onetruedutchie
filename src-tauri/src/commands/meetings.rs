@@ -938,6 +938,60 @@ pub async fn get_meeting_slides(
 }
 
 #[tauri::command]
+pub async fn delete_meeting_slide(
+    meeting_id: Uuid,
+    slide_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
+    let sid_db = slide_id.clone();
+    let thumb_opt = tokio::task::spawn_blocking(move || db.delete_slide(meeting_id, &sid_db))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if let Some(thumb_path) = thumb_opt {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = audio_archive::delete_slide_thumb(&data_dir, meeting_id, &thumb_path)
+            {
+                tracing::warn!(?err, %meeting_id, "failed to unlink deleted slide thumbnail");
+            }
+        })
+        .await;
+    }
+    state.emit_main(
+        "slide:deleted",
+        json!({ "meeting_id": meeting_id, "slide_id": slide_id }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_all_meeting_slides(
+    meeting_id: Uuid,
+    state: State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    let db = Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
+    let (deleted_count, paths) =
+        tokio::task::spawn_blocking(move || db.delete_meeting_slides(meeting_id))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    let _ = tokio::task::spawn_blocking(move || {
+        for p in paths {
+            let _ = audio_archive::delete_slide_thumb(&data_dir, meeting_id, &p);
+        }
+        if let Err(err) = audio_archive::delete_meeting_slides_dir(&data_dir, meeting_id) {
+            tracing::warn!(?err, %meeting_id, "failed to remove meeting slides dir");
+        }
+    })
+    .await;
+    state.emit_main("slides:cleared", json!({ "meeting_id": meeting_id }));
+    Ok(json!({ "deleted_count": deleted_count }))
+}
+
+#[tauri::command]
 pub async fn get_meeting_audio_info(
     id: Uuid,
     state: State<'_, Arc<AppState>>,

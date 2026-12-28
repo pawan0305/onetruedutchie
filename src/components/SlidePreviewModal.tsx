@@ -1,14 +1,21 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { formatOffsetMs } from "../lib/format";
 import type { MeetingSlide } from "../lib/types";
-import { CloseIcon } from "./Icons";
+import { CloseIcon, TrashIcon } from "./Icons";
 
 interface Props {
   slide: MeetingSlide;
+  onDelete?: (slide: MeetingSlide) => Promise<void> | void;
   onClose: () => void;
 }
 
-export function SlidePreviewModal({ slide, onClose }: Props) {
+export function SlidePreviewModal({ slide, onDelete, onClose }: Props) {
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    setDeleting(false);
+  }, [slide.id]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -16,6 +23,16 @@ export function SlidePreviewModal({ slide, onClose }: Props) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  const handleDelete = async () => {
+    if (!onDelete || deleting) return;
+    setDeleting(true);
+    try {
+      await onDelete(slide);
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -42,6 +59,22 @@ export function SlidePreviewModal({ slide, onClose }: Props) {
         )}
         {slide.text && (
           <div className="slide-modal-text scroll">{slide.text}</div>
+        )}
+        {onDelete && (
+          <div className="modal-foot slide-modal-foot">
+            <button
+              type="button"
+              className="btn-ghost-xs slide-delete-btn"
+              disabled={deleting}
+              onClick={handleDelete}
+            >
+              <TrashIcon size={12} />
+              <span>{deleting ? "Deleting…" : "Delete slide"}</span>
+            </button>
+            <button type="button" className="btn-ghost-sm" onClick={onClose}>
+              Close
+            </button>
+          </div>
         )}
       </div>
     </div>

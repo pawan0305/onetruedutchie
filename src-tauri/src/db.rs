@@ -838,6 +838,76 @@ impl Database {
         get_slides_from_conn(&conn, meeting_id)
     }
 
+    /// Delete a single captured slide for `meeting_id`, cleaning slide-linked FTS5 &
+    /// embedding rows and updating `meetings.has_slides`. Returns the deleted `thumb_path`.
+    pub fn delete_slide(&self, meeting_id: Uuid, slide_id: &str) -> Result<Option<String>> {
+        let mid = meeting_id.to_string();
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction().context("begin delete_slide tx")?;
+        let thumb_path: Option<String> = tx
+            .query_row(
+                "SELECT thumb_path FROM slides WHERE id = ?1 AND meeting_id = ?2",
+                params![slide_id, mid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(path) = thumb_path else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM slides WHERE id = ?1 AND meeting_id = ?2",
+            params![slide_id, mid],
+        )?;
+        tx.execute(
+            "DELETE FROM meetings_fts WHERE meeting_id = ?1 AND source = 'slide' AND segment_id = ?2",
+            params![mid, slide_id],
+        )?;
+        let emb_chunk_id = format!("{mid}:sl:{slide_id}");
+        tx.execute(
+            "DELETE FROM embeddings WHERE meeting_id = ?1 AND source = 'slide' AND chunk_id = ?2",
+            params![mid, emb_chunk_id],
+        )?;
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM slides WHERE meeting_id = ?1",
+            [&mid],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE meetings SET has_slides = ?1 WHERE id = ?2",
+            params![if remaining > 0 { 1 } else { 0 }, mid],
+        )?;
+        tx.commit().context("commit delete_slide tx")?;
+        Ok(Some(path))
+    }
+
+    /// Delete every captured slide for `meeting_id` while preserving transcript segments,
+    /// summaries, notes, and `.m4a` audio. Returns `(deleted_count, thumb_paths)`.
+    pub fn delete_meeting_slides(&self, meeting_id: Uuid) -> Result<(usize, Vec<String>)> {
+        let mid = meeting_id.to_string();
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction().context("begin delete_meeting_slides tx")?;
+        let mut paths = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT thumb_path FROM slides WHERE meeting_id = ?1")?;
+            let rows = stmt.query_map([&mid], |r| r.get::<_, String>(0))?;
+            for p in rows.flatten() {
+                paths.push(p);
+            }
+        }
+        let deleted = tx.execute("DELETE FROM slides WHERE meeting_id = ?1", [&mid])?;
+        tx.execute(
+            "DELETE FROM meetings_fts WHERE meeting_id = ?1 AND source = 'slide'",
+            [&mid],
+        )?;
+        tx.execute(
+            "DELETE FROM embeddings WHERE meeting_id = ?1 AND source = 'slide'",
+            [&mid],
+        )?;
+        tx.execute("UPDATE meetings SET has_slides = 0 WHERE id = ?1", [&mid])?;
+        tx.commit().context("commit delete_meeting_slides tx")?;
+        Ok((deleted, paths))
+    }
+
     // ------- polish queue & non-destructive revision storage -------
 
     pub fn enqueue_polish(&self, meeting_id: Uuid, priority: i32) -> Result<usize> {
@@ -2972,6 +3042,86 @@ mod tests {
         let fts_hits = db.hybrid_search("CorrectWord", None, None, 5, false, None).unwrap();
         assert_eq!(fts_hits.len(), 1);
         assert_eq!(fts_hits[0].meeting_id, mid);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_single_and_all_slides_cleans_fts_and_preserves_meeting() {
+        let root = std::env::temp_dir().join(format!("otd_slide_db_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open_at(&root.join("test.db")).unwrap();
+
+        let mut m = Meeting::new("Deck Review".into());
+        m.has_audio = true;
+        m.segments.push(mk_seg("Spoken transcript stays intact", "Alex", 1000));
+        db.save_meeting(&m).unwrap();
+
+        let sl1 = MeetingSlide {
+            id: "sl_1".into(),
+            meeting_id: m.id,
+            offset_ms: 2000,
+            captured_at: Utc::now(),
+            app_bundle: "us.zoom.xos".into(),
+            window_title: "Slide 1".into(),
+            text: "UnicornTokenOne architecture".into(),
+            terms: vec![],
+            thumb_path: "/tmp/s1.jpg".into(),
+            thumb_url: String::new(),
+        };
+        let sl2 = MeetingSlide {
+            id: "sl_2".into(),
+            meeting_id: m.id,
+            offset_ms: 5000,
+            captured_at: Utc::now(),
+            app_bundle: "us.zoom.xos".into(),
+            window_title: "Slide 2".into(),
+            text: "UnicornTokenTwo roadmap".into(),
+            terms: vec![],
+            thumb_path: "/tmp/s2.jpg".into(),
+            thumb_url: String::new(),
+        };
+        db.insert_slide(&sl1).unwrap();
+        db.insert_slide(&sl2).unwrap();
+        let emb_rows = vec![
+            (
+                format!("{}:sl:sl_1", m.id),
+                "slide".to_string(),
+                None,
+                Some(2000),
+                sl1.text.clone(),
+                embeddings::embed_local(&sl1.text),
+            ),
+            (
+                format!("{}:sl:sl_2", m.id),
+                "slide".to_string(),
+                None,
+                Some(5000),
+                sl2.text.clone(),
+                embeddings::embed_local(&sl2.text),
+            ),
+        ];
+        db.upsert_embeddings(m.id, embeddings::LOCAL_MODEL_ID, &emb_rows)
+            .unwrap();
+
+        // Single delete removes sl_1, keeps sl_2 & has_slides = true.
+        assert_eq!(db.delete_slide(m.id, "sl_1").unwrap().as_deref(), Some("/tmp/s1.jpg"));
+        assert!(db.delete_slide(m.id, "missing").unwrap().is_none());
+        assert_eq!(db.get_slides(m.id).unwrap().len(), 1);
+        assert!(db.hybrid_search("UnicornTokenOne", None, None, 5, false, None).unwrap().is_empty());
+        assert_eq!(db.hybrid_search("UnicornTokenTwo", None, None, 5, false, None).unwrap().len(), 1);
+        assert!(db.list_meetings().unwrap()[0].has_slides);
+
+        // Clear-all removes sl_2, clears has_slides, preserves transcript & has_audio.
+        let (deleted, paths) = db.delete_meeting_slides(m.id).unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(paths, vec!["/tmp/s2.jpg"]);
+        assert!(db.get_slides(m.id).unwrap().is_empty());
+        assert!(db.hybrid_search("UnicornTokenTwo", None, None, 5, false, None).unwrap().is_empty());
+        let row = &db.list_meetings().unwrap()[0];
+        assert!(!row.has_slides);
+        assert!(row.has_audio);
+        assert_eq!(db.load_meeting(m.id).unwrap().segments.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
