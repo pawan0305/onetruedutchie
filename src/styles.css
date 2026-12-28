@@ -3866,3 +3866,103 @@ mark.search-hl {
   flex-direction: column;
   gap: 2px;
 }
+
+/* ==========================================================================
+   v2.2.0 — Dutchie Flow Settings & Command Palette Dictation History
+   ========================================================================== */
+
+.ax-status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.ax-status-pill.ok {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: rgba(46, 194, 139, 0.35);
+}
+
+.ax-status-pill.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: rgba(229, 169, 59, 0.35);
+}
+
+.pal-dictation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--muted);
+}
+
+.pal-dictation-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 8px;
+}
+
+.pal-dictation-row.selected {
+  background: var(--surface-2);
+}
+
+.pal-dictation-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 6px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pal-dictation-text {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pal-dictation-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: capitalize;
+}
+
+.pal-dictation-del {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pal-dictation-del:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}

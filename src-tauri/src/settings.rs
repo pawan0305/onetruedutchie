@@ -143,6 +143,17 @@ pub struct ApiKeys {
     /// External read-only MCP connectors (raw `auth_token` never exposed in `SettingsView`).
     #[serde(default)]
     pub mcp_connectors: Vec<McpConnectorStored>,
+    // --- v2.2.0 Dutchie Flow (system-wide dictation) ---
+    #[serde(default = "default_true")]
+    pub dictation_enabled: bool,
+    #[serde(default = "default_dictation_mode")]
+    pub dictation_mode: String,
+    #[serde(default = "default_dictation_trigger")]
+    pub dictation_trigger: String,
+    #[serde(default = "default_true")]
+    pub dictation_auto_paste: bool,
+    #[serde(default = "default_true")]
+    pub dictation_instant_cpu: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +188,24 @@ pub struct McpConnectorConfig {
 
 fn default_connector_preset() -> String { "custom".to_string() }
 fn default_true() -> bool { true }
+fn default_dictation_mode() -> String { "clean".to_string() }
+fn default_dictation_trigger() -> String { "both".to_string() }
+
+pub fn normalize_dictation_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "raw" => "raw",
+        "translate" => "translate",
+        _ => "clean",
+    }
+}
+
+pub fn normalize_dictation_trigger(trigger: &str) -> &'static str {
+    match trigger.trim().to_ascii_lowercase().as_str() {
+        "right_option" | "option" => "right_option",
+        "hotkey" => "hotkey",
+        _ => "both",
+    }
+}
 
 impl Default for ApiKeys {
     fn default() -> Self {
@@ -228,6 +257,11 @@ impl Default for ApiKeys {
             copilot_host: String::new(),
             context_folders: vec![],
             mcp_connectors: vec![],
+            dictation_enabled: true,
+            dictation_mode: default_dictation_mode(),
+            dictation_trigger: default_dictation_trigger(),
+            dictation_auto_paste: true,
+            dictation_instant_cpu: true,
         }
     }
 }
@@ -343,6 +377,18 @@ pub struct SettingsView {
     pub context_folders: Vec<String>,
     #[serde(default)]
     pub mcp_connectors: Vec<McpConnectorConfig>,
+    #[serde(default = "default_true")]
+    pub dictation_enabled: bool,
+    #[serde(default = "default_dictation_mode")]
+    pub dictation_mode: String,
+    #[serde(default = "default_dictation_trigger")]
+    pub dictation_trigger: String,
+    #[serde(default = "default_true")]
+    pub dictation_auto_paste: bool,
+    #[serde(default = "default_true")]
+    pub dictation_instant_cpu: bool,
+    #[serde(default)]
+    pub accessibility_trusted: bool,
     /// True when BOTH STT and LLM are routed strictly to private / local endpoints.
     pub is_fully_private: bool,
     /// True when the active STT + LLM providers have enough config to start a meeting.
@@ -553,6 +599,12 @@ pub fn settings_view() -> Result<SettingsView> {
         copilot_host: keys.copilot_host,
         context_folders: keys.context_folders,
         mcp_connectors: mcp_connectors_view,
+        dictation_enabled: keys.dictation_enabled,
+        dictation_mode: normalize_dictation_mode(&keys.dictation_mode).to_string(),
+        dictation_trigger: normalize_dictation_trigger(&keys.dictation_trigger).to_string(),
+        dictation_auto_paste: keys.dictation_auto_paste,
+        dictation_instant_cpu: keys.dictation_instant_cpu,
+        accessibility_trusted: crate::macos_window::is_accessibility_trusted(),
         is_fully_private: stt_private && llm_private,
         ready_to_start: stt_ready && llm_ready,
     })
@@ -708,6 +760,44 @@ pub fn read_copilot_host() -> String { cache().read().copilot_host.clone() }
 pub fn read_context_folders() -> Vec<String> { cache().read().context_folders.clone() }
 pub fn read_mcp_connectors_stored() -> Vec<McpConnectorStored> {
     cache().read().mcp_connectors.clone()
+}
+pub fn read_dictation_enabled() -> bool { cache().read().dictation_enabled }
+pub fn read_dictation_mode() -> String {
+    normalize_dictation_mode(&cache().read().dictation_mode).to_string()
+}
+pub fn read_dictation_trigger() -> String {
+    normalize_dictation_trigger(&cache().read().dictation_trigger).to_string()
+}
+pub fn read_dictation_auto_paste() -> bool { cache().read().dictation_auto_paste }
+pub fn read_dictation_instant_cpu() -> bool { cache().read().dictation_instant_cpu }
+
+#[derive(Default)]
+pub struct DictationSettingsPatch {
+    pub enabled: Option<bool>,
+    pub mode: Option<String>,
+    pub trigger: Option<String>,
+    pub auto_paste: Option<bool>,
+    pub instant_cpu: Option<bool>,
+}
+
+pub fn set_dictation_settings(patch: DictationSettingsPatch) -> Result<()> {
+    update_keys(|keys| {
+        if let Some(v) = patch.enabled {
+            keys.dictation_enabled = v;
+        }
+        if let Some(m) = patch.mode {
+            keys.dictation_mode = normalize_dictation_mode(&m).to_string();
+        }
+        if let Some(t) = patch.trigger {
+            keys.dictation_trigger = normalize_dictation_trigger(&t).to_string();
+        }
+        if let Some(v) = patch.auto_paste {
+            keys.dictation_auto_paste = v;
+        }
+        if let Some(v) = patch.instant_cpu {
+            keys.dictation_instant_cpu = v;
+        }
+    })
 }
 
 pub fn set_agent_settings(

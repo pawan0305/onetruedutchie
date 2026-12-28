@@ -16,6 +16,11 @@ import type {
   ContextPack,
   CopilotCliStatus,
   DgStatusPayload,
+  DictationLevelPayload,
+  DictationMode,
+  DictationRecord,
+  DictationStatePayload,
+  DictationTrigger,
   FlagFlashPayload,
   HudOptionHeldPayload,
   HudRescueTogglePayload,
@@ -450,6 +455,37 @@ export const api = {
     invoke<ContextPack | null>("get_context_pack", { meetingId }),
   buildContextPack: (meetingId?: string) =>
     invoke<ContextPack>("build_context_pack", { meetingId }),
+
+  // v2.2 Dutchie Flow (system-wide dictation)
+  setDictationSettings: (cfg: {
+    enabled?: boolean;
+    mode?: DictationMode;
+    trigger?: DictationTrigger;
+    autoPaste?: boolean;
+    instantCpu?: boolean;
+  }) =>
+    invoke<SettingsView>("set_dictation_settings", {
+      enabled: cfg.enabled,
+      mode: cfg.mode,
+      trigger: cfg.trigger,
+      autoPaste: cfg.autoPaste,
+      instantCpu: cfg.instantCpu,
+    }),
+  getAccessibilityStatus: () =>
+    invoke<{ trusted: boolean }>("get_accessibility_status"),
+  requestAccessibilityAccess: () =>
+    invoke<{ trusted: boolean }>("request_accessibility_access"),
+  openAccessibilitySettings: () =>
+    invoke<void>("open_accessibility_settings"),
+  toggleDictation: (mode?: DictationMode) =>
+    invoke<{ phase: string }>("toggle_dictation", { mode }),
+  stopDictation: () => invoke<void>("stop_dictation"),
+  cancelDictation: () => invoke<void>("cancel_dictation"),
+  listDictations: (limit?: number) =>
+    invoke<DictationRecord[]>("list_dictations", { limit }),
+  copyDictation: (id: string) => invoke<string>("copy_dictation", { id }),
+  deleteDictation: (id: string) => invoke<void>("delete_dictation", { id }),
+  clearDictations: () => invoke<void>("clear_dictations"),
 };
 
 export type EventHandlers = {
@@ -482,6 +518,9 @@ export type EventHandlers = {
   "slide:captured": MeetingSlide;
   "slide:deleted": { meeting_id: string; slide_id: string };
   "slides:cleared": { meeting_id: string };
+  "dictation:state": DictationStatePayload;
+  "dictation:level": DictationLevelPayload;
+  "dictation:result": DictationRecord;
   "polish:status": PolishStatus;
   "hud:rescue_toggle": HudRescueTogglePayload;
   "hud:option_held": HudOptionHeldPayload;

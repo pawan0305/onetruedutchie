@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod ai;
+pub mod dictation;
 pub mod meetings;
 pub mod orchestrator;
 pub mod settings;

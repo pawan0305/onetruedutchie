@@ -1,0 +1,186 @@
+/* ==========================================================================
+   Dutchie Flow (v2.2.0) — Floating Non-Activating Dictation Pill (340 × 56)
+   GPU-composited transform animations only; transparent click-through shell.
+   ========================================================================== */
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#dictation-root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.flow-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+}
+
+.flow-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 100%;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: rgba(15, 18, 25, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52), 0 0 0 0.5px rgba(255, 255, 255, 0.06) inset;
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  color: #f1f3f7;
+  font-size: 12.5px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity 150ms ease, transform 170ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease;
+}
+
+.flow-pill.idle {
+  opacity: 0;
+  transform: translateY(6px) scale(0.96);
+}
+
+.flow-pill.listening {
+  border-color: rgba(240, 125, 50, 0.52);
+}
+
+.flow-pill.polishing {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.flow-pill.pasted {
+  border-color: rgba(46, 194, 139, 0.52);
+}
+
+.flow-pill.copied {
+  border-color: rgba(229, 169, 59, 0.52);
+}
+
+.flow-pill.error {
+  border-color: rgba(229, 83, 83, 0.56);
+}
+
+.flow-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #f07d32;
+}
+
+.flow-dot.listening {
+  animation: flow-pulse 1.15s ease-in-out infinite;
+}
+
+.flow-dot.error {
+  background: #e55353;
+}
+
+@keyframes flow-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
+.flow-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.75px solid rgba(255, 255, 255, 0.22);
+  border-top-color: #f07d32;
+  flex-shrink: 0;
+  animation: flow-spin 0.65s linear infinite;
+}
+
+@keyframes flow-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.flow-check {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: #2ec28b;
+}
+
+.flow-check.copied {
+  color: #e5a93b;
+}
+
+.flow-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.flow-bar {
+  width: 2.5px;
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #ffb178 0%, #f07d32 100%);
+  transform-origin: center;
+  transform: scaleY(0.18);
+  will-change: transform;
+}
+
+.flow-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 196px;
+}
+
+.flow-preview {
+  color: #9fa9bb;
+  font-weight: 450;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 145px;
+}
+
+.flow-badge {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #b8c1d1;
+  flex-shrink: 0;
+}
+
+.flow-badge.meeting {
+  background: rgba(46, 194, 139, 0.16);
+  color: #6ee7b7;
+}

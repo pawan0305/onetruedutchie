@@ -23,13 +23,14 @@ use uuid::Uuid;
 
 use crate::embeddings;
 use crate::state::{
-    AgentCitation, ChatMessage, ContextFolderInfo, ContextPack, DossierMeetingRef, Meeting,
-    MeetingBeat, MeetingCost, MeetingSlide, Segment, SpeakerDossier, SummaryRecord,
-    UnknownSpeakerCluster, WordConfidence,
+    AgentCitation, ChatMessage, ContextFolderInfo, ContextPack, DictationRecord,
+    DossierMeetingRef, Meeting, MeetingBeat, MeetingCost, MeetingSlide, Segment, SpeakerDossier,
+    SummaryRecord, UnknownSpeakerCluster, WordConfidence,
 };
 use crate::storage::{MeetingSearchHit, MeetingSummaryRow};
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
+const MAX_DICTATION_ROWS: i64 = 50;
 
 #[derive(Debug, Clone)]
 pub struct ContextDocRecord {
@@ -623,6 +624,121 @@ impl Database {
             });
         }
         Ok(out)
+    }
+
+    // ------- v2.2 Dutchie Flow dictations (capped to latest 50 rows) -------
+
+    pub fn save_dictation(&self, rec: &DictationRecord) -> Result<()> {
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction().context("begin save_dictation tx")?;
+        tx.execute(
+            "INSERT INTO dictations (
+                id, created_at, mode, raw_text, text, language, app_name, app_bundle,
+                duration_ms, latency_ms, pasted, during_meeting, stt_engine
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET
+                text = excluded.text,
+                raw_text = excluded.raw_text,
+                pasted = excluded.pasted,
+                latency_ms = excluded.latency_ms",
+            params![
+                rec.id,
+                rec.created_at,
+                rec.mode,
+                rec.raw_text,
+                rec.text,
+                rec.language,
+                rec.app_name,
+                rec.app_bundle,
+                rec.duration_ms,
+                rec.latency_ms,
+                if rec.pasted { 1 } else { 0 },
+                if rec.during_meeting { 1 } else { 0 },
+                rec.stt_engine,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM dictations WHERE id NOT IN (
+                SELECT id FROM dictations ORDER BY created_at DESC LIMIT ?1
+             )",
+            [MAX_DICTATION_ROWS],
+        )?;
+        tx.commit().context("commit save_dictation tx")?;
+        Ok(())
+    }
+
+    pub fn list_dictations(&self, limit: usize) -> Result<Vec<DictationRecord>> {
+        let conn = self.open_read_only()?;
+        let cap = limit.clamp(1, 50) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, mode, raw_text, text, language, app_name, app_bundle,
+                    duration_ms, latency_ms, pasted, during_meeting, stt_engine
+             FROM dictations ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([cap], |r| {
+            Ok(DictationRecord {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                mode: r.get(2)?,
+                raw_text: r.get(3)?,
+                text: r.get(4)?,
+                language: r.get(5)?,
+                app_name: r.get(6)?,
+                app_bundle: r.get(7)?,
+                duration_ms: r.get(8)?,
+                latency_ms: r.get(9)?,
+                pasted: r.get::<_, i64>(10)? != 0,
+                during_meeting: r.get::<_, i64>(11)? != 0,
+                stt_engine: r.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_dictation(&self, id: &str) -> Result<Option<DictationRecord>> {
+        let conn = self.open_read_only()?;
+        let row = conn
+            .query_row(
+                "SELECT id, created_at, mode, raw_text, text, language, app_name, app_bundle,
+                        duration_ms, latency_ms, pasted, during_meeting, stt_engine
+                 FROM dictations WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(DictationRecord {
+                        id: r.get(0)?,
+                        created_at: r.get(1)?,
+                        mode: r.get(2)?,
+                        raw_text: r.get(3)?,
+                        text: r.get(4)?,
+                        language: r.get(5)?,
+                        app_name: r.get(6)?,
+                        app_bundle: r.get(7)?,
+                        duration_ms: r.get(8)?,
+                        latency_ms: r.get(9)?,
+                        pasted: r.get::<_, i64>(10)? != 0,
+                        during_meeting: r.get::<_, i64>(11)? != 0,
+                        stt_engine: r.get(12)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_dictation(&self, id: &str) -> Result<()> {
+        let conn = self.writer.lock();
+        conn.execute("DELETE FROM dictations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn clear_dictations(&self) -> Result<()> {
+        let conn = self.writer.lock();
+        conn.execute("DELETE FROM dictations", [])?;
+        Ok(())
     }
 
     pub fn search_context_docs(&self, query: &str, limit: usize) -> Result<Vec<ContextDocHit>> {
@@ -1386,6 +1502,23 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             content,
             tokenize='unicode61 remove_diacritics 2'
         );
+
+        CREATE TABLE IF NOT EXISTS dictations (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            raw_text TEXT NOT NULL,
+            text TEXT NOT NULL,
+            language TEXT,
+            app_name TEXT NOT NULL DEFAULT '',
+            app_bundle TEXT NOT NULL DEFAULT '',
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            pasted INTEGER NOT NULL DEFAULT 0,
+            during_meeting INTEGER NOT NULL DEFAULT 0,
+            stt_engine TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_dictations_created_at ON dictations(created_at DESC);
         ",
     )?;
     migrate_v2_to_v3(conn)?;
@@ -2774,7 +2907,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 4);
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let loaded = db.load_meeting(mid).unwrap();
         assert_eq!(loaded.title, "Legacy V2");
@@ -3122,6 +3255,52 @@ mod tests {
         assert!(!row.has_slides);
         assert!(row.has_audio);
         assert_eq!(db.load_meeting(m.id).unwrap().segments.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v4_to_v5_dictations_crud_and_50_row_cap() {
+        let root = std::env::temp_dir().join(format!("otd_dict_db_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open_at(&root.join("test.db")).unwrap();
+        let ver: i32 = db
+            .open_read_only()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+
+        let base = Utc::now();
+        for i in 0..55 {
+            let rec = DictationRecord {
+                id: format!("d_{i:02}"),
+                created_at: (base + chrono::Duration::seconds(i)).to_rfc3339(),
+                mode: "clean".into(),
+                raw_text: format!("raw {i}"),
+                text: format!("clean {i}"),
+                language: Some("en".into()),
+                app_name: "Slack".into(),
+                app_bundle: "com.tinyspeck.slackmacgap".into(),
+                duration_ms: 2100,
+                latency_ms: 340,
+                pasted: true,
+                during_meeting: i % 2 == 0,
+                stt_engine: "parakeet-v3".into(),
+            };
+            db.save_dictation(&rec).unwrap();
+        }
+        let rows = db.list_dictations(50).unwrap();
+        assert_eq!(rows.len(), 50, "must auto-prune to latest 50 rows");
+        assert_eq!(rows[0].id, "d_54");
+        assert_eq!(rows[49].id, "d_05");
+        assert!(db.get_dictation("d_00").unwrap().is_none());
+        assert_eq!(db.get_dictation("d_54").unwrap().unwrap().text, "clean 54");
+
+        db.delete_dictation("d_54").unwrap();
+        assert_eq!(db.list_dictations(50).unwrap().len(), 49);
+        db.clear_dictations().unwrap();
+        assert!(db.list_dictations(50).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -5,6 +5,7 @@
 //   --calendar-request          Prompt for EventKit full access (JSON stdout)
 //   --calendar-upcoming <mins>  List active/upcoming calendar events (JSON stdout, never prompts)
 //   --mic-only <secs>           Mic-only 16 kHz mono Int16 LE PCM for voiceprint enrollment
+//   --mic-only-stream           Continuous mic-only 16 kHz mono Int16 LE PCM stream (AVAudioEngine ONLY, zero SCK!)
 //   (default capture)           System audio + optional mic -> 16 kHz Int16 LE PCM on stdout
 //     --stereo                  2-ch interleaved Int16 LE ([mic, sys, ...])
 //     --no-mic                  Skip microphone capture
@@ -225,6 +226,8 @@ let ocrAllowlistExtra: [String] = argValue("--ocr-allowlist")?
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     .filter { !$0.isEmpty } ?? []
 let micOnlySecs: Double? = argValue("--mic-only").flatMap { Double($0) ?? 5.0 }
+let micOnlyStream: Bool = args.contains("--mic-only-stream")
+let isMicOnlyMode: Bool = micOnlySecs != nil || micOnlyStream
 let outputSampleRate: Double = 16_000
 
 // ---------- mutable runtime state ----------
@@ -654,11 +657,11 @@ final class Sink {
         micDepth = micRing.count
         sysDepth = sysRing.count
 
-        if !paused && micOnlySecs == nil {
+        if !paused && !isMicOnlyMode {
             unpausedFrames += Int64(frames)
         }
 
-        let outBytes = (stereoOutput && micOnlySecs == nil) ? (frames * 4) : (frames * 2)
+        let outBytes = (stereoOutput && !isMicOnlyMode) ? (frames * 4) : (frames * 2)
         bytesSinceLog += outBytes
         let now = Date()
         if now.timeIntervalSince(lastLog) >= 10.0 {
@@ -673,7 +676,7 @@ final class Sink {
         }
         lock.unlock()
 
-        if muted && micOnlySecs == nil {
+        if muted && !isMicOnlyMode {
             for i in 0..<frames { micScratch[i] = 0 }
         } else if micCount > 0 {
             micHPF.processInPlace(&micScratch, count: frames)
@@ -686,6 +689,10 @@ final class Sink {
                 stdoutWriter.flush()
                 logLine("mic-only capture finished (\(maxSecs)s)")
                 exit(0)
+            }
+        } else if micOnlyStream {
+            if !paused {
+                micScratch.withUnsafeBufferPointer { ptr in stdoutWriter.write(Data(buffer: ptr)) }
             }
         } else if stereoOutput {
             for i in 0..<frames {
@@ -1413,6 +1420,13 @@ final class Supervisor {
             await waitForExit()
             return
         }
+        if micOnlyStream {
+            do { try mic.start() }
+            catch { errLine("mic-only-stream start failed: \(error)"); exit(11) }
+            logLine("mic-only-stream started (AVAudioEngine only, zero ScreenCaptureKit)")
+            await waitForExit()
+            return
+        }
 
         if let ap = archivePathArg, !ap.isEmpty {
             let aw = M4AArchiveWriter(path: ap, stereo: stereoOutput)
@@ -1505,8 +1519,8 @@ final class Supervisor {
         if alreadyShuttingDown { return }
 
         Sink.shared.stopTimer()
-        if micEnabled || micOnlySecs != nil { mic.stop() }
-        if micOnlySecs == nil { await sys.stop() }
+        if micEnabled || isMicOnlyMode { mic.stop() }
+        if !isMicOnlyMode { await sys.stop() }
         if let aw = archiveWriter {
             Sink.shared.archiveWriter = nil
             await aw.finish()

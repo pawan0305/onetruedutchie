@@ -392,6 +392,47 @@ export interface SettingsView {
   copilot_host?: string;
   context_folders?: string[];
   mcp_connectors?: McpConnectorConfig[];
+  // v2.2 Dutchie Flow dictation fields
+  dictation_enabled?: boolean;
+  dictation_mode?: DictationMode;
+  dictation_trigger?: DictationTrigger;
+  dictation_auto_paste?: boolean;
+  dictation_instant_cpu?: boolean;
+  accessibility_trusted?: boolean;
+}
+
+export type DictationMode = "clean" | "raw" | "translate";
+export type DictationTrigger = "right_option" | "hotkey" | "both";
+export type DictationPhase = "idle" | "listening" | "polishing" | "pasted" | "copied" | "error";
+
+export interface DictationRecord {
+  id: string;
+  created_at: string;
+  mode: DictationMode | string;
+  raw_text: string;
+  text: string;
+  language?: string | null;
+  app_name: string;
+  app_bundle: string;
+  duration_ms: number;
+  latency_ms: number;
+  pasted: boolean;
+  during_meeting: boolean;
+  stt_engine: string;
+}
+
+export interface DictationStatePayload {
+  phase: DictationPhase;
+  mode: DictationMode | string;
+  trigger: DictationTrigger | string;
+  during_meeting: boolean;
+  text?: string | null;
+  error?: string | null;
+  accessibility_trusted: boolean;
+}
+
+export interface DictationLevelPayload {
+  level: number;
 }
 
 export interface GpuInfo {

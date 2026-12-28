@@ -15,6 +15,8 @@ import type {
   ArchiveRetention,
   ArchiveStats,
   ComputeMode,
+  DictationMode,
+  DictationTrigger,
   McpClientConfig,
   ServerHealth,
   SettingsView,
@@ -128,10 +130,38 @@ export function SettingsModal({
   const [openaiKey, setOpenaiKey] = useState("");
   const [openaiBase, setOpenaiBase] = useState(settings?.openai_base_url || "");
   const [openaiModel, setOpenaiModel] = useState(settings?.openai_model || "");
+  const [axTrusted, setAxTrusted] = useState<boolean>(
+    Boolean(settings?.accessibility_trusted),
+  );
 
   const flash = (msg: string) => {
     setNotice(msg);
     window.setTimeout(() => setNotice((cur) => (cur === msg ? null : cur)), 2800);
+  };
+
+  useEffect(() => {
+    const refreshAx = () => {
+      api.getAccessibilityStatus().then((r) => setAxTrusted(r.trusted)).catch(() => {});
+    };
+    refreshAx();
+    window.addEventListener("focus", refreshAx);
+    return () => window.removeEventListener("focus", refreshAx);
+  }, []);
+
+  const updateDictation = async (
+    patch: Parameters<typeof api.setDictationSettings>[0],
+    msg?: string,
+  ) => {
+    try {
+      const next = await api.setDictationSettings(patch);
+      onSettingsChanged(next);
+      if (typeof next.accessibility_trusted === "boolean") {
+        setAxTrusted(next.accessibility_trusted);
+      }
+      if (msg) flash(msg);
+    } catch (err) {
+      onError(`dictation: ${err}`);
+    }
   };
 
   useEffect(() => {
@@ -578,6 +608,156 @@ export function SettingsModal({
                       </button>
                     ))}
                   </div>
+                </div>
+              </div>
+
+              <div className="settings-group">
+                <div className="settings-group-title">Voice Dictation (Flow)</div>
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Enable Dutchie Flow</div>
+                    <div className="sr-sub">
+                      Dictate into any app — even during meetings (auto-mutes your meeting mic while speaking).
+                    </div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.dictation_enabled ?? true}
+                      onChange={(e) => updateDictation({ enabled: e.target.checked })}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Dictation Mode</div>
+                    <div className="sr-sub">
+                      Clean removes fillers and fixes self-corrections; Translate outputs {settings?.target_language || "English"}.
+                    </div>
+                  </div>
+                  <div className="seg-pills">
+                    {(
+                      [
+                        { id: "clean", label: "Clean" },
+                        { id: "raw", label: "Raw" },
+                        { id: "translate", label: "Translate" },
+                      ] as { id: DictationMode; label: string }[]
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={(settings?.dictation_mode ?? "clean") === m.id ? "active" : ""}
+                        onClick={() => updateDictation({ mode: m.id })}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Trigger</div>
+                    <div className="sr-sub">
+                      Hold Right ⌥ for push-to-talk or press ⌘⇧D hands-free.
+                    </div>
+                  </div>
+                  <div className="seg-pills">
+                    {(
+                      [
+                        { id: "right_option", label: "Right ⌥" },
+                        { id: "hotkey", label: "⌘⇧D" },
+                        { id: "both", label: "Both" },
+                      ] as { id: DictationTrigger; label: string }[]
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className={(settings?.dictation_trigger ?? "both") === t.id ? "active" : ""}
+                        onClick={() => updateDictation({ trigger: t.id })}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Auto-paste into active cursor</div>
+                    <div className="sr-sub">
+                      Restores your clipboard automatically. Falls back to copy-only without Accessibility access.
+                    </div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.dictation_auto_paste ?? true}
+                      onChange={(e) => updateDictation({ autoPaste: e.target.checked })}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Accessibility Permission</div>
+                    <div className="sr-sub">
+                      Only needed to press ⌘V automatically into other apps.
+                    </div>
+                  </div>
+                  <div className="sr-controls">
+                    <span className={`ax-status-pill${axTrusted ? " ok" : " warn"}`}>
+                      {axTrusted ? "Granted" : "Not granted"}
+                    </span>
+                    {!axTrusted && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          onClick={async () => {
+                            try {
+                              const r = await api.requestAccessibilityAccess();
+                              setAxTrusted(r.trusted);
+                              if (!r.trusted) flash("Approve in System Settings → Accessibility");
+                            } catch (err) {
+                              onError(`accessibility: ${err}`);
+                            }
+                          }}
+                        >
+                          Enable
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          onClick={() => {
+                            api.openAccessibilitySettings().catch(() => {});
+                          }}
+                        >
+                          Open Settings
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <div className="sr-label">Instant CPU when idle</div>
+                    <div className="sr-sub">
+                      Uses CPU Parakeet when no meeting is running so your GPU stays asleep (0 MiB VRAM).
+                    </div>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings?.dictation_instant_cpu ?? true}
+                      onChange={(e) => updateDictation({ instantCpu: e.target.checked })}
+                    />
+                    <span className="slider" />
+                  </label>
                 </div>
               </div>
 

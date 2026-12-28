@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::audio::SidecarControl;
+use crate::audio::{DictationTap, SidecarControl};
 use crate::db::Database;
 use crate::settings;
 
@@ -307,6 +307,49 @@ pub struct ContextPack {
     #[serde(default)]
     pub sources: Vec<AgentCitation>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictationRecord {
+    pub id: String,
+    pub created_at: String,
+    pub mode: String,
+    pub raw_text: String,
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub app_bundle: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub latency_ms: i64,
+    #[serde(default)]
+    pub pasted: bool,
+    #[serde(default)]
+    pub during_meeting: bool,
+    #[serde(default)]
+    pub stt_engine: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictationStatePayload {
+    pub phase: String,
+    pub mode: String,
+    pub trigger: String,
+    pub during_meeting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub accessibility_trusted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictationLevelPayload {
+    pub level: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -758,6 +801,11 @@ pub struct AppState {
     pub mcp_cancel: Mutex<Option<CancellationToken>>,
     pub mcp_running: AtomicBool,
     pub speaker_undo: Mutex<Option<SpeakerUndoEntry>>,
+    pub dictation_tap: Arc<DictationTap>,
+    pub dictation_phase: RwLock<String>,
+    pub dictation_cancel: Mutex<Option<CancellationToken>>,
+    pub dictation_stop_notify: Arc<Notify>,
+    pub dictation_ptt_active: AtomicBool,
     #[allow(dead_code)]
     pub last_pre_brief_id: Mutex<Option<String>>,
     inner: RwLock<Inner>,
@@ -802,6 +850,11 @@ impl AppState {
             mcp_cancel: Mutex::new(None),
             mcp_running: AtomicBool::new(false),
             speaker_undo: Mutex::new(None),
+            dictation_tap: DictationTap::new(),
+            dictation_phase: RwLock::new("idle".to_string()),
+            dictation_cancel: Mutex::new(None),
+            dictation_stop_notify: Arc::new(Notify::new()),
+            dictation_ptt_active: AtomicBool::new(false),
             last_pre_brief_id: Mutex::new(None),
             inner: RwLock::new(Inner::default()),
         }
@@ -817,6 +870,18 @@ impl AppState {
 
     pub fn mic_muted_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.mic_muted)
+    }
+
+    pub fn dictation_tap(&self) -> Arc<DictationTap> {
+        Arc::clone(&self.dictation_tap)
+    }
+
+    pub fn current_dictation_phase(&self) -> String {
+        self.dictation_phase.read().clone()
+    }
+
+    pub fn set_dictation_phase(&self, phase: &str) {
+        *self.dictation_phase.write() = phase.to_string();
     }
 
     pub fn is_overlay_rescue_open(&self) -> bool {
@@ -859,6 +924,9 @@ impl AppState {
             handle.cancel.cancel();
         }
         self.preempt_polish();
+        if let Some(tok) = self.dictation_cancel.lock().take() {
+            tok.cancel();
+        }
     }
 
     pub fn take_sleep_requested(&self) -> bool {
@@ -910,6 +978,9 @@ impl AppState {
         inner.call_detected = false;
         drop(inner);
         self.preempt_polish();
+        if let Some(tok) = self.dictation_cancel.lock().take() {
+            tok.cancel();
+        }
     }
 
     pub fn clear_current(&self) {
@@ -981,6 +1052,16 @@ impl AppState {
         }
         if let Err(err) = self.app_handle.emit_to("overlay", event, payload) {
             tracing::debug!(?err, %event, "emit_both(overlay) failed");
+        }
+    }
+
+    /// Emit to both `main` and the floating `dictation` pill window.
+    pub fn emit_dictation<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Err(err) = self.app_handle.emit_to("main", event, payload.clone()) {
+            tracing::debug!(?err, %event, "emit_dictation(main) failed");
+        }
+        if let Err(err) = self.app_handle.emit_to("dictation", event, payload) {
+            tracing::debug!(?err, %event, "emit_dictation(dictation) failed");
         }
     }
 }

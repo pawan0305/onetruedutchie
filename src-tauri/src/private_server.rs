@@ -1014,6 +1014,64 @@ pub async fn embed_texts(
     resp.json().await.context("decode embed_texts")
 }
 
+// ---------- v2.2 Dutchie Flow Dictation ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DictateRequest {
+    pub audio_b64: String,
+    pub sample_rate: u32,
+    pub format: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_bundle: Option<String>,
+    pub allowed_languages: Vec<String>,
+    pub glossary_terms: Vec<String>,
+    pub use_cpu_when_idle: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DictateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub stt_engine: String,
+    #[serde(default)]
+    pub llm_used: bool,
+    #[serde(default)]
+    pub latency_ms: i64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Send 16 kHz mono Int16 LE PCM to `POST /v1/dictate` (Bearer-authed).
+pub async fn dictate(base_url: &str, token: &str, req: &DictateRequest) -> Result<DictateResponse> {
+    let url = format!("{}/v1/dictate", base_url.trim().trim_end_matches('/'));
+    let resp = with_auth(http_client().post(&url), token)
+        .timeout(Duration::from_secs(60))
+        .json(req)
+        .send()
+        .await
+        .with_context(|| format!("dictate send {url}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("dictate HTTP {st}: {body}"));
+    }
+    resp.json().await.context("decode dictate")
+}
+
 // ---------- Existing v1.x endpoints ----------
 
 pub async fn check_health(base_url: &str, token: &str) -> Result<ServerHealth> {

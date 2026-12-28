@@ -75,6 +75,48 @@ impl SidecarControl {
     }
 }
 
+pub struct DictationTap {
+    active: AtomicBool,
+    tx: parking_lot::Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
+}
+
+impl DictationTap {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicBool::new(false),
+            tx: parking_lot::Mutex::new(None),
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn begin(&self) -> mpsc::UnboundedReceiver<Bytes> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.tx.lock() = Some(tx);
+        self.active.store(true, Ordering::Release);
+        rx
+    }
+
+    pub fn end(&self) {
+        self.active.store(false, Ordering::Release);
+        *self.tx.lock() = None;
+    }
+
+    pub fn send_mono_pcm(&self, pcm: Bytes) {
+        if let Some(tx) = self.tx.lock().as_ref() {
+            let _ = tx.send(pcm);
+        }
+    }
+}
+
+pub struct MicStreamHandle {
+    pub pcm_rx: mpsc::Receiver<Bytes>,
+    pub level_rx: mpsc::Receiver<f32>,
+    pub control: SidecarControl,
+}
+
 pub struct CaptureHandle {
     pub pcm_rx: mpsc::Receiver<Bytes>,
     pub meta_rx: mpsc::Receiver<SidecarMeta>,
@@ -103,21 +145,24 @@ pub async fn start_capture(
             archive_path: None,
         },
         mic_muted,
+        DictationTap::new(),
     )
     .await?;
     Ok(handle.pcm_rx)
 }
 
-/// Spawn the signed Swift `audio-capture` sidecar with full v2 support:
+/// Spawn the signed Swift `audio-capture` sidecar with full v2.2 support:
 /// - Shared-clock macOS 15+ `SCStream.captureMicrophone` (auto-fallback to `AVAudioEngine`)
 /// - Optional local dual-track `.m4a` AAC archive (`--archive`)
 /// - Optional allowlisted, diff-gated Vision OCR slide capture (`--ocr`)
 /// - Bidirectional NDJSON stdin control (`set_visual_ocr`, `set_audio_only`, `set_paused`, `set_mic_muted`, `stop`)
+/// - Mid-meeting raw pre-mute `ch0` dictation tap (`dictation_tap`) suppressing meeting `ch0` while active
 pub async fn start_capture_v2(
     app: &AppHandle,
     cancel: CancellationToken,
     opts: CaptureOptions,
     mic_muted: Arc<AtomicBool>,
+    dictation_tap: Arc<DictationTap>,
 ) -> Result<CaptureHandle> {
     let app_for_meta = app.clone();
     let bin = resolve_sidecar(app)?;
@@ -343,7 +388,18 @@ pub async fn start_capture_v2(
                             let aligned_len = (carry.len() / frame_align) * frame_align;
                             if aligned_len > 0 {
                                 let mut raw = carry.split_to(aligned_len);
-                                let muted = pcm_mic_muted.load(Ordering::Relaxed);
+                                let dictating = dictation_tap.is_active();
+                                if dictating {
+                                    // Tap raw PRE-MUTE ch0 (mic) so Flow works even if meeting mic is muted.
+                                    let mono_mic = if sidecar_stereo {
+                                        extract_stereo_mic_mono(&raw)
+                                    } else {
+                                        Bytes::copy_from_slice(&raw)
+                                    };
+                                    dictation_tap.send_mono_pcm(mono_mic);
+                                }
+                                // Suppress ch0 going to meeting WS while dictating (restores prior mute state on end).
+                                let muted = pcm_mic_muted.load(Ordering::Relaxed) || dictating;
                                 let chunk = if stereo_out {
                                     if muted {
                                         mute_stereo_mic_in_place(&mut raw);
@@ -490,6 +546,138 @@ pub async fn capture_mic_sample(app: &AppHandle, seconds: f32) -> Result<Vec<u8>
             }
         }
     }
+}
+
+/// Spawn lightweight mic-only streaming capture (`AVAudioEngine` only — zero `ScreenCaptureKit`,
+/// zero purple screen-recording dot!) for idle system-wide dictation ("Dutchie Flow").
+pub async fn start_mic_only_stream(
+    app: &AppHandle,
+    cancel: CancellationToken,
+) -> Result<MicStreamHandle> {
+    let bin = resolve_sidecar(app)?;
+    tracing::info!(?bin, "spawning mic-only dictation stream");
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--mic-only-stream")
+        .arg("--ctrl-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().with_context(|| format!("spawn {:?}", bin))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("no stdout from dictation sidecar"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("no stderr from dictation sidecar"))?;
+    let stdin = child.stdin.take();
+
+    let (pcm_tx, pcm_rx) = mpsc::channel::<Bytes>(64);
+    let (level_tx, level_rx) = mpsc::channel::<f32>(16);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<String>(16);
+
+    let cancel_for_ctrl = cancel.clone();
+    tokio::spawn(async move {
+        let Some(mut stdin) = stdin else {
+            cancel_for_ctrl.cancelled().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = cancel_for_ctrl.cancelled() => {
+                    let _ = stdin.write_all(b"{\"cmd\":\"stop\"}\n").await;
+                    let _ = stdin.flush().await;
+                    drop(stdin);
+                    break;
+                }
+                msg = ctrl_rx.recv() => match msg {
+                    Some(line) => {
+                        if stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
+                    None => {
+                        drop(stdin);
+                        break;
+                    }
+                }
+            }
+        }
+        if tokio::time::timeout(std::time::Duration::from_millis(450), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(300), child.wait()).await;
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if let Some(rest) = line.strip_prefix("META:level ") {
+                let (mic, _sys) = parse_levels(rest, false);
+                let _ = level_tx.try_send(mic);
+            } else if let Some(rest) = line.strip_prefix("ERR ") {
+                tracing::warn!(target: "dictation_sidecar", "{}", rest);
+            } else if let Some(rest) = line.strip_prefix("LOG ") {
+                tracing::info!(target: "dictation_sidecar", "{}", rest);
+            }
+        }
+    });
+
+    let cancel_for_pcm = cancel.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; READ_CHUNK];
+        let mut carry = BytesMut::with_capacity(READ_CHUNK + 2);
+        let mut stdout = stdout;
+        loop {
+            tokio::select! {
+                _ = cancel_for_pcm.cancelled() => break,
+                res = stdout.read(&mut buf) => match res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        carry.extend_from_slice(&buf[..n]);
+                        let aligned_len = (carry.len() / 2) * 2;
+                        if aligned_len > 0 {
+                            let chunk = carry.split_to(aligned_len).freeze();
+                            if pcm_tx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "dictation stdout read error");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(MicStreamHandle {
+        pcm_rx,
+        level_rx,
+        control: SidecarControl { tx: ctrl_tx },
+    })
+}
+
+/// Extract channel 0 (microphone) from 4-byte interleaved stereo Int16 LE frames `[mic, sys]`
+/// as contiguous 2-byte mono Int16 LE samples.
+pub(crate) fn extract_stereo_mic_mono(stereo: &[u8]) -> Bytes {
+    let frames = stereo.len() / 4;
+    let mut out = BytesMut::with_capacity(frames * 2);
+    for frame in stereo.chunks_exact(4) {
+        out.extend_from_slice(&frame[0..2]);
+    }
+    out.freeze()
 }
 
 /// Zero out channel 0 (microphone) in-place across 4-byte stereo Int16 LE frames `[mic, sys]`.
@@ -691,5 +879,24 @@ mod tests {
 
         let muted = downmix_stereo_to_mono(&raw, true);
         assert_eq!(unpack_mono(&muted), vec![2000, 20000, -20000, 1200]);
+    }
+
+    #[test]
+    fn dictation_tap_extracts_ch0_and_suppresses_meeting_mic() {
+        let tap = DictationTap::new();
+        assert!(!tap.is_active());
+        let mut rx = tap.begin();
+        assert!(tap.is_active());
+
+        let mut raw = pack_stereo(&[(111, 222), (-333, 444), (555, -666)]);
+        tap.send_mono_pcm(extract_stereo_mic_mono(&raw));
+        mute_stereo_mic_in_place(&mut raw);
+
+        let got = rx.try_recv().unwrap();
+        assert_eq!(unpack_mono(&got), vec![111, -333, 555]);
+        assert_eq!(unpack_stereo(&raw), vec![(0, 222), (0, 444), (0, -666)]);
+
+        tap.end();
+        assert!(!tap.is_active());
     }
 }

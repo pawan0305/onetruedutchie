@@ -4,9 +4,18 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey.svg?style=for-the-badge)](#prerequisites)
-[![v2.1.3](https://img.shields.io/badge/Release-v2.1.3-f07d32?style=for-the-badge)](#quick-start)
+[![v2.2.0](https://img.shields.io/badge/Release-v2.2.0-f07d32?style=for-the-badge)](#quick-start)
 
 Built to keep you effortlessly sharp in real-time multilingual (Dutch ↔ English and beyond) meetings — running privately on your Mac and your self-hosted GPU server over Tailscale, with **zero meeting bots** and **0 MiB idle GPU VRAM**.
+
+---
+
+## What’s New in v2.2 — Dutchie Flow (System-Wide Private Dictation)
+
+- **Dictate Into Any App — Idle or Mid-Meeting**: Hold **Right `⌥`** (push-to-talk) or press **`⌘⇧D`** (hands-free) from Slack, Teams, Outlook, VS Code, Chrome, Notion, or Terminal.
+- **3 Dictation Modes**: **`Clean`** (removes fillers & fixes spoken self-corrections, gently adapted to the active app), **`Raw`** (instant verbatim STT, zero LLM wait), and **`Translate`** (speak Dutch/mixed and paste clean English).
+- **Zero-Leak Mid-Meeting Capture**: When a meeting is active, Dutchie taps your raw pre-mute mic and temporarily mutes the meeting feed so private dictation never leaks into your transcript — then restores your exact mic mute state. When idle, uses mic-only capture (zero purple screen-recording dot) and optional CPU Parakeet (`0 MiB` idle GPU VRAM).
+- **Clipboard-Safe Auto-Paste & History**: Saves/restores your clipboard cleanly via Accessibility `⌘V` (falls back to `Copied · ⌘V` without Accessibility access). Last 50 dictations live in **`⌘K` → Recent dictations**.
 
 ---
 
@@ -50,6 +59,8 @@ Built to keep you effortlessly sharp in real-time multilingual (Dutch ↔ Englis
 | Shortcut | Scope | Action |
 |---|---|---|
 | `⌘⇧Space` | Global | Open / close Live Rescue Sheet |
+| `Hold Right ⌥` | Global | Push-to-talk dictation (Dutchie Flow) |
+| `⌘⇧D` | Global | Start / Stop hands-free dictation (Dutchie Flow) |
 | `⌘⇧R` | Global | Start / End meeting |
 | `⌘⇧P` | Global | Pause / Resume recording |
 | `⌘⇧M` | Global | Mute / Unmute your mic |

@@ -1441,6 +1441,10 @@ export function App() {
             ? openMergeForCurrent
             : undefined
         }
+        onToggleDictation={() => {
+          api.toggleDictation().catch((err) => pushError(`Dictation: ${err}`));
+        }}
+        onDictationCopied={() => showToast("Dictation copied", "success")}
         onAskCurrent={viewedMeeting ? (q) => ask(q).catch(() => {}) : undefined}
       />
 

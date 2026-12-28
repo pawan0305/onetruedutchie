@@ -29,6 +29,7 @@ from .config import (
     normalize_allowed_languages,
     resolve_stt_preset_id,
 )
+from .dictate import DictationService
 from .embedder import MultilingualTextEmbedder
 from .gpu_manager import ManagedLlamaServer
 from .llm_router import LlmBusyError, LlmPriorityRouter
@@ -84,6 +85,12 @@ class ServerRuntime:
             embedder=self.embedder,
             speakers=self.speakers,
             llama=self.llama,
+            router=self.router,
+        )
+        self.dictation = DictationService(
+            cfg=cfg,
+            vad=self.vad,
+            stt=self.whisper,
             router=self.router,
         )
         self.active_sessions: Dict[str, StreamingPipeline] = {}
@@ -157,6 +164,8 @@ async def gpu_idle_watchdog() -> None:
 
         if runtime.whisper.is_loaded and (now - runtime.whisper.last_used) >= idle_limit:
             await asyncio.to_thread(runtime.whisper.unload)
+        if runtime.dictation.cpu_worker.is_loaded and (now - runtime.dictation.cpu_worker.last_used) >= idle_limit:
+            await asyncio.to_thread(runtime.dictation.unload_idle_cpu)
         if runtime.llama.is_running and (now - runtime.llama.last_used) >= idle_limit:
             await runtime.llama.stop()
         if (
@@ -186,13 +195,14 @@ async def lifespan(_app: FastAPI):
     watchdog.cancel()
     if runtime:
         await asyncio.to_thread(runtime.whisper.unload)
+        await asyncio.to_thread(runtime.dictation.unload_idle_cpu)
         await asyncio.to_thread(runtime.text_embedder.unload)
         await runtime.llama.stop()
         await runtime.translator.close()
         await runtime.router.close()
 
 
-app = FastAPI(title="OneTrueDutchie Private GPU Server", version="2.1.3", lifespan=lifespan)
+app = FastAPI(title="OneTrueDutchie Private GPU Server", version="2.2.0", lifespan=lifespan)
 
 
 def verify_token_value(token: Optional[str]) -> bool:
@@ -261,7 +271,7 @@ async def health():
     gpu_state = "active" if (stt_loaded or llm_loaded) else "sleeping"
     return {
         "ok": True,
-        "version": "2.1.3",
+        "version": "2.2.0",
         "gpu_state": gpu_state,
         "stt_loaded": stt_loaded,
         "stt_loading": stt_loading,
@@ -687,6 +697,19 @@ class LiveRescueReq(BaseModel):
     glossary_terms: List[str] = []
 
 
+class DictateReq(BaseModel):
+    audio_b64: str
+    sample_rate: int = 16000
+    format: Literal["pcm_s16le", "wav"] = "pcm_s16le"
+    mode: Literal["raw", "clean", "translate"] = "clean"
+    target_language: str = "English"
+    app_name: str = ""
+    app_bundle: str = ""
+    allowed_languages: List[str] = []
+    glossary_terms: List[str] = []
+    use_cpu_when_idle: bool = True
+
+
 class EmbedReq(BaseModel):
     texts: List[str]
     model: Optional[str] = None
@@ -727,6 +750,31 @@ async def live_rescue(req: LiveRescueReq):
     except Exception as exc:
         logger.warning("Live rescue failed: %s", exc)
         raise HTTPException(status_code=502, detail=f"Live rescue error: {exc}")
+
+
+@app.post("/v1/dictate", dependencies=[Depends(require_auth)])
+async def dictate_audio(req: DictateReq):
+    """System-wide private dictation ("Dutchie Flow") — idle CPU 0-VRAM or warm meeting STT + P0 LLM."""
+    assert runtime is not None
+    try:
+        return await runtime.dictation.dictate(
+            audio_b64=req.audio_b64,
+            sample_rate=req.sample_rate,
+            audio_format=req.format,
+            mode=req.mode,
+            target_language=req.target_language,
+            app_name=req.app_name,
+            app_bundle=req.app_bundle,
+            allowed_languages=req.allowed_languages,
+            glossary_terms=req.glossary_terms,
+            use_cpu_when_idle=req.use_cpu_when_idle,
+            has_active_sessions=bool(runtime.active_sessions),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.warning("Dictate endpoint error (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=f"Dictation error: {type(exc).__name__}")
 
 
 @app.post("/v1/embed", dependencies=[Depends(require_auth)])
@@ -957,6 +1005,8 @@ async def ws_transcribe(ws: WebSocket):
 
         # Preempt any in-flight post-call polish immediately so live meetings ALWAYS win!
         runtime.polish.preempt_all(reason="live_session_started")
+        if runtime.dictation.cpu_worker.is_loaded:
+            await asyncio.to_thread(runtime.dictation.unload_idle_cpu)
 
         # Apply requested STT preset before waking worker (fallback cleanly if invalid).
         if scfg.stt_model:

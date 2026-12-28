@@ -566,16 +566,20 @@ pub fn bring_main_window_to_front(app: &AppHandle) {
     let _ = main.set_focus();
 }
 
-// ---------- Zero-TCC Option-key monitor (`CGEventSourceFlagsState`) ----------
+// ---------- Zero-TCC Option-key monitor (`CGEventSourceFlagsState` / `CGEventSourceKeyState`) ----------
 
 #[cfg(target_os = "macos")]
 pub fn spawn_option_key_monitor(state: Arc<AppState>) {
     const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+    const K_CG_EVENT_FLAG_MASK_LEFT_ALTERNATE: u64 = 0x0000_0020; // NX_DEVICELALTKEYMASK
+    const K_CG_EVENT_FLAG_MASK_RIGHT_ALTERNATE: u64 = 0x0000_0040; // NX_DEVICERALTKEYMASK
     const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    const K_VK_LEFT_OPTION: u16 = 58; // kVK_Option
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventSourceFlagsState(state_id: i32) -> u64;
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     }
 
     tauri::async_runtime::spawn(async move {
@@ -592,9 +596,16 @@ pub fn spawn_option_key_monitor(state: Arc<AppState>) {
                 continue;
             }
 
+            // Use LEFT Option specifically so holding Right Option for Dutchie Flow PTT never unlocks overlay!
             // SAFETY: Pure read-only CoreGraphics modifier-flag query (zero TCC required).
             let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION) };
-            let held = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+            let left_key = unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_VK_LEFT_OPTION) };
+            let only_right = (flags & K_CG_EVENT_FLAG_MASK_RIGHT_ALTERNATE) != 0
+                && (flags & K_CG_EVENT_FLAG_MASK_LEFT_ALTERNATE) == 0
+                && !left_key;
+            let held = left_key
+                || ((flags & K_CG_EVENT_FLAG_MASK_LEFT_ALTERNATE) != 0)
+                || (((flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0) && !only_right);
 
             if held != last_held {
                 last_held = held;
@@ -614,6 +625,559 @@ pub fn spawn_option_key_monitor(state: Arc<AppState>) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn spawn_option_key_monitor(_state: Arc<AppState>) {}
+
+// ---------- Dutchie Flow v2.2: Frontmost App, Accessibility, Clipboard Paste, Dictation Pill & Right-Option PTT ----------
+
+#[derive(Debug, Clone, Default)]
+pub struct FrontmostApp {
+    pub bundle_id: String,
+    pub name: String,
+}
+
+#[cfg(target_os = "macos")]
+pub fn frontmost_app() -> FrontmostApp {
+    use std::ffi::{c_char, CStr};
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    autoreleasepool(|_| {
+        // SAFETY: NSWorkspace.sharedWorkspace.frontmostApplication is read-only AppKit metadata (zero TCC).
+        unsafe {
+            let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if ws.is_null() {
+                return FrontmostApp::default();
+            }
+            let app: *mut AnyObject = msg_send![ws, frontmostApplication];
+            if app.is_null() {
+                return FrontmostApp::default();
+            }
+            let ns_bundle: *mut AnyObject = msg_send![app, bundleIdentifier];
+            let ns_name: *mut AnyObject = msg_send![app, localizedName];
+            let bundle_id = if !ns_bundle.is_null() {
+                let p: *const c_char = msg_send![ns_bundle, UTF8String];
+                if !p.is_null() {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let name = if !ns_name.is_null() {
+                let p: *const c_char = msg_send![ns_name, UTF8String];
+                if !p.is_null() {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            FrontmostApp { bundle_id, name }
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn frontmost_app() -> FrontmostApp {
+    FrontmostApp::default()
+}
+
+/// Check macOS Accessibility permission WITHOUT triggering any TCC prompt.
+#[cfg(target_os = "macos")]
+pub fn is_accessibility_trusted() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+    // SAFETY: Read-only TCC status query.
+    unsafe { AXIsProcessTrusted() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_accessibility_trusted() -> bool {
+    false
+}
+
+/// Trigger the macOS Accessibility permission prompt. Call ONLY on explicit user button click!
+#[cfg(target_os = "macos")]
+pub fn request_accessibility_prompt() -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+    }
+
+    // SAFETY: Standard CFDictionary containing {kAXTrustedCheckOptionPrompt: true}.
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let vals = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            (&kCFTypeDictionaryKeyCallBacks as *const u8).cast::<c_void>(),
+            (&kCFTypeDictionaryValueCallBacks as *const u8).cast::<c_void>(),
+        );
+        if dict.is_null() {
+            return is_accessibility_trusted();
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict);
+        trusted
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_accessibility_prompt() -> bool {
+    false
+}
+
+/// Open System Settings -> Privacy & Security -> Accessibility.
+pub fn open_accessibility_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn nsstring_from_str(s: &str) -> *mut objc2::runtime::AnyObject {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    let alloc: *mut AnyObject = msg_send![class!(NSString), alloc];
+    msg_send![
+        alloc,
+        initWithBytes: s.as_ptr(),
+        length: s.len(),
+        encoding: 4usize // NSUTF8StringEncoding
+    ]
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn snapshot_pasteboard(pb: *mut objc2::runtime::AnyObject) -> Vec<Vec<(String, Vec<u8>)>> {
+    use std::ffi::{c_char, CStr};
+    use objc2::runtime::AnyObject;
+    use objc2::msg_send;
+
+    let mut saved = Vec::new();
+    let items: *mut AnyObject = msg_send![pb, pasteboardItems];
+    if items.is_null() {
+        return saved;
+    }
+    let item_count: usize = msg_send![items, count];
+    for i in 0..item_count {
+        let item: *mut AnyObject = msg_send![items, objectAtIndex: i];
+        if item.is_null() {
+            continue;
+        }
+        let types: *mut AnyObject = msg_send![item, types];
+        if types.is_null() {
+            continue;
+        }
+        let type_count: usize = msg_send![types, count];
+        let mut entries = Vec::new();
+        for j in 0..type_count {
+            let uti: *mut AnyObject = msg_send![types, objectAtIndex: j];
+            if uti.is_null() {
+                continue;
+            }
+            let data: *mut AnyObject = msg_send![item, dataForType: uti];
+            if data.is_null() {
+                continue;
+            }
+            let utf8: *const c_char = msg_send![uti, UTF8String];
+            if utf8.is_null() {
+                continue;
+            }
+            let uti_str = CStr::from_ptr(utf8).to_string_lossy().into_owned();
+            let len: usize = msg_send![data, length];
+            let ptr: *const u8 = msg_send![data, bytes];
+            let bytes = if len > 0 && !ptr.is_null() {
+                std::slice::from_raw_parts(ptr, len).to_vec()
+            } else {
+                Vec::new()
+            };
+            entries.push((uti_str, bytes));
+        }
+        if !entries.is_empty() {
+            saved.push(entries);
+        }
+    }
+    saved
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn restore_pasteboard(pb: *mut objc2::runtime::AnyObject, saved: Vec<Vec<(String, Vec<u8>)>>) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    let _: isize = msg_send![pb, clearContents];
+    if saved.is_empty() {
+        return;
+    }
+    let arr: *mut AnyObject = msg_send![class!(NSMutableArray), arrayWithCapacity: saved.len()];
+    if arr.is_null() {
+        return;
+    }
+    for item_entries in saved {
+        let pb_item_alloc: *mut AnyObject = msg_send![class!(NSPasteboardItem), alloc];
+        let pb_item: *mut AnyObject = msg_send![pb_item_alloc, init];
+        if pb_item.is_null() {
+            continue;
+        }
+        for (uti, bytes) in item_entries {
+            let ns_uti = nsstring_from_str(&uti);
+            let ns_data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytes: bytes.as_ptr(),
+                length: bytes.len()
+            ];
+            if !ns_uti.is_null() && !ns_data.is_null() {
+                let _: bool = msg_send![pb_item, setData: ns_data, forType: ns_uti];
+            }
+            if !ns_uti.is_null() {
+                let _: () = msg_send![ns_uti, release];
+            }
+        }
+        let _: () = msg_send![arr, addObject: pb_item];
+        let _: () = msg_send![pb_item, release];
+    }
+    let _: bool = msg_send![pb, writeObjects: arr];
+}
+
+/// Copy `text` into the macOS pasteboard and paste via synthetic `⌘V` if Accessibility is trusted.
+/// Preserves and restores all prior pasteboard items ~180 ms later (only if clipboard hasn't changed).
+/// Returns `Ok(true)` if pasted via `⌘V`, or `Ok(false)` if left on clipboard (Accessibility needed).
+#[cfg(target_os = "macos")]
+pub fn paste_text_via_clipboard(text: &str) -> Result<bool, String> {
+    use std::ffi::c_void;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    if text.is_empty() {
+        return Ok(true);
+    }
+
+    let trusted = is_accessibility_trusted();
+    let (saved, my_change_count) = autoreleasepool(|_| {
+        // SAFETY: Valid AppKit NSPasteboard operations inside an autorelease pool.
+        unsafe {
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            if pb.is_null() {
+                return Err("NSPasteboard unavailable".to_string());
+            }
+            let saved = if trusted {
+                snapshot_pasteboard(pb)
+            } else {
+                Vec::new()
+            };
+            let _: isize = msg_send![pb, clearContents];
+            let ns_text = nsstring_from_str(text);
+            let ns_type = nsstring_from_str("public.utf8-plain-text");
+            let ok: bool = msg_send![pb, setString: ns_text, forType: ns_type];
+            let _: () = msg_send![ns_text, release];
+            let _: () = msg_send![ns_type, release];
+            if !ok {
+                return Err("Failed writing text to pasteboard".to_string());
+            }
+            let change_count: isize = msg_send![pb, changeCount];
+            Ok((saved, change_count))
+        }
+    })?;
+
+    if !trusted {
+        return Ok(false);
+    }
+
+    // Small settle delay so target app registers the updated pasteboard.
+    std::thread::sleep(Duration::from_millis(25));
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_VK_ANSI_V: u16 = 9;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+
+    // SAFETY: Creating and posting standard Cmd+V key events with Accessibility verified.
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), K_VK_ANSI_V, true);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), K_VK_ANSI_V, false);
+        if down.is_null() || up.is_null() {
+            if !down.is_null() {
+                CFRelease(down);
+            }
+            if !up.is_null() {
+                CFRelease(up);
+            }
+            return Ok(false);
+        }
+        CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+        CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+        CGEventPost(K_CG_HID_EVENT_TAP, down);
+        std::thread::sleep(Duration::from_millis(12));
+        CGEventPost(K_CG_HID_EVENT_TAP, up);
+        CFRelease(down);
+        CFRelease(up);
+    }
+
+    // Restore original clipboard asynchronously after the target app finishes reading Cmd+V,
+    // ONLY if nothing else modified the clipboard in the meantime.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(180));
+        autoreleasepool(|_| {
+            // SAFETY: Valid AppKit NSPasteboard restore inside an autorelease pool.
+            unsafe {
+                let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+                if pb.is_null() {
+                    return;
+                }
+                let cur: isize = msg_send![pb, changeCount];
+                if cur == my_change_count {
+                    restore_pasteboard(pb, saved);
+                }
+            }
+        });
+    });
+
+    Ok(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn paste_text_via_clipboard(_text: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+fn target_monitor_for_cursor(app: &AppHandle) -> Option<LogicalRect> {
+    let (rects, primary) = monitor_rects(app);
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventCreate(source: *const c_void) -> *mut c_void;
+            fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const c_void);
+        }
+        // SAFETY: Read-only CoreGraphics cursor position lookup (zero TCC).
+        let pt = unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            if ev.is_null() {
+                None
+            } else {
+                let p = CGEventGetLocation(ev);
+                CFRelease(ev);
+                Some(p)
+            }
+        };
+        if let Some(p) = pt {
+            if let Some(m) = rects
+                .iter()
+                .find(|m| p.x >= m.x && p.x < m.x + m.w && p.y >= m.y && p.y < m.y + m.h)
+            {
+                return Some(*m);
+            }
+        }
+    }
+    primary
+}
+
+/// Show the tiny non-activating Dutchie Flow dictation pill bottom-center above the Dock,
+/// hidden from screen shares (`NSWindowSharingType::None`) and click-through.
+pub fn show_dictation_pill(app: &AppHandle) {
+    const PILL_W: f64 = 340.0;
+    const PILL_H: f64 = 56.0;
+    const PILL_BOTTOM_MARGIN: f64 = 84.0;
+
+    let Some(win) = app.get_webview_window("dictation") else {
+        return;
+    };
+    if let Some(mon) = target_monitor_for_cursor(app) {
+        let x = mon.x + (mon.w - PILL_W) * 0.5;
+        let y = (mon.y + mon.h - PILL_H - PILL_BOTTOM_MARGIN).max(mon.y + 24.0);
+        let _ = win.set_position(LogicalPosition::new(x, y));
+        let _ = win.set_size(LogicalSize::new(PILL_W, PILL_H));
+    }
+    let _ = win.set_focusable(false);
+
+    #[cfg(target_os = "macos")]
+    {
+        let win_clone = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            use objc2_app_kit::{
+                NSStatusWindowLevel, NSWindow, NSWindowAnimationBehavior,
+                NSWindowCollectionBehavior, NSWindowSharingType,
+            };
+            if let Ok(ptr) = win_clone.ns_window() {
+                if ptr.is_null() {
+                    return;
+                }
+                // SAFETY: Running on macOS main thread with live Tauri NSWindow pointer.
+                let ns_win = unsafe { &*(ptr as *const NSWindow) };
+                ns_win.setLevel(NSStatusWindowLevel);
+                ns_win.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        | NSWindowCollectionBehavior::Stationary
+                        | NSWindowCollectionBehavior::IgnoresCycle,
+                );
+                ns_win.setHidesOnDeactivate(false);
+                ns_win.setHasShadow(false);
+                ns_win.setMovableByWindowBackground(false);
+                ns_win.setAnimationBehavior(NSWindowAnimationBehavior::None);
+                ns_win.setIgnoresMouseEvents(true);
+                ns_win.setSharingType(NSWindowSharingType(0)); // Always hidden from screen shares.
+                ns_win.orderFrontRegardless();
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_ignore_cursor_events(true);
+        let _ = win.show();
+    }
+}
+
+/// Hide the Dutchie Flow dictation pill cleanly without stealing focus.
+pub fn hide_dictation_pill(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("dictation") else {
+        return;
+    };
+    hide_overlay(&win);
+}
+
+/// Zero-TCC Right-Option push-to-talk monitor (`kVK_RightOption = 61` / `NX_DEVICERALTKEYMASK = 0x40`).
+/// Ignores chords containing Cmd/Ctrl/Shift and requires a 150 ms hold before firing (prevents
+/// false triggers when typing accented EU/Dutch characters) with a snappy 60 ms release debounce.
+#[cfg(target_os = "macos")]
+pub fn spawn_dictation_ptt_monitor(
+    _state: Arc<AppState>,
+    on_change: Arc<dyn Fn(bool) + Send + Sync>,
+) {
+    use std::time::Instant;
+
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+    const K_VK_RIGHT_OPTION: u16 = 61; // kVK_RightOption (0x3D)
+    const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+    const CHORD_MASKS: u64 = 0x0010_0000 | 0x0004_0000 | 0x0002_0000; // Cmd | Ctrl | Shift
+    const HOLD_DEBOUNCE: Duration = Duration::from_millis(180);
+    const RELEASE_DEBOUNCE: Duration = Duration::from_millis(60);
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let mut active = false;
+        let mut down_since: Option<Instant> = None;
+        let mut up_since: Option<Instant> = None;
+
+        loop {
+            let ptt_enabled = settings::settings_view()
+                .map(|v| {
+                    v.dictation_enabled
+                        && matches!(v.dictation_trigger.as_str(), "right_option" | "both")
+                })
+                .unwrap_or(false);
+
+            if !ptt_enabled {
+                if active {
+                    active = false;
+                    on_change(false);
+                }
+                down_since = None;
+                up_since = None;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+
+            // SAFETY: Pure read-only CoreGraphics key/modifier queries (zero TCC required).
+            let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION) };
+            let r_key = unsafe {
+                CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_VK_RIGHT_OPTION)
+            };
+            let has_chord = (flags & CHORD_MASKS) != 0;
+            let raw_down = (r_key || (flags & NX_DEVICERALTKEYMASK) != 0) && !has_chord;
+
+            if raw_down {
+                up_since = None;
+                if !active {
+                    let start = *down_since.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= HOLD_DEBOUNCE {
+                        active = true;
+                        on_change(true);
+                    }
+                }
+            } else {
+                down_since = None;
+                if active {
+                    let start = *up_since.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= RELEASE_DEBOUNCE {
+                        active = false;
+                        on_change(false);
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn spawn_dictation_ptt_monitor(
+    _state: Arc<AppState>,
+    _on_change: Arc<dyn Fn(bool) + Send + Sync>,
+) {
+}
 
 // ---------- macOS System Sleep Observer (`IORegisterForSystemPower`) ----------
 

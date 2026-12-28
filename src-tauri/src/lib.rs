@@ -9,6 +9,7 @@ mod compute_router;
 mod copilot_provider;
 mod db;
 mod deepgram;
+mod dictation;
 mod embeddings;
 mod llm;
 mod macos_window;
@@ -57,6 +58,7 @@ fn register_global_hotkeys(app: &tauri::AppHandle, state: Arc<AppState>) {
         ("flag", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyB),
         ("overlay_mode", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyS),
         ("overlay_lock", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyL),
+        ("dictate", Modifiers::SUPER | Modifiers::SHIFT, Code::KeyD),
     ];
 
     for &(action, mods, code) in bindings {
@@ -142,6 +144,12 @@ fn register_global_hotkeys(app: &tauri::AppHandle, state: Arc<AppState>) {
                         );
                     }
                 }
+                "dictate" => {
+                    let st_c = Arc::clone(&st);
+                    tauri::async_runtime::spawn(async move {
+                        let _ = dictation::toggle_dictation(st_c, None, "hotkey").await;
+                    });
+                }
                 _ => {}
             }
         });
@@ -166,7 +174,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v2.1.4 starting");
+    tracing::info!("OneTrueDutchie v2.2.0 starting");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -197,6 +205,11 @@ pub fn run() {
             }
             call_detector::spawn_call_detector(state.clone());
             macos_window::spawn_option_key_monitor(state.clone());
+            let st_ptt = state.clone();
+            macos_window::spawn_dictation_ptt_monitor(
+                state.clone(),
+                Arc::new(move |held| dictation::on_ptt_change(st_ptt.clone(), held)),
+            );
             macos_window::register_sleep_observer(state.clone());
             compute_router::spawn_polish_worker(state.clone());
             mcp::start_or_reload(state.clone());
@@ -235,6 +248,10 @@ pub fn run() {
                         if let Some(win) = window.app_handle().get_webview_window("overlay") {
                             macos_window::hide_overlay(&win);
                         }
+                    }
+                    "dictation" => {
+                        api.prevent_close();
+                        macos_window::hide_dictation_pill(window.app_handle());
                     }
                     _ => {}
                 }
@@ -349,6 +366,18 @@ pub fn run() {
             commands::agent::reindex_context_folders,
             commands::agent::get_context_pack,
             commands::agent::build_context_pack,
+            // v2.2 Dutchie Flow (system-wide dictation)
+            commands::dictation::set_dictation_settings,
+            commands::dictation::get_accessibility_status,
+            commands::dictation::request_accessibility_access,
+            commands::dictation::open_accessibility_settings,
+            commands::dictation::toggle_dictation,
+            commands::dictation::stop_dictation,
+            commands::dictation::cancel_dictation,
+            commands::dictation::list_dictations,
+            commands::dictation::copy_dictation,
+            commands::dictation::delete_dictation,
+            commands::dictation::clear_dictations,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -364,6 +393,10 @@ pub fn run() {
                     handle.cancel.cancel();
                 }
                 state.preempt_polish();
+                if let Some(tok) = state.dictation_cancel.lock().take() {
+                    tok.cancel();
+                }
+                state.dictation_tap.end();
                 if let Some(tok) = state.mcp_cancel.lock().take() {
                     tok.cancel();
                 }

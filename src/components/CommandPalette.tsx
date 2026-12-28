@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/tauri";
-import type { MeetingSearchHit, MeetingSummaryRow } from "../lib/types";
+import type { DictationRecord, MeetingSearchHit, MeetingSummaryRow } from "../lib/types";
 import {
   CaptionsIcon,
+  ClockIcon,
+  CopyIcon,
   DownloadIcon,
   FlagIcon,
   HeadphonesIcon,
@@ -13,6 +15,7 @@ import {
   SettingsIcon,
   SparkleIcon,
   StopIcon,
+  TrashIcon,
   UsersIcon,
 } from "./Icons";
 
@@ -42,6 +45,8 @@ interface Props {
   onOpenSettings: () => void;
   onSwitchModel: (preset: string) => void;
   onMergeCurrent?: () => void;
+  onToggleDictation?: () => void;
+  onDictationCopied?: () => void;
   onAskCurrent?: (q: string) => void;
 }
 
@@ -62,26 +67,41 @@ export function CommandPalette({
   onOpenSettings,
   onSwitchModel,
   onMergeCurrent,
+  onToggleDictation,
+  onDictationCopied,
   onAskCurrent,
 }: Props) {
+  const [view, setView] = useState<"root" | "dictations">("root");
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<MeetingSearchHit[]>([]);
+  const [dictations, setDictations] = useState<DictationRecord[]>([]);
+  const [confirmClearDictations, setConfirmClearDictations] = useState(false);
   const [searching, setSearching] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const seqRef = useRef(0);
+  const clearTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clearTimerRef.current) window.clearTimeout(clearTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
+    setView("root");
     setQuery("");
     setHits([]);
     setActiveIdx(0);
+    setConfirmClearDictations(false);
+    api.listDictations(50).then(setDictations).catch(() => setDictations([]));
     window.setTimeout(() => inputRef.current?.focus(), 10);
   }, [open]);
 
   // Debounced hybrid cross-meeting search (`FTS5` + local semantic vectors).
   useEffect(() => {
-    if (!open) return;
+    if (!open || view !== "root") return;
     const trimmed = query.trim();
     if (!trimmed) {
       seqRef.current += 1;
@@ -115,7 +135,7 @@ export function CommandPalette({
     }, 160);
 
     return () => window.clearTimeout(timer);
-  }, [open, query]);
+  }, [open, query, view]);
 
   const actions = useMemo<CommandAction[]>(() => {
     const base: CommandAction[] = [
@@ -183,6 +203,17 @@ export function CommandPalette({
         run: onOpenSpeakers,
       },
       {
+        id: "recent-dictations",
+        label: dictations.length > 0 ? `Recent dictations (${dictations.length})` : "Recent dictations",
+        icon: <ClockIcon size={13} />,
+        run: () => {
+          setView("dictations");
+          setQuery("");
+          setActiveIdx(0);
+          window.setTimeout(() => inputRef.current?.focus(), 10);
+        },
+      },
+      {
         id: "settings",
         label: "Open Settings",
         shortcut: "⌘,",
@@ -190,6 +221,15 @@ export function CommandPalette({
         run: onOpenSettings,
       },
     ];
+    if (onToggleDictation) {
+      base.splice(1, 0, {
+        id: "dictate",
+        label: "Start / Stop Dictation (Flow)",
+        shortcut: "⌘⇧D",
+        icon: <MicIcon size={13} />,
+        run: onToggleDictation,
+      });
+    }
     if (onMergeCurrent) {
       base.push({
         id: "merge-current",
@@ -221,6 +261,8 @@ export function CommandPalette({
     onOpenSpeakers,
     onOpenSettings,
     onMergeCurrent,
+    onToggleDictation,
+    dictations.length,
   ]);
 
   const trimmed = query.trim().toLowerCase();
@@ -253,8 +295,66 @@ export function CommandPalette({
 
   if (!open) return null;
 
+  const filteredDictations = useMemo(() => {
+    if (!trimmed) return dictations;
+    return dictations.filter(
+      (d) =>
+        d.text.toLowerCase().includes(trimmed) ||
+        d.app_name.toLowerCase().includes(trimmed) ||
+        d.mode.toLowerCase().includes(trimmed),
+    );
+  }, [dictations, trimmed]);
+
+  const handleCopyDictation = async (d: DictationRecord) => {
+    try {
+      await api.copyDictation(d.id);
+      onDictationCopied?.();
+      onClose();
+    } catch {
+      navigator.clipboard?.writeText(d.text).catch(() => {});
+      onDictationCopied?.();
+      onClose();
+    }
+  };
+
+  const handleDeleteDictation = async (id: string) => {
+    try {
+      await api.deleteDictation(id);
+      setDictations((prev) => prev.filter((d) => d.id !== id));
+    } catch {
+      // ignore silently
+    }
+  };
+
+  const handleClearDictations = async () => {
+    if (!confirmClearDictations) {
+      setConfirmClearDictations(true);
+      if (clearTimerRef.current) window.clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = window.setTimeout(() => {
+        setConfirmClearDictations(false);
+        clearTimerRef.current = null;
+      }, 4000);
+      return;
+    }
+    if (clearTimerRef.current) {
+      window.clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = null;
+    }
+    setConfirmClearDictations(false);
+    try {
+      await api.clearDictations();
+      setDictations([]);
+    } catch {
+      // ignore silently
+    }
+  };
+
   const execute = (entry: Entry | undefined) => {
     if (!entry) return;
+    if (entry.kind === "action" && entry.action.id === "recent-dictations") {
+      entry.action.run();
+      return;
+    }
     onClose();
     if (entry.kind === "ask") onAskCurrent?.(entry.text);
     else if (entry.kind === "hit") onOpenMeeting(entry.hit.meeting_id, entry.hit.matched_segment_id);
@@ -262,13 +362,15 @@ export function CommandPalette({
     else entry.action.run();
   };
 
+  const activeCount = view === "dictations" ? filteredDictations.length : entries.length;
+
   return (
     <div className="palette-backdrop" onClick={onClose}>
       <div
         className="palette-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="Command Palette"
+        aria-label={view === "dictations" ? "Recent Dictations" : "Command Palette"}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="palette-input-row">
@@ -276,31 +378,136 @@ export function CommandPalette({
           <input
             ref={inputRef}
             type="text"
-            placeholder="Search meetings, slides, quotes — or run a command…"
+            placeholder={
+              view === "dictations"
+                ? "Filter recent dictations…"
+                : "Search meetings, slides, quotes — or run a command…"
+            }
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIdx(0);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
-                onClose();
+                if (view === "dictations") {
+                  setView("root");
+                  setQuery("");
+                  setActiveIdx(0);
+                  setConfirmClearDictations(false);
+                } else {
+                  onClose();
+                }
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setActiveIdx((i) => Math.min(entries.length - 1, i + 1));
+                setActiveIdx((i) => Math.min(Math.max(0, activeCount - 1), i + 1));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setActiveIdx((i) => Math.max(0, i - 1));
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                execute(entries[activeIdx]);
+                if (view === "dictations") {
+                  const target = filteredDictations[activeIdx];
+                  if (target) handleCopyDictation(target);
+                } else {
+                  execute(entries[activeIdx]);
+                }
               }
             }}
           />
-          {searching && <span className="mini-spinner" />}
-          <kbd>Esc</kbd>
+          {view === "root" && searching && <span className="mini-spinner" />}
+          <kbd>{view === "dictations" ? "← Esc" : "Esc"}</kbd>
         </div>
 
         <div className="palette-results scroll">
-          {entries.length === 0 ? (
+          {view === "dictations" ? (
+            <>
+              <div className="pal-dictation-head">
+                <span>Recent dictations ({filteredDictations.length})</span>
+                <div className="sr-controls">
+                  {dictations.length > 0 && (
+                    <button
+                      type="button"
+                      className={`btn-ghost-xs${confirmClearDictations ? " danger-armed" : ""}`}
+                      onClick={handleClearDictations}
+                    >
+                      <TrashIcon size={11} />
+                      <span>{confirmClearDictations ? `Confirm (${dictations.length})?` : "Clear all"}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => {
+                      setView("root");
+                      setQuery("");
+                      setActiveIdx(0);
+                    }}
+                  >
+                    Back
+                  </button>
+                </div>
+              </div>
+              {filteredDictations.length === 0 ? (
+                <div className="palette-empty">
+                  No dictations yet. Hold Right ⌥ or press ⌘⇧D anywhere to dictate.
+                </div>
+              ) : (
+                filteredDictations.map((d, idx) => (
+                  <div
+                    key={d.id}
+                    className={`pal-dictation-row${idx === activeIdx ? " selected" : ""}`}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                  >
+                    <button
+                      type="button"
+                      className="pal-dictation-main"
+                      onClick={() => handleCopyDictation(d)}
+                    >
+                      <span className="pal-dictation-text">{d.text}</span>
+                      <span className="pal-dictation-meta">
+                        <span>{d.app_name || "App"}</span>
+                        <span>·</span>
+                        <span>{d.mode}</span>
+                        {d.during_meeting && (
+                          <>
+                            <span>·</span>
+                            <span>in meeting</span>
+                          </>
+                        )}
+                        <span>·</span>
+                        <span>
+                          {new Date(d.created_at).toLocaleTimeString(undefined, {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pal-dictation-del"
+                      title="Copy"
+                      aria-label="Copy dictation"
+                      onClick={() => handleCopyDictation(d)}
+                    >
+                      <CopyIcon size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="pal-dictation-del"
+                      title="Delete"
+                      aria-label="Delete dictation"
+                      onClick={() => handleDeleteDictation(d.id)}
+                    >
+                      <TrashIcon size={12} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </>
+          ) : entries.length === 0 ? (
             <div className="palette-empty">
               {searching ? "Searching…" : "No matching meetings or commands."}
             </div>

@@ -26,6 +26,7 @@ const ID_PAUSE_RESUME: &str = "tray_pause_resume";
 const ID_TOGGLE_MIC: &str = "tray_toggle_mic";
 const ID_FLAG_MOMENT: &str = "tray_flag_moment";
 const ID_CATCH_UP: &str = "tray_catch_up";
+const ID_DICTATE: &str = "tray_dictate";
 const ID_AUDIO_ONLY: &str = "tray_audio_only";
 const ID_TOGGLE_OVERLAY: &str = "tray_toggle_overlay";
 const ID_FREE_GPU: &str = "tray_free_gpu";
@@ -105,6 +106,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         MenuItem::with_id(app, ID_FLAG_MOMENT, "Flag Moment (⌘⇧B)", false, None::<&str>)?;
     let catch_up =
         MenuItem::with_id(app, ID_CATCH_UP, "Catch Me Up (⌘⇧Space)", false, None::<&str>)?;
+    let dictate =
+        MenuItem::with_id(app, ID_DICTATE, "Dictate (⌘⇧D)", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let audio_only_init = settings::settings_view()
         .map(|v| v.audio_only_default)
@@ -143,6 +146,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &toggle_mic,
             &flag_moment,
             &catch_up,
+            &dictate,
             &sep2,
             &audio_only,
             &toggle_overlay,
@@ -271,6 +275,12 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                 "hud:rescue_toggle",
                 json!({ "open": true, "initial_mode": "catch_up" }),
             );
+        }
+        ID_DICTATE => {
+            let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
+                return;
+            };
+            commands::dictation::toggle_dictation_from_tray(&state);
         }
         ID_AUDIO_ONLY => {
             let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {

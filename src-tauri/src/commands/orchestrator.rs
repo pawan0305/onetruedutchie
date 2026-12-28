@@ -188,6 +188,7 @@ pub async fn run_private_server(
         cancel.clone(),
         opts,
         state.mic_muted_flag(),
+        state.dictation_tap(),
     )
     .await?;
     *handle.sidecar_ctrl.write() = Some(capture.control.clone());
@@ -516,6 +517,7 @@ pub async fn run_deepgram(
         cancel.clone(),
         opts,
         state.mic_muted_flag(),
+        state.dictation_tap(),
     )
     .await?;
     *handle.sidecar_ctrl.write() = Some(capture.control.clone());
