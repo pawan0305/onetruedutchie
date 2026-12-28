@@ -11,12 +11,10 @@ import { api, on } from "../lib/tauri";
 import { formatOffsetMs } from "../lib/format";
 import { shortModelLabel } from "../lib/models";
 import type {
-  AiCorrection,
   IdiomNote,
   MeetingSlide,
   Segment,
   SpeakerProfile,
-  WordTiming,
 } from "../lib/types";
 import {
   ArrowDownIcon,
@@ -136,16 +134,12 @@ function detectNewVocabularyWords(
   return candidates;
 }
 
-function highlightWithRepairs(
+function highlightText(
   text: string,
   query: string,
   idioms: IdiomNote[],
-  repairs: AiCorrection[],
-  words: WordTiming[],
-  onClickRepair?: (corr: AiCorrection, rect: DOMRect) => void,
-  enableWordHints = true,
 ): React.ReactNode {
-  if (!query && idioms.length === 0 && repairs.length === 0 && (!enableWordHints || words.length === 0)) {
+  if (!query && idioms.length === 0) {
     return text;
   }
 
@@ -173,12 +167,9 @@ function highlightWithRepairs(
     }
   }
 
-  // Collect non-overlapping annotated ranges: AI repairs (emerald dotted), idioms (accent dotted), low-conf words (muted).
   type Span = {
     start: number;
     end: number;
-    kind: "repair" | "idiom" | "lowconf";
-    repair?: AiCorrection;
     note?: string;
   };
   const spans: Span[] = [];
@@ -186,37 +177,12 @@ function highlightWithRepairs(
   const overlaps = (s: number, e: number) =>
     spans.some((x) => s < x.end && e > x.start);
 
-  for (const r of repairs) {
-    if (r.reverted || !r.to || r.to.length < 1) continue;
-    const idx = lowerText.indexOf(r.to.toLowerCase());
-    if (idx >= 0 && !overlaps(idx, idx + r.to.length)) {
-      spans.push({ start: idx, end: idx + r.to.length, kind: "repair", repair: r });
-    }
-  }
-
   for (const note of idioms) {
     const term = note.term?.trim();
     if (!term || term.length < 2) continue;
     const idx = lowerText.indexOf(term.toLowerCase());
     if (idx >= 0 && !overlaps(idx, idx + term.length)) {
-      spans.push({ start: idx, end: idx + term.length, kind: "idiom", note: note.explanation });
-    }
-  }
-
-  if (enableWordHints) {
-    for (const wt of words) {
-      const clean = wt.w.trim();
-      if (clean.length < 3 || typeof wt.p !== "number" || wt.p >= 0.55) continue;
-      const idx = lowerText.indexOf(clean.toLowerCase());
-      if (idx >= 0 && !overlaps(idx, idx + clean.length)) {
-        const pct = Math.round(wt.p * 100);
-        spans.push({
-          start: idx,
-          end: idx + clean.length,
-          kind: "lowconf",
-          note: `Low confidence (${pct}%) — double-click to edit`,
-        });
-      }
+      spans.push({ start: idx, end: idx + term.length, note: note.explanation });
     }
   }
 
@@ -229,35 +195,11 @@ function highlightWithRepairs(
     const sp = spans[i];
     if (sp.start > cursor) out.push(text.slice(cursor, sp.start));
     const slice = text.slice(sp.start, sp.end);
-    if (sp.kind === "repair" && sp.repair) {
-      const corr = sp.repair;
-      out.push(
-        <button
-          key={`rep-${corr.id}-${i}`}
-          type="button"
-          className="ai-repaired-word"
-          onClick={(e) => {
-            e.stopPropagation();
-            onClickRepair?.(corr, e.currentTarget.getBoundingClientRect());
-          }}
-          title={`Repaired from “${corr.from}” — click for diff or revert`}
-        >
-          {slice}
-        </button>,
-      );
-    } else if (sp.kind === "idiom") {
-      out.push(
-        <span key={`idm-${i}`} className="idiom-term" title={sp.note}>
-          {slice}
-        </span>,
-      );
-    } else {
-      out.push(
-        <span key={`lc-${i}`} className="low-conf-word" title={sp.note}>
-          {slice}
-        </span>,
-      );
-    }
+    out.push(
+      <span key={`idm-${i}`} className="idiom-term" title={sp.note}>
+        {slice}
+      </span>,
+    );
     cursor = sp.end;
   }
   if (cursor < text.length) out.push(text.slice(cursor));
@@ -422,7 +364,6 @@ const SegmentRow = memo(function SegmentRow({
   onStartEdit,
   onCancelEdit,
   onSavedEdit,
-  onClickRepair,
   onOpenSlide,
   onError,
   onMeasureHeight,
@@ -448,7 +389,6 @@ const SegmentRow = memo(function SegmentRow({
   onStartEdit: (segmentId: string) => void;
   onCancelEdit: () => void;
   onSavedEdit: (updated: Segment, addedKeyword?: string) => void;
-  onClickRepair?: (seg: Segment, corr: AiCorrection, rect: DOMRect) => void;
   onOpenSlide?: (slide: MeetingSlide) => void;
   onError?: (msg: string) => void;
   onMeasureHeight?: (id: string, height: number) => void;
@@ -580,15 +520,7 @@ const SegmentRow = memo(function SegmentRow({
                 onDoubleClick={() => onStartEdit(seg.id)}
               >
                 {primaryText ? (
-                  highlightWithRepairs(
-                    primaryText,
-                    searchQuery,
-                    idiomNotes,
-                    isTranslatedPair ? [] : (seg.ai_corrections ?? []),
-                    isTranslatedPair ? [] : (seg.words ?? []),
-                    (corr, rect) => onClickRepair?.(seg, corr, rect),
-                    !isTranslatedPair,
-                  )
+                  highlightText(primaryText, searchQuery, idiomNotes)
                 ) : (
                   <span className="seg-translating">{seg.dutch}</span>
                 )}
@@ -601,15 +533,7 @@ const SegmentRow = memo(function SegmentRow({
                   className="seg-secondary"
                   onDoubleClick={() => onStartEdit(seg.id)}
                 >
-                  {highlightWithRepairs(
-                    seg.dutch,
-                    searchQuery,
-                    idiomNotes,
-                    seg.ai_corrections ?? [],
-                    seg.words ?? [],
-                    (corr, rect) => onClickRepair?.(seg, corr, rect),
-                    true,
-                  )}
+                  {highlightText(seg.dutch, searchQuery, idiomNotes)}
                 </div>
               )}
             </>
@@ -865,25 +789,17 @@ export const TranscriptPane = memo(function TranscriptPane({
   const [popScope, setPopScope] = useState<"single" | "cluster" | "from_here">("cluster");
   const [popAdvanced, setPopAdvanced] = useState(false);
   const [popSaving, setPopSaving] = useState(false);
-  const [repairPop, setRepairPop] = useState<{
-    seg: Segment;
-    corr: AiCorrection;
-    top: number;
-    left: number;
-  } | null>(null);
-  const [repairBusy, setRepairBusy] = useState(false);
 
   useEffect(() => {
-    if (!popover && !repairPop) return;
+    if (!popover) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPopover(null);
-        setRepairPop(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [popover, repairPop]);
+  }, [popover]);
 
   useEffect(() => {
     if (searchTrigger > 0) {
@@ -1225,57 +1141,6 @@ export const TranscriptPane = memo(function TranscriptPane({
     }
   };
 
-  const handleClickRepair = useCallback(
-    (seg: Segment, corr: AiCorrection, rect: DOMRect) => {
-      setPopover(null);
-      setRepairPop({
-        seg,
-        corr,
-        top: Math.max(54, Math.min(window.innerHeight - 190, rect.bottom + 6)),
-        left: Math.max(12, Math.min(window.innerWidth - 310, rect.left)),
-      });
-    },
-    [],
-  );
-
-  const handleRevertRepair = async () => {
-    if (!repairPop || repairBusy) return;
-    setRepairBusy(true);
-    try {
-      const updated = await api.revertSegmentCorrection({
-        meetingId,
-        segmentId: repairPop.seg.id,
-        correctionId: repairPop.corr.id,
-      });
-      setRepairPop(null);
-      onSegmentEdited?.(updated);
-    } catch (err) {
-      onError?.(`revert repair: ${err}`);
-    } finally {
-      setRepairBusy(false);
-    }
-  };
-
-  const handleConfirmRepairVocab = async () => {
-    if (!repairPop || repairBusy) return;
-    setRepairBusy(true);
-    try {
-      const updated = await api.confirmSegmentCorrection({
-        meetingId,
-        segmentId: repairPop.seg.id,
-        correctionId: repairPop.corr.id,
-        addToVocab: true,
-      });
-      const added = repairPop.corr.to;
-      setRepairPop(null);
-      onSegmentEdited?.(updated, added);
-    } catch (err) {
-      onError?.(`confirm repair: ${err}`);
-    } finally {
-      setRepairBusy(false);
-    }
-  };
-
   const handleReidentify = async () => {
     if (!onReidentifySpeakers || reidentifying || !hasFinal) return;
     setReidentifying(true);
@@ -1464,7 +1329,6 @@ export const TranscriptPane = memo(function TranscriptPane({
                 setEditingSegmentId(null);
                 onSegmentEdited?.(updated, kw);
               }}
-              onClickRepair={handleClickRepair}
               onOpenSlide={onOpenSlide}
               onError={onError}
               onMeasureHeight={isVirtualized ? measureRowHeight : undefined}
@@ -1584,61 +1448,6 @@ export const TranscriptPane = memo(function TranscriptPane({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Calm diff popover for self-healed words */}
-      {repairPop && (
-        <div className="popover-backdrop subtle" onClick={() => setRepairPop(null)}>
-          <div
-            className="repair-popover"
-            style={{ top: repairPop.top, left: repairPop.left }}
-            role="dialog"
-            aria-label="Transcript repair diff"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="repair-diff-line">
-              <span className="repair-from">&ldquo;{repairPop.corr.from}&rdquo;</span>
-              <span className="repair-pct">
-                {Math.round(Math.max(0, Math.min(1, repairPop.corr.confidence)) * 100)}%
-              </span>
-              <span className="repair-arrow">→</span>
-              <span className="repair-to">&ldquo;{repairPop.corr.to}&rdquo;</span>
-            </div>
-            <div className="repair-source-line">
-              Source: <strong>{repairPop.corr.source}</strong>
-              {repairPop.corr.evidence_ref ? ` · ${repairPop.corr.evidence_ref}` : ""}
-            </div>
-            <div className="repair-actions">
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                disabled={repairBusy}
-                onClick={handleRevertRepair}
-              >
-                Revert
-              </button>
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={() => {
-                  const sid = repairPop.seg.id;
-                  setRepairPop(null);
-                  setEditingSegmentId(sid);
-                }}
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                className="btn-accent-xs"
-                disabled={repairBusy}
-                onClick={handleConfirmRepairVocab}
-              >
-                + Keep in vocab
-              </button>
-            </div>
           </div>
         </div>
       )}

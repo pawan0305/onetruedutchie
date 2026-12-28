@@ -788,36 +788,6 @@ export function SettingsModal({
               </div>
 
               <div className="settings-group">
-                <div className="settings-group-title">Self-Healing Transcripts</div>
-                <div className="settings-row">
-                  <div>
-                    <div className="sr-label">Auto-repair uncertain words</div>
-                    <div className="sr-sub">
-                      Uses calendar, Teams, email, slides &amp; glossary context to fix misheard names and acronyms (always reversible).
-                    </div>
-                  </div>
-                  <label className="switch">
-                    <input
-                      type="checkbox"
-                      checked={settings?.auto_repair_enabled ?? true}
-                      onChange={async (e) => {
-                        try {
-                          onSettingsChanged(
-                            await api.setAgentSettings({
-                              autoRepairEnabled: e.target.checked,
-                            }),
-                          );
-                        } catch (err) {
-                          onError(`auto-repair: ${err}`);
-                        }
-                      }}
-                    />
-                    <span className="slider" />
-                  </label>
-                </div>
-              </div>
-
-              <div className="settings-group">
                 <div className="settings-group-title">Learned Vocabulary</div>
                 <p className="sr-sub" style={{ marginTop: 0 }}>
                   Terms are learned automatically from your slides, calendar, and inline transcript edits.

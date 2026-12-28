@@ -137,9 +137,6 @@ pub struct ApiKeys {
     /// Generic host for official GitHub Copilot CLI (user configures e.g. `github.com` or `*.ghe.com`).
     #[serde(default)]
     pub copilot_host: String,
-    /// Confidence-gated live transcript self-healing toggle.
-    #[serde(default = "default_auto_repair_enabled")]
-    pub auto_repair_enabled: bool,
     /// Local context folders indexed read-only into `context_docs` + FTS5 + embeddings.
     #[serde(default)]
     pub context_folders: Vec<String>,
@@ -180,7 +177,6 @@ pub struct McpConnectorConfig {
 
 fn default_connector_preset() -> String { "custom".to_string() }
 fn default_true() -> bool { true }
-fn default_auto_repair_enabled() -> bool { true }
 
 impl Default for ApiKeys {
     fn default() -> Self {
@@ -230,7 +226,6 @@ impl Default for ApiKeys {
             agent_provider: default_llm_provider(),
             agent_model: String::new(),
             copilot_host: String::new(),
-            auto_repair_enabled: default_auto_repair_enabled(),
             context_folders: vec![],
             mcp_connectors: vec![],
         }
@@ -344,8 +339,6 @@ pub struct SettingsView {
     pub agent_model: String,
     #[serde(default)]
     pub copilot_host: String,
-    #[serde(default = "default_auto_repair_enabled")]
-    pub auto_repair_enabled: bool,
     #[serde(default)]
     pub context_folders: Vec<String>,
     #[serde(default)]
@@ -558,7 +551,6 @@ pub fn settings_view() -> Result<SettingsView> {
         agent_provider: keys.agent_provider,
         agent_model: keys.agent_model,
         copilot_host: keys.copilot_host,
-        auto_repair_enabled: keys.auto_repair_enabled,
         context_folders: keys.context_folders,
         mcp_connectors: mcp_connectors_view,
         is_fully_private: stt_private && llm_private,
@@ -713,7 +705,6 @@ pub fn read_llm_live_provider() -> String { cache().read().llm_live_provider.clo
 pub fn read_agent_provider() -> String { cache().read().agent_provider.clone() }
 pub fn read_agent_model() -> String { cache().read().agent_model.clone() }
 pub fn read_copilot_host() -> String { cache().read().copilot_host.clone() }
-pub fn read_auto_repair_enabled() -> bool { cache().read().auto_repair_enabled }
 pub fn read_context_folders() -> Vec<String> { cache().read().context_folders.clone() }
 pub fn read_mcp_connectors_stored() -> Vec<McpConnectorStored> {
     cache().read().mcp_connectors.clone()
@@ -724,7 +715,6 @@ pub fn set_agent_settings(
     agent_provider: Option<&str>,
     agent_model: Option<&str>,
     copilot_host: Option<&str>,
-    auto_repair_enabled: Option<bool>,
 ) -> Result<()> {
     update_keys(|keys| {
         if let Some(p) = llm_live_provider {
@@ -754,9 +744,6 @@ pub fn set_agent_settings(
                 .trim_end_matches('/')
                 .to_string();
             keys.copilot_host = clean;
-        }
-        if let Some(v) = auto_repair_enabled {
-            keys.auto_repair_enabled = v;
         }
     })
 }

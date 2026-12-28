@@ -37,7 +37,6 @@ import type {
   PolishAppliedPayload,
   PolishStatus,
   Segment,
-  SegmentRepairedPayload,
   SegmentSpeakerUpdatedPayload,
   SegmentUpdatedPayload,
   ServerHealth,
@@ -358,20 +357,18 @@ export const api = {
       meetingId,
     }),
 
-  // v2.1 Personal Agent, Model Picker, Self-Healing Repairs & Context Connectors
+  // v2.1 Personal Agent, Model Picker & Context Connectors
   setAgentSettings: (cfg: {
     llmLiveProvider?: string;
     agentProvider?: string;
     agentModel?: string;
     copilotHost?: string;
-    autoRepairEnabled?: boolean;
   }) =>
     invoke<SettingsView>("set_agent_settings", {
       llmLiveProvider: cfg.llmLiveProvider,
       agentProvider: cfg.agentProvider,
       agentModel: cfg.agentModel,
       copilotHost: cfg.copilotHost,
-      autoRepairEnabled: cfg.autoRepairEnabled,
     }),
   fetchAgentModels: (cfg?: {
     provider?: string;
@@ -396,28 +393,6 @@ export const api = {
       question: params.question,
       mode: params.mode,
       meetingId: params.meetingId,
-    }),
-  revertSegmentCorrection: (params: {
-    meetingId?: string;
-    segmentId: string;
-    correctionId: string;
-  }) =>
-    invoke<Segment>("revert_segment_correction", {
-      meetingId: params.meetingId,
-      segmentId: params.segmentId,
-      correctionId: params.correctionId,
-    }),
-  confirmSegmentCorrection: (params: {
-    meetingId?: string;
-    segmentId: string;
-    correctionId: string;
-    addToVocab?: boolean;
-  }) =>
-    invoke<Segment>("confirm_segment_correction", {
-      meetingId: params.meetingId,
-      segmentId: params.segmentId,
-      correctionId: params.correctionId,
-      addToVocab: params.addToVocab,
     }),
   setMeetingPrivacyFlags: (params: {
     id: string;
@@ -483,7 +458,6 @@ export type EventHandlers = {
   "segment:retract": { id: string };
   "segment:speaker_updated": SegmentSpeakerUpdatedPayload;
   "segment:updated": SegmentUpdatedPayload;
-  "segment:repaired": SegmentRepairedPayload;
   "agent:trace": AgentTraceStep;
   "context:pack_ready": ContextPack;
   "summary:update": {

@@ -432,27 +432,6 @@ export function App() {
     );
 
     register(
-      on("segment:repaired", ({ meeting_id, segment_id, dutch, english, ai_corrections }) => {
-        patchMeeting(meeting_id, (prev) => {
-          const idx = findSegmentIndexFromEnd(prev.segments, segment_id);
-          if (idx < 0) return prev;
-          const cur = prev.segments[idx];
-          if (cur.user_edited) return prev;
-          const segments = prev.segments.slice();
-          segments[idx] = {
-            ...cur,
-            raw_dutch: cur.raw_dutch ?? cur.dutch,
-            raw_english: cur.raw_english ?? cur.english ?? null,
-            dutch,
-            ...(typeof english === "string" && english.trim().length > 0 ? { english } : {}),
-            ai_corrections,
-          };
-          return { ...prev, segments };
-        });
-      }),
-    );
-
-    register(
       on("context:pack_ready", (pack) => {
         setContextPack(pack);
       }),

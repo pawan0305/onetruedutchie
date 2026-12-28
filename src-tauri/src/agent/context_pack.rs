@@ -251,9 +251,7 @@ pub async fn build_context_pack(
                 allowed_languages: None,
                 attendee_names: None,
                 glossary_terms: None,
-                auto_repair: None,
                 context_terms: Some(terms),
-                repair_denylist: None,
             });
         }
     }

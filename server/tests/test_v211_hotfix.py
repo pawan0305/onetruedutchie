@@ -16,7 +16,6 @@ sys.path.insert(0, str(SERVER_ROOT))
 from app.config import ServerConfig
 from app.gpu_manager import build_llama_cmd
 from app.llm_router import LlmBusyError, LlmPriorityRouter
-from app.pipeline import StreamingPipeline
 from app.translator import LocalTranslator
 
 
@@ -125,7 +124,7 @@ class RouterHotfixTests(unittest.TestCase):
                 # P0 pins slot 0.
                 await router.complete(priority=0, messages=[{"role": "user", "content": "ask"}])
                 self.assertEqual(captured[-1].get("id_slot"), 0)
-                # P2 repair yields when P1 active.
+                # P2 background yields when P1 active.
                 router._p1_active = 1
                 with self.assertRaises(LlmBusyError):
                     await router.complete(priority=2, messages=[{"role": "user", "content": "fix"}])
@@ -178,64 +177,6 @@ class TranslatorHotfixTests(unittest.TestCase):
                 await tr.translate_segment(src, "English", "nl", [])
 
         asyncio.run(_run())
-
-
-class RepairEventGuardTests(unittest.TestCase):
-    def test_repair_omits_english_when_queue_busy(self):
-        sent = []
-
-        class BusyRouter:
-            def has_high_priority_active(self):
-                return True
-
-        class StubTranslator:
-            router = BusyRouter()
-
-            async def translate_segment(self, *args, **kwargs):
-                raise AssertionError("must not re-translate when high priority queue is busy")
-
-        class StubRepairer:
-            async def repair_segment(self, **_kwargs):
-                return {
-                    "edits": [{"id": "e1", "from": "Kubernetis", "to": "Kubernetes", "confidence": 0.9, "reason": "fuzzy_entity", "source": "context"}],
-                    "repaired_text": "We testen Kubernetes morgen.",
-                    "needs_agent_lookup": False,
-                    "flagged_spans": ["Kubernetis"],
-                }
-
-        class StubCfg:
-            translate = True
-            target_language = "English"
-            context_terms = ["Kubernetes"]
-            glossary_terms = []
-            attendee_names = []
-            repair_denylist = []
-
-        async def _run():
-            pipe = object.__new__(StreamingPipeline)
-            pipe._closed = False
-            pipe.scfg = StubCfg()  # type: ignore[assignment]
-            pipe.translator = StubTranslator()  # type: ignore[assignment]
-            pipe.repairer = StubRepairer()  # type: ignore[assignment]
-            pipe.send_json = lambda obj: _collect(sent, obj)  # type: ignore[assignment]
-            await pipe._repair_and_emit(
-                seg_id="seg-1",
-                raw_text="We testen Kubernetis morgen.",
-                words=[],
-                avg_logprob=-0.2,
-                confidence_source="whisper_dtw",
-                language="nl",
-                speaker="Speaker 1",
-                context_lines=[],
-            )
-
-        async def _collect(lst, obj):
-            lst.append(obj)
-
-        asyncio.run(_run())
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["type"], "segment_repaired")
-        self.assertNotIn("english", sent[0])
 
 
 if __name__ == "__main__":

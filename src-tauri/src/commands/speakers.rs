@@ -751,12 +751,9 @@ mod tests {
             manual_speaker_lock: false,
             offset_ms: None,
             revision: None,
-            raw_dutch: None,
-            raw_english: None,
             words: Vec::new(),
             avg_logprob: None,
             confidence_source: None,
-            ai_corrections: Vec::new(),
             is_final: true,
         }
     }

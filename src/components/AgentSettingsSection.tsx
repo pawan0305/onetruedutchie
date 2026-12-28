@@ -324,7 +324,7 @@ export function AgentSettingsSection({
         <div className="settings-row">
           <div>
             <div className="sr-label">Agent, Rescue &amp; Summaries</div>
-            <div className="sr-sub">Used for ⌘⇧Space Rescue, Ask, Recipes, and uncertain-word escalation.</div>
+            <div className="sr-sub">Used for ⌘⇧Space Rescue, Ask, and Recipes.</div>
           </div>
           <select
             className="sr-select"
@@ -346,7 +346,7 @@ export function AgentSettingsSection({
           <div className="gov-banner">
             <ShieldIcon size={14} className="amber-icon" />
             <span>
-              <strong>External Endpoint Active:</strong> Audio, voiceprints, and live captions stay on your private server. Summaries, Rescue queries, and escalated repairs send text to your configured endpoint (subject to company IT policy). Override per call via <code>⋯ → Keep 100% local</code>.
+              <strong>External Endpoint Active:</strong> Audio, voiceprints, and live captions stay on your private server. Summaries and Rescue queries send text to your configured endpoint (subject to company IT policy). Override per call via <code>⋯ → Keep 100% local</code>.
             </span>
           </div>
         )}

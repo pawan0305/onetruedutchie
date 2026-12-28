@@ -101,7 +101,6 @@ pub async fn start_meeting_internal(
         silence_countdown_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         silence_extend_notify: Arc::new(Notify::new()),
         context_terms: Arc::new(parking_lot::RwLock::new(Vec::new())),
-        repair_denylist: Arc::new(parking_lot::RwLock::new(Vec::new())),
     });
 
     // Save initial meeting row immediately so slides/FKs always find it.
@@ -590,8 +589,6 @@ pub async fn edit_segment_text(
             None,
             None,
             Some(updated_keywords),
-            None,
-            None,
             None,
             None,
             None,

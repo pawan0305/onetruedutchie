@@ -166,7 +166,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v2.1.2 starting");
+    tracing::info!("OneTrueDutchie v2.1.3 starting");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -337,8 +337,6 @@ pub fn run() {
             commands::agent::fetch_agent_models,
             commands::agent::check_copilot_cli_status,
             commands::agent::agent_ask,
-            commands::agent::revert_segment_correction,
-            commands::agent::confirm_segment_correction,
             commands::agent::set_meeting_privacy_flags,
             commands::agent::upsert_mcp_connector,
             commands::agent::delete_mcp_connector,

@@ -18,7 +18,6 @@ import numpy as np
 
 from .config import ServerConfig, filter_glossary_terms, normalize_allowed_languages
 from .echo import EchoBleedSuppressor
-from .repair import LiveTranscriptRepairer, should_promote_to_glossary
 from .smart_turn import SmartTurnV3
 from .speakers import SpeakerEmbedder, SpeakerProfile, SpeakerStore, SessionSpeakerTracker
 from .stt import SttEngine, WordTiming
@@ -45,8 +44,6 @@ class SessionConfig:
     attendee_names: List[str] = field(default_factory=list)
     glossary_terms: List[str] = field(default_factory=list)
     context_terms: List[str] = field(default_factory=list)
-    auto_repair: bool = True
-    repair_denylist: List[dict] = field(default_factory=list)
     stt_model: Optional[str] = None
 
 
@@ -402,7 +399,6 @@ class StreamingPipeline:
         translator: LocalTranslator,
         send_json: Callable[[dict], Awaitable[None]],
         smart_turn: Optional[SmartTurnV3] = None,
-        repairer: Optional[LiveTranscriptRepairer] = None,
     ):
         self.scfg = session_cfg
         self.scfg.allowed_languages = normalize_allowed_languages(session_cfg.allowed_languages)
@@ -414,7 +410,6 @@ class StreamingPipeline:
         self.translator = translator
         self.send_json = send_json
         self.smart_turn = smart_turn
-        self.repairer = repairer
 
         self.echo = EchoBleedSuppressor(sample_rate=SAMPLE_RATE)
         self.tracker = SessionSpeakerTracker(
@@ -468,10 +463,6 @@ class StreamingPipeline:
             self.scfg.glossary_terms = filter_glossary_terms(msg["glossary_terms"], max_terms=30)
         if "context_terms" in msg and isinstance(msg["context_terms"], list):
             self.scfg.context_terms = filter_glossary_terms(msg["context_terms"], max_terms=48)
-        if "auto_repair" in msg:
-            self.scfg.auto_repair = bool(msg["auto_repair"])
-        if "repair_denylist" in msg and isinstance(msg["repair_denylist"], list):
-            self.scfg.repair_denylist = [x for x in msg["repair_denylist"] if isinstance(x, dict)]
         if "allowed_languages" in msg:
             raw_langs = msg.get("allowed_languages")
             self.scfg.allowed_languages = normalize_allowed_languages(
@@ -870,15 +861,14 @@ class StreamingPipeline:
                     return
 
                 # 3. Normal utterance finalization — run STT and CPU WeSpeaker CONCURRENTLY!
-                # Enable word timestamps/logprobs on finals for fast presets (whisper-turbo DTW + parakeet-v3 TDT);
-                # whisper-large-v3 keeps allow_wt=False and uses free segment avg_logprob.
+                # Word timestamps run only on forced-cut / speaker-split paths (zero DTW overhead on normal finals).
                 whisper_task = asyncio.to_thread(
                     self.whisper.transcribe_final,
                     audio,
                     self.scfg.source_language,
                     stt_kw,
                     ch.prev_final_text,
-                    allow_wt,
+                    False,
                     ch.prev_final_lang,
                     self.scfg.allowed_languages,
                 )
@@ -1044,115 +1034,6 @@ class StreamingPipeline:
                     context_lines=ctx_snapshot,
                 )
             )
-
-        if self.scfg.auto_repair and self.cfg.auto_repair_enabled and self.repairer is not None:
-            self._spawn(
-                self._repair_and_emit(
-                    seg_id=seg_id,
-                    raw_text=text,
-                    words=words_payload,
-                    avg_logprob=avg_logprob,
-                    confidence_source=confidence_source,
-                    language=language,
-                    speaker=match.speaker,
-                    context_lines=ctx_snapshot,
-                )
-            )
-
-    async def _repair_and_emit(
-        self,
-        *,
-        seg_id: str,
-        raw_text: str,
-        words: List[dict],
-        avg_logprob: Optional[float],
-        confidence_source: str,
-        language: str,
-        speaker: str,
-        context_lines: List[str],
-    ) -> None:
-        try:
-            assert self.repairer is not None
-            result = await self.repairer.repair_segment(
-                raw_text=raw_text,
-                words=words,
-                avg_logprob=avg_logprob,
-                confidence_source=confidence_source,
-                context_terms=self.scfg.context_terms,
-                glossary_terms=self.scfg.glossary_terms,
-                attendee_names=self.scfg.attendee_names,
-                prev_lines=context_lines[-2:],
-                denylist=self.scfg.repair_denylist,
-                use_llm=True,
-            )
-            if self._closed:
-                return
-            edits = result.get("edits") or []
-            repaired_text = str(result.get("repaired_text") or raw_text)
-            needs_agent = bool(result.get("needs_agent_lookup", False))
-            flagged = list(result.get("flagged_spans") or [])
-            if not edits and not needs_agent:
-                return
-
-            # Stage 4: closed-loop promotion of high-confidence context-verified fixes into live glossary.
-            if edits:
-                ctx_low = {
-                    t.lower()
-                    for t in (
-                        *self.scfg.context_terms,
-                        *self.scfg.glossary_terms,
-                        *self.scfg.attendee_names,
-                    )
-                    if t
-                }
-                existing_gloss_low = {g.lower() for g in self.scfg.glossary_terms}
-                for ed in edits:
-                    if should_promote_to_glossary(ed, ctx_low):
-                        to_term = str(ed.get("to") or "").strip()
-                        if to_term and to_term.lower() not in existing_gloss_low and len(self.scfg.glossary_terms) < 30:
-                            self.scfg.glossary_terms.append(to_term)
-                            existing_gloss_low.add(to_term.lower())
-
-            repaired_english: Optional[str] = None
-            text_changed = bool(edits) and repaired_text.strip().lower() != raw_text.strip().lower()
-            router = getattr(self.translator, "router", None)
-            queue_busy = bool(router is not None and getattr(router, "has_high_priority_active", lambda: False)())
-            if (
-                text_changed
-                and not queue_busy
-                and self.scfg.translate
-                and needs_mixed_language_translation(repaired_text, language, self.scfg.target_language)
-            ):
-                try:
-                    repaired_english, _ms = await self.translator.translate_segment(
-                        text=repaired_text,
-                        target_language=self.scfg.target_language,
-                        detected_language=language,
-                        context_lines=context_lines,
-                        speaker=speaker,
-                        glossary_terms=self.scfg.glossary_terms,
-                    )
-                except Exception:
-                    repaired_english = None
-
-            if not self._closed:
-                msg = {
-                    "type": "segment_repaired",
-                    "segment_id": seg_id,
-                    "edits": edits,
-                    "repaired_text": repaired_text,
-                    "needs_agent_lookup": needs_agent,
-                    "flagged_spans": flagged,
-                }
-                # Omit `english` unless we actually produced a non-empty re-translation
-                # so existing translations are never wiped to null.
-                if repaired_english and repaired_english.strip():
-                    msg["english"] = repaired_english
-                await self.send_json(msg)
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.debug("Live repair error for %s: %s", seg_id, exc)
 
     async def _translate_and_emit(
         self,

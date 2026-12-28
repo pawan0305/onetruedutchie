@@ -216,21 +216,6 @@ pub struct WordConfidence {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AiCorrection {
-    pub id: String,
-    pub from: String,
-    pub to: String,
-    pub confidence: f32,
-    pub reason: String,
-    pub source: String,
-    #[serde(default)]
-    pub evidence_ref: Option<String>,
-    pub applied_at: String,
-    #[serde(default)]
-    pub reverted: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTraceStep {
     pub run_id: String,
     pub step: usize,
@@ -378,13 +363,7 @@ pub struct Segment {
     /// Revision source ("draft" | "polished").
     #[serde(default)]
     pub revision: Option<String>,
-    /// Immutable raw STT text snapshot prior to AI self-healing.
-    #[serde(default)]
-    pub raw_dutch: Option<String>,
-    /// Immutable raw translation snapshot prior to AI self-healing.
-    #[serde(default)]
-    pub raw_english: Option<String>,
-    /// Per-word confidence scores emitted on finals.
+    /// Per-word confidence scores emitted on finals (when provided by STT).
     #[serde(default)]
     pub words: Vec<WordConfidence>,
     /// Segment-level Whisper average logprob (free telemetry).
@@ -393,9 +372,6 @@ pub struct Segment {
     /// Confidence provenance ("whisper_dtw" | "tdt_logprob" | "segment_only").
     #[serde(default)]
     pub confidence_source: Option<String>,
-    /// Non-destructive reversible AI span corrections applied to this segment.
-    #[serde(default)]
-    pub ai_corrections: Vec<AiCorrection>,
     pub is_final: bool,
 }
 
@@ -693,9 +669,7 @@ pub enum LiveSessionControl {
         allowed_languages: Option<Vec<String>>,
         attendee_names: Option<Vec<String>>,
         glossary_terms: Option<Vec<String>>,
-        auto_repair: Option<bool>,
         context_terms: Option<Vec<String>>,
-        repair_denylist: Option<Vec<(String, String)>>,
     },
     Flush,
 }
@@ -719,7 +693,6 @@ pub struct MeetingHandle {
     pub silence_countdown_active: Arc<AtomicBool>,
     pub silence_extend_notify: Arc<Notify>,
     pub context_terms: Arc<RwLock<Vec<String>>>,
-    pub repair_denylist: Arc<RwLock<Vec<(String, String)>>>,
 }
 
 impl MeetingHandle {
@@ -761,9 +734,7 @@ impl MeetingHandle {
                     allowed_languages: None,
                     attendee_names: None,
                     glossary_terms: Some(g.clone()),
-                    auto_repair: None,
                     context_terms: None,
-                    repair_denylist: None,
                 });
             }
         }

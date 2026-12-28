@@ -22,41 +22,6 @@ export interface Segment {
   manual_speaker_lock?: boolean;
   offset_ms?: number | null;
   revision?: "draft" | "polished" | null;
-  // v2.1 additive fields
-  raw_dutch?: string | null;
-  raw_english?: string | null;
-  words?: WordTiming[];
-  avg_logprob?: number | null;
-  confidence_source?: "whisper_dtw" | "tdt_logprob" | "segment_only" | string | null;
-  ai_corrections?: AiCorrection[];
-}
-
-export interface WordTiming {
-  w: string;
-  s: number;
-  e: number;
-  p: number;
-}
-
-export interface AiCorrection {
-  id: string;
-  from: string;
-  to: string;
-  confidence: number;
-  reason: string;
-  source: string;
-  evidence_ref?: string | null;
-  applied_at: string;
-  reverted: boolean;
-}
-
-export interface SegmentRepairedPayload {
-  meeting_id: string;
-  segment_id: string;
-  dutch: string;
-  english?: string | null;
-  ai_corrections: AiCorrection[];
-  needs_agent_lookup?: boolean;
 }
 
 export type McpConnectorPreset = "custom" | "m365_web" | "slack" | "notion" | "linear";
@@ -425,7 +390,6 @@ export interface SettingsView {
   agent_provider?: "server" | "openai" | "copilot_sdk" | "anthropic" | string;
   agent_model?: string;
   copilot_host?: string;
-  auto_repair_enabled?: boolean;
   context_folders?: string[];
   mcp_connectors?: McpConnectorConfig[];
 }

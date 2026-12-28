@@ -23,13 +23,13 @@ use uuid::Uuid;
 
 use crate::embeddings;
 use crate::state::{
-    AiCorrection, AgentCitation, ChatMessage, ContextFolderInfo, ContextPack, DossierMeetingRef,
-    Meeting, MeetingBeat, MeetingCost, MeetingSlide, Segment, SpeakerDossier, SummaryRecord,
+    AgentCitation, ChatMessage, ContextFolderInfo, ContextPack, DossierMeetingRef, Meeting,
+    MeetingBeat, MeetingCost, MeetingSlide, Segment, SpeakerDossier, SummaryRecord,
     UnknownSpeakerCluster, WordConfidence,
 };
 use crate::storage::{MeetingSearchHit, MeetingSummaryRow};
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct ContextDocRecord {
@@ -1319,6 +1319,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         ",
     )?;
     migrate_v2_to_v3(conn)?;
+    migrate_v3_to_v4(conn)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -1356,6 +1357,56 @@ fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
 
     add_column_if_missing(conn, "meetings", "no_external_llm", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(conn, "meetings", "no_external_context", "INTEGER NOT NULL DEFAULT 0")?;
+    Ok(())
+}
+
+/// Idempotent v3 -> v4 cleanup: restores any transcript segment auto-mutated by v2.1's
+/// removed word-repair feature back to its immutable raw STT snapshot (never touching
+/// `user_edited = 1` segments!) and rebuilds `meetings_fts` for affected meetings.
+fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
+    let mut affected_ids: Vec<Uuid> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT meeting_id FROM segments
+             WHERE user_edited = 0
+               AND raw_dutch IS NOT NULL
+               AND raw_dutch != ''
+               AND ai_corrections_json != '[]'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for id_s in rows.flatten() {
+            if let Ok(u) = Uuid::parse_str(&id_s) {
+                affected_ids.push(u);
+            }
+        }
+    }
+    if affected_ids.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let restored = tx.execute(
+        "UPDATE segments
+         SET dutch = raw_dutch,
+             english = CASE
+                 WHEN raw_english IS NOT NULL AND raw_english != '' THEN raw_english
+                 ELSE english
+             END,
+             ai_corrections_json = '[]'
+         WHERE user_edited = 0
+           AND raw_dutch IS NOT NULL
+           AND raw_dutch != ''
+           AND ai_corrections_json != '[]'",
+        [],
+    )?;
+    for mid in &affected_ids {
+        rebuild_fts_for_meeting_tx(&tx, *mid)?;
+    }
+    tx.commit()?;
+    tracing::info!(
+        restored_rows = restored,
+        affected_meetings = affected_ids.len(),
+        "v3->v4 migration restored auto-repaired segments to raw STT text"
+    );
     Ok(())
 }
 
@@ -1453,9 +1504,8 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 id, meeting_id, seq, started_at, dutch, english, speaker, speaker_id,
                 speaker_profile_id, speaker_cluster_id, speaker_color, speaker_confidence,
                 channel, language, is_self, bookmarked, user_edited, manual_speaker_lock,
-                offset_ms, revision, raw_dutch, raw_english, words_json, avg_logprob,
-                confidence_source, ai_corrections_json, is_final
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
+                offset_ms, revision, words_json, avg_logprob, confidence_source, is_final
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
             ON CONFLICT(id) DO UPDATE SET
                 meeting_id = excluded.meeting_id,
                 seq = excluded.seq,
@@ -1474,12 +1524,9 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 manual_speaker_lock = excluded.manual_speaker_lock,
                 offset_ms = excluded.offset_ms,
                 revision = excluded.revision,
-                raw_dutch = COALESCE(segments.raw_dutch, excluded.raw_dutch),
-                raw_english = COALESCE(segments.raw_english, excluded.raw_english),
                 words_json = excluded.words_json,
                 avg_logprob = excluded.avg_logprob,
                 confidence_source = excluded.confidence_source,
-                ai_corrections_json = excluded.ai_corrections_json,
                 is_final = excluded.is_final",
         )?;
         let mut ins_draft = tx.prepare_cached(
@@ -1496,8 +1543,6 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 .or_else(|| Some((seg.started_at - m.started_at).num_milliseconds().max(0)));
             let rev = seg.revision.as_deref().unwrap_or("draft");
             let words_json = serde_json::to_string(&seg.words).unwrap_or_else(|_| "[]".into());
-            let corrections_json =
-                serde_json::to_string(&seg.ai_corrections).unwrap_or_else(|_| "[]".into());
             ins_seg.execute(params![
                 sid,
                 mid,
@@ -1519,12 +1564,9 @@ fn upsert_meeting_tx(tx: &rusqlite::Transaction<'_>, m: &Meeting, is_legacy_impo
                 if seg.manual_speaker_lock { 1 } else { 0 },
                 offset_ms,
                 rev,
-                seg.raw_dutch,
-                seg.raw_english,
                 words_json,
                 seg.avg_logprob.map(|v| v as f64),
                 seg.confidence_source,
-                corrections_json,
                 if seg.is_final { 1 } else { 0 },
             ])?;
             if is_legacy_import || rev == "draft" {
@@ -1719,15 +1761,13 @@ pub fn load_meeting_from_conn(conn: &Connection, id: Uuid) -> Result<Meeting> {
             "SELECT id, started_at, dutch, english, speaker, speaker_id,
                     speaker_profile_id, speaker_cluster_id, speaker_color, speaker_confidence,
                     channel, language, is_self, bookmarked, user_edited, manual_speaker_lock,
-                    offset_ms, revision, raw_dutch, raw_english, words_json, avg_logprob,
-                    confidence_source, ai_corrections_json, is_final
+                    offset_ms, revision, words_json, avg_logprob, confidence_source, is_final
              FROM segments WHERE meeting_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map([&mid], |r| {
             let sid: String = r.get(0)?;
             let ts: String = r.get(1)?;
-            let words_j: String = r.get(20)?;
-            let corr_j: String = r.get(23)?;
+            let words_j: String = r.get(18)?;
             Ok(Segment {
                 id: Uuid::parse_str(&sid).unwrap_or_else(|_| Uuid::new_v4()),
                 started_at: parse_dt(&ts),
@@ -1748,14 +1788,10 @@ pub fn load_meeting_from_conn(conn: &Connection, id: Uuid) -> Result<Meeting> {
                 manual_speaker_lock: r.get::<_, i64>(15)? != 0,
                 offset_ms: r.get(16)?,
                 revision: r.get(17)?,
-                raw_dutch: r.get(18)?,
-                raw_english: r.get(19)?,
                 words: serde_json::from_str::<Vec<WordConfidence>>(&words_j).unwrap_or_default(),
-                avg_logprob: r.get::<_, Option<f64>>(21)?.map(|v| v as f32),
-                confidence_source: r.get(22)?,
-                ai_corrections: serde_json::from_str::<Vec<AiCorrection>>(&corr_j)
-                    .unwrap_or_default(),
-                is_final: r.get::<_, i64>(24)? != 0,
+                avg_logprob: r.get::<_, Option<f64>>(19)?.map(|v| v as f32),
+                confidence_source: r.get(20)?,
+                is_final: r.get::<_, i64>(21)? != 0,
             })
         })?;
         for seg in rows {
@@ -2342,11 +2378,6 @@ pub fn merge_polished_segments(
                     next.english = old.english.clone();
                     next.user_edited = true;
                 }
-                next.raw_dutch = old.raw_dutch.clone().or(next.raw_dutch);
-                next.raw_english = old.raw_english.clone().or(next.raw_english);
-                if !old.ai_corrections.is_empty() && next.ai_corrections.is_empty() {
-                    next.ai_corrections = old.ai_corrections.clone();
-                }
                 if old.manual_speaker_lock || !apply_speakers {
                     next.speaker = old.speaker.clone();
                     next.speaker_profile_id = old.speaker_profile_id.clone();
@@ -2461,12 +2492,9 @@ mod tests {
             manual_speaker_lock: false,
             offset_ms: Some(offset_ms),
             revision: Some("draft".into()),
-            raw_dutch: None,
-            raw_english: None,
             words: Vec::new(),
             avg_logprob: None,
             confidence_source: None,
-            ai_corrections: Vec::new(),
             is_final: true,
         }
     }
@@ -2676,7 +2704,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
 
         let loaded = db.load_meeting(mid).unwrap();
         assert_eq!(loaded.title, "Legacy V2");
@@ -2684,7 +2712,6 @@ mod tests {
         assert!(!loaded.no_external_context);
         assert_eq!(loaded.segments.len(), 1);
         assert_eq!(loaded.segments[0].dutch, "Hallo wereld");
-        assert!(loaded.segments[0].ai_corrections.is_empty());
 
         let (llm, ctx, mcp) = db.set_privacy_flags(mid, Some(true), Some(true), None).unwrap();
         assert!(llm && ctx && !mcp);
@@ -2876,6 +2903,75 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].meeting_id, tgt.id);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v3_to_v4_restores_auto_repaired_segments_without_touching_user_edits() {
+        let root = std::env::temp_dir().join(format!("otd_v4_heal_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("test.db");
+        let mid = Uuid::new_v4();
+        let s_auto = Uuid::new_v4();
+        let s_human = Uuid::new_v4();
+        let s_nl_keep_en = Uuid::new_v4();
+        let now = Utc::now().to_rfc3339();
+
+        // Populate a v3 DB with 2 auto-mutated segments (one EN with raw_english, one NL without)
+        // and 1 user_edited segment that MUST NOT be touched.
+        {
+            let db = Database::open_at(&db_path).unwrap();
+            let conn = db.writer.lock();
+            conn.execute(
+                "INSERT INTO meetings (id, title, started_at, segment_count) VALUES (?1, 'Call', ?2, 3)",
+                params![mid.to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO segments (id, meeting_id, seq, started_at, dutch, english, raw_dutch, raw_english, ai_corrections_json, user_edited, is_final)
+                 VALUES (?1, ?2, 0, ?3, 'WrongTerm spoken', 'WrongTerm spoken', 'CorrectWord spoken', 'CorrectWord spoken', '[{\"id\":\"c1\",\"from\":\"CorrectWord\",\"to\":\"WrongTerm\"}]', 0, 1)",
+                params![s_auto.to_string(), mid.to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO segments (id, meeting_id, seq, started_at, dutch, english, raw_dutch, raw_english, ai_corrections_json, user_edited, is_final)
+                 VALUES (?1, ?2, 1, ?3, 'FoutWoord gezegd', 'English stays intact', 'GoedWoord gezegd', NULL, '[{\"id\":\"c2\",\"from\":\"GoedWoord\",\"to\":\"FoutWoord\"}]', 0, 1)",
+                params![s_nl_keep_en.to_string(), mid.to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO segments (id, meeting_id, seq, started_at, dutch, english, raw_dutch, raw_english, ai_corrections_json, user_edited, is_final)
+                 VALUES (?1, ?2, 2, ?3, 'Human Edit', 'Human Edit', 'Old Raw', 'Old Raw', '[{\"id\":\"c3\",\"from\":\"Old\",\"to\":\"Human\"}]', 1, 1)",
+                params![s_human.to_string(), mid.to_string(), now],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+
+        // Reopen triggers migrate_v3_to_v4 idempotently.
+        let db = Database::open_at(&db_path).unwrap();
+        let loaded = db.load_meeting(mid).unwrap();
+        assert_eq!(loaded.segments[0].dutch, "CorrectWord spoken");
+        assert_eq!(loaded.segments[0].english.as_deref(), Some("CorrectWord spoken"));
+        assert_eq!(loaded.segments[1].dutch, "GoedWoord gezegd");
+        assert_eq!(loaded.segments[1].english.as_deref(), Some("English stays intact"));
+        assert_eq!(loaded.segments[2].dutch, "Human Edit");
+
+        let remaining_auto: i64 = db
+            .open_read_only()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM segments WHERE user_edited = 0 AND ai_corrections_json != '[]'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_auto, 0);
+
+        let fts_hits = db.hybrid_search("CorrectWord", None, None, 5, false, None).unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].meeting_id, mid);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -41,12 +41,8 @@ pub struct PrivateServerConfig {
     pub attendee_names: Vec<String>,
     /// Filtered OCR slide acronyms / EventKit terms for LLM translator glossary prefix.
     pub glossary_terms: Vec<String>,
-    /// v2.1: confidence-gated live transcript self-healing.
-    pub auto_repair: bool,
-    /// v2.1: pre-call context pack terms pushed into STT/repair.
+    /// v2.1: pre-call context pack terms pushed into STT.
     pub context_terms: Vec<String>,
-    /// v2.1: reverted `(from, to)` pairs the server must never re-apply.
-    pub repair_denylist: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,43 +55,6 @@ pub struct RawWordTiming {
     pub end: f32,
     #[serde(default)]
     pub p: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerRepairEdit {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub from: String,
-    #[serde(default)]
-    pub to: String,
-    #[serde(default)]
-    pub confidence: f32,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub evidence_ref: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
-pub struct ServerRepairResp {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub edits: Vec<ServerRepairEdit>,
-    #[serde(default)]
-    pub repaired_text: String,
-    #[serde(default)]
-    pub needs_agent_lookup: bool,
-    #[serde(default)]
-    pub flagged_spans: Vec<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -506,14 +465,6 @@ pub enum ServerEvent {
         avg_logprob: Option<f32>,
         confidence_source: Option<String>,
     },
-    SegmentRepaired {
-        segment_id: String,
-        edits: Vec<ServerRepairEdit>,
-        repaired_text: String,
-        english: Option<String>,
-        needs_agent_lookup: bool,
-        flagged_spans: Vec<String>,
-    },
     Translated {
         segment_id: String,
         translation: Option<String>,
@@ -600,16 +551,6 @@ struct RawServerMsg {
     avg_logprob: Option<f32>,
     #[serde(default)]
     confidence_source: Option<String>,
-    #[serde(default)]
-    edits: Vec<ServerRepairEdit>,
-    #[serde(default)]
-    repaired_text: Option<String>,
-    #[serde(default)]
-    english: Option<String>,
-    #[serde(default)]
-    needs_agent_lookup: bool,
-    #[serde(default)]
-    flagged_spans: Vec<String>,
 }
 
 fn to_ws_url(base_url: &str) -> String {
@@ -669,16 +610,7 @@ pub async fn run_ws(
     init_obj.insert("allowed_languages".into(), json!(cfg.allowed_languages));
     init_obj.insert("attendee_names".into(), json!(cfg.attendee_names));
     init_obj.insert("glossary_terms".into(), json!(cfg.glossary_terms));
-    init_obj.insert("auto_repair".into(), json!(cfg.auto_repair));
     init_obj.insert("context_terms".into(), json!(cfg.context_terms));
-    if !cfg.repair_denylist.is_empty() {
-        let deny: Vec<serde_json::Value> = cfg
-            .repair_denylist
-            .iter()
-            .map(|(f, t)| json!({ "from": f, "to": t }))
-            .collect();
-        init_obj.insert("repair_denylist".into(), json!(deny));
-    }
     if !cfg.stt_model.trim().is_empty() {
         init_obj.insert("stt_model".into(), json!(cfg.stt_model.trim()));
     }
@@ -732,9 +664,7 @@ pub async fn run_ws(
                         allowed_languages,
                         attendee_names,
                         glossary_terms,
-                        auto_repair,
                         context_terms,
-                        repair_denylist,
                     }) => {
                         let mut obj = serde_json::Map::new();
                         obj.insert("type".into(), json!("update_config"));
@@ -752,18 +682,8 @@ pub async fn run_ws(
                         if let Some(v) = glossary_terms {
                             obj.insert("glossary_terms".into(), json!(v));
                         }
-                        if let Some(v) = auto_repair {
-                            obj.insert("auto_repair".into(), json!(v));
-                        }
                         if let Some(v) = context_terms {
                             obj.insert("context_terms".into(), json!(v));
-                        }
-                        if let Some(v) = repair_denylist {
-                            let deny: Vec<serde_json::Value> = v
-                                .into_iter()
-                                .map(|(f, t)| json!({ "from": f, "to": t }))
-                                .collect();
-                            obj.insert("repair_denylist".into(), json!(deny));
                         }
                         if let Some(v) = stt_model {
                             if !v.trim().is_empty() {
@@ -893,14 +813,6 @@ fn parse_event(m: RawServerMsg) -> Option<ServerEvent> {
             words: m.words,
             avg_logprob: m.avg_logprob,
             confidence_source: m.confidence_source,
-        }),
-        "segment_repaired" => Some(ServerEvent::SegmentRepaired {
-            segment_id: m.segment_id.unwrap_or_default(),
-            edits: m.edits,
-            repaired_text: m.repaired_text.unwrap_or_default(),
-            english: m.english,
-            needs_agent_lookup: m.needs_agent_lookup,
-            flagged_spans: m.flagged_spans,
         }),
         "translated" => Some(ServerEvent::Translated {
             segment_id: m.segment_id.unwrap_or_default(),
@@ -1100,56 +1012,6 @@ pub async fn embed_texts(
         return Err(anyhow!("embed_texts HTTP {st}: {body}"));
     }
     resp.json().await.context("decode embed_texts")
-}
-
-/// v2.1: Request Tier-1 live transcript self-healing (`P1` priority).
-/// Returns `Ok(None)` cleanly when server returns HTTP 429.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub async fn live_repair(
-    base_url: &str,
-    token: &str,
-    session_id: Option<&str>,
-    raw_text: &str,
-    words: &[RawWordTiming],
-    avg_logprob: Option<f32>,
-    confidence_source: Option<&str>,
-    flagged_spans: &[String],
-    context_terms: &[String],
-    glossary_terms: &[String],
-    prev_lines: &[String],
-    denylist: &[(String, String)],
-) -> Result<Option<ServerRepairResp>> {
-    let url = format!("{}/v1/live/repair", base_url.trim().trim_end_matches('/'));
-    let deny_json: Vec<serde_json::Value> = denylist
-        .iter()
-        .map(|(f, t)| json!({ "from": f, "to": t }))
-        .collect();
-    let resp = with_auth(http_client().post(&url), token)
-        .timeout(Duration::from_secs(20))
-        .json(&json!({
-            "session_id": session_id,
-            "raw_text": raw_text,
-            "words": words,
-            "avg_logprob": avg_logprob,
-            "confidence_source": confidence_source,
-            "flagged_spans": flagged_spans,
-            "context_terms": context_terms,
-            "glossary_terms": glossary_terms,
-            "prev_lines": prev_lines,
-            "denylist": deny_json,
-        }))
-        .send()
-        .await
-        .with_context(|| format!("live_repair send {url}"))?;
-    if resp.status().as_u16() == 429 {
-        return Ok(None);
-    }
-    if !resp.status().is_success() {
-        let st = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("live_repair HTTP {st}: {body}"));
-    }
-    Ok(Some(resp.json().await.context("decode live_repair")?))
 }
 
 // ---------- Existing v1.x endpoints ----------

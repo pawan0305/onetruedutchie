@@ -16,7 +16,6 @@ import type {
   Meeting,
   OverlayHydratePayload,
   Segment,
-  SegmentRepairedPayload,
   SegmentSpeakerUpdatedPayload,
   ServerReadyPayload,
   ServerStatusPayload,
@@ -254,24 +253,6 @@ export function Overlay() {
           setLastActivityAt(now);
         },
       ),
-    );
-
-    register(
-      listen<SegmentRepairedPayload>("segment:repaired", (e) => {
-        // Overlay shows clean repaired text only — ZERO underlines, %, or diff chips.
-        const { segment_id, dutch, english } = e.payload;
-        setSegments((prev) =>
-          prev.map((s) =>
-            s.id === segment_id
-              ? {
-                  ...s,
-                  dutch,
-                  ...(typeof english === "string" && english.trim().length > 0 ? { english } : {}),
-                }
-              : s,
-          ),
-        );
-      }),
     );
 
     register(

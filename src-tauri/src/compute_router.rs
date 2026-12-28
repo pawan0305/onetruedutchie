@@ -448,12 +448,9 @@ async fn run_one_polish_job(
             manual_speaker_lock: false,
             offset_ms: Some(ps.start_ms),
             revision: Some("polished".to_string()),
-            raw_dutch: Some(ps.text.clone()),
-            raw_english: ps.english.clone(),
             words: Vec::new(),
             avg_logprob: None,
             confidence_source: None,
-            ai_corrections: Vec::new(),
             is_final: true,
         });
     }

@@ -1,10 +1,10 @@
-"""4-tier priority router for local llama-server (P0 rescue > P1 translate > P2 repair > P3 pulse).
+"""4-tier priority router for local llama-server (P0 rescue > P1 translate > P2 bg > P3 pulse).
 
 On RTX 3050 4 GB with `--parallel 2`:
   - `P0` (`live/rescue`): Slot 0 pinned, dedicated interactive rescue; cancels P2/P3 immediately.
   - `P1` (`translate_segment`): Uses ANY free slot (`id_slot=None`, concurrency `cfg.llm_concurrency`)
-    so fast back-to-back sentences never serialize behind repair or one stuck slot; cancels P2/P3.
-  - `P2` (`live/repair`): Tier-A background repair — yields immediately (LlmBusyError) if any P0/P1
+    so fast back-to-back sentences never serialize on one stuck slot; cancels P2/P3.
+  - `P2` (background tasks): Yields immediately (LlmBusyError) if any P0/P1
     is active or queued, and aborts if P0/P1 arrives mid-flight.
   - `P3` (`live/pulse`): Lazy background digest — yields immediately (HTTP 429) if P0/P1/P2 is busy.
 
