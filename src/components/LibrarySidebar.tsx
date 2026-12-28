@@ -9,6 +9,7 @@ import type { MeetingSummaryRow, ServerHealth } from "../lib/types";
 import {
   EditIcon,
   ImageIcon,
+  MergeIcon,
   SearchIcon,
   TrashIcon,
   UsersIcon,
@@ -28,6 +29,7 @@ interface Props {
   onRename: (id: string, title: string) => void;
   onDelete: (id: string) => void;
   onMerge: (source: string, target: string) => void;
+  onRequestMerge: (row: MeetingSummaryRow) => void;
 }
 
 export const LibrarySidebar = memo(function LibrarySidebar({
@@ -44,6 +46,7 @@ export const LibrarySidebar = memo(function LibrarySidebar({
   onRename,
   onDelete,
   onMerge,
+  onRequestMerge,
 }: Props) {
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -61,6 +64,8 @@ export const LibrarySidebar = memo(function LibrarySidebar({
   const dropRef = useRef<string | null>(null);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  const ghostRef = useRef<HTMLDivElement>(null);
+  const suppressClickRef = useRef(false);
 
   useEffect(() => {
     if (!armedDeleteId) return;
@@ -103,34 +108,56 @@ export const LibrarySidebar = memo(function LibrarySidebar({
   }, [rows, speakerFilter]);
 
   const handleRowPointerDown = (e: React.PointerEvent, row: MeetingSummaryRow) => {
-    if (e.button !== 0 || renamingId === row.id) return;
-    if ((e.target as HTMLElement).closest("button")) return;
+    if (e.button !== 0 || renamingId === row.id || row.id === liveMeetingId) return;
+    // Ignore hover action buttons (Rename / Merge / Delete), NOT the full-row `.sb-item-btn`.
+    if ((e.target as HTMLElement).closest(".sb-item-actions button")) return;
+    const startX = e.clientX;
     const startY = e.clientY;
     let started = false;
+    let raf = 0;
+    let lastX = startX;
+    let lastY = startY;
 
-    const onMove = (ev: PointerEvent) => {
-      if (!started && Math.abs(ev.clientY - startY) < 12) return;
-      if (!started) {
-        started = true;
-        setDraggingId(row.id);
+    const paintGhost = () => {
+      raf = 0;
+      if (ghostRef.current) {
+        ghostRef.current.style.transform = `translate3d(${lastX + 12}px, ${lastY + 12}px, 0)`;
       }
-      const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+      const el = document.elementFromPoint(lastX, lastY) as HTMLElement | null;
       const item = el?.closest("[data-sidebar-meeting]") as HTMLElement | null;
       const tid = item?.dataset.sidebarMeeting ?? null;
-      const valid = tid && tid !== row.id ? tid : null;
+      const valid = tid && tid !== row.id && tid !== liveMeetingId ? tid : null;
       if (valid !== dropRef.current) {
         dropRef.current = valid;
         setDropTargetId(valid);
       }
     };
 
+    const onMove = (ev: PointerEvent) => {
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (!started) {
+        if (Math.hypot(lastX - startX, lastY - startY) < 8) return;
+        started = true;
+        suppressClickRef.current = true;
+        setDraggingId(row.id);
+      }
+      if (!raf) raf = window.requestAnimationFrame(paintGhost);
+    };
+
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      if (raf) window.cancelAnimationFrame(raf);
       const targetId = dropRef.current;
       dropRef.current = null;
       setDraggingId(null);
       setDropTargetId(null);
+      if (started) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
       if (started && targetId) {
         const tgt = rowsRef.current.find((r) => r.id === targetId);
         if (tgt) {
@@ -168,6 +195,16 @@ export const LibrarySidebar = memo(function LibrarySidebar({
 
   return (
     <aside className="sidebar" aria-label="Meeting library">
+      {draggingId && (
+        <div
+          ref={ghostRef}
+          className="drag-ghost-pill"
+          style={{ left: 0, top: 0, transform: "translate3d(-9999px, -9999px, 0)" }}
+        >
+          <MergeIcon size={12} />
+          <span>Drop onto a meeting to merge</span>
+        </div>
+      )}
       <div className="sidebar-top">
         <button
           type="button"
@@ -283,7 +320,10 @@ export const LibrarySidebar = memo(function LibrarySidebar({
                       <button
                         type="button"
                         className="sb-item-btn"
-                        onClick={() => onSelectMeeting(r.id)}
+                        onClick={() => {
+                          if (suppressClickRef.current) return;
+                          onSelectMeeting(r.id);
+                        }}
                       >
                         <div className="sb-item-title-row">
                           {isLive && <span className="sb-live-dot" />}
@@ -308,6 +348,17 @@ export const LibrarySidebar = memo(function LibrarySidebar({
 
                     {renamingId !== r.id && !isLive && (
                       <div className="sb-item-actions">
+                        <button
+                          type="button"
+                          className="sb-action-icon"
+                          title="Merge into…"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRequestMerge(r);
+                          }}
+                        >
+                          <MergeIcon size={12} />
+                        </button>
                         <button
                           type="button"
                           className="sb-action-icon"

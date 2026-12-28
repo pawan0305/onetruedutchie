@@ -33,6 +33,7 @@ import {
   DownloadIcon,
   ImageIcon,
   InspectorIcon,
+  MergeIcon,
   MessageIcon,
   PlayIcon,
   RefreshIcon,
@@ -67,6 +68,7 @@ interface Props {
   onAsk: (question: string) => Promise<void>;
   onClickSpeakerPill: (name: string, rect: DOMRect) => void;
   onOpenSlide: (slide: MeetingSlide) => void;
+  onRequestMerge?: () => void;
   onToast: (msg: string) => void;
   onError: (msg: string) => void;
 }
@@ -112,6 +114,7 @@ export const PostCallView = memo(function PostCallView({
   onAsk,
   onClickSpeakerPill,
   onOpenSlide,
+  onRequestMerge,
   onToast,
   onError,
 }: Props) {
@@ -622,6 +625,18 @@ export const PostCallView = memo(function PostCallView({
               {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
+
+            {onRequestMerge && (
+              <button
+                type="button"
+                className="doc-action-btn ghost"
+                onClick={onRequestMerge}
+                title="Merge this meeting into another"
+              >
+                <MergeIcon size={12} />
+                <span>Merge</span>
+              </button>
+            )}
 
             <div className="menu-anchor" ref={exportRef}>
               <button

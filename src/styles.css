@@ -3772,3 +3772,106 @@ mark.search-hl {
   font-style: italic;
   margin-top: 2px;
 }
+
+/* ==========================================================================
+   v2.1.2 — Meeting Merge Drag Ghost & Modal
+   ========================================================================== */
+
+.drag-ghost-pill {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--accent);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.merge-modal {
+  width: 500px;
+}
+
+.merge-source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.merge-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.45px;
+  color: var(--accent);
+}
+
+.merge-note {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+.merge-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.merge-search-wrap input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+
+.merge-target-list {
+  max-height: 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.merge-target-row {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.merge-target-row:hover {
+  background: var(--surface-2);
+}
+
+.merge-target-row.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.merge-target-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

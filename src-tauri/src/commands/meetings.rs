@@ -858,53 +858,46 @@ pub async fn merge_meetings(
     let db = Arc::clone(&state.db);
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let src = db.load_meeting(source)?;
-        let mut tgt = db.load_meeting(target)?;
-
-        if src.started_at < tgt.started_at {
-            tgt.started_at = src.started_at;
-        }
-        tgt.ended_at = match (tgt.ended_at, src.ended_at) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        tgt.segments.extend(src.segments);
-        tgt.segments.sort_by(|a, b| a.started_at.cmp(&b.started_at));
-        tgt.chat.extend(src.chat);
-        tgt.chat.sort_by(|a, b| a.at.cmp(&b.at));
-        if !src.notes.trim().is_empty() {
-            if tgt.notes.trim().is_empty() {
-                tgt.notes = src.notes;
-            } else {
-                tgt.notes.push_str("\n\n---\n\n");
-                tgt.notes.push_str(&src.notes);
+        let (rewrites, adopted_audio, staged_files) =
+            audio_archive::stage_copy_media_for_merge(&data_dir, source, target)?;
+        match db.merge_meetings_tx(source, target, &rewrites, adopted_audio) {
+            Ok(_merged) => {
+                let _ = audio_archive::delete_meeting_media(&data_dir, source);
+                Ok(())
+            }
+            Err(err) => {
+                for p in staged_files {
+                    let _ = std::fs::remove_file(p);
+                }
+                Err(err)
             }
         }
-        for t in src.tags {
-            if !tgt.tags.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
-                tgt.tags.push(t);
-            }
-        }
-        for (k, v) in src.speaker_names {
-            tgt.speaker_names.entry(k).or_insert(v);
-        }
-        tgt.cost.deepgram_audio_secs += src.cost.deepgram_audio_secs;
-        tgt.cost.anthropic_input_tokens += src.cost.anthropic_input_tokens;
-        tgt.cost.anthropic_output_tokens += src.cost.anthropic_output_tokens;
-        tgt.cost.anthropic_cache_read_tokens += src.cost.anthropic_cache_read_tokens;
-        tgt.summary = None;
-        tgt.summary_updated_at = None;
-
-        db.delete_meeting(source)?;
-        db.save_meeting(&tgt)?;
-        let _ = audio_archive::delete_meeting_media(&data_dir, source);
-        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    // Schedule non-blocking local embedding reindex for the merged meeting.
+    let db_idx = Arc::clone(&state.db);
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let m = db_idx.load_meeting(target)?;
+            let slides = db_idx.get_slides(target)?;
+            let chunks = embeddings::build_meeting_chunks(&m, &slides);
+            let rows: Vec<_> = chunks
+                .into_iter()
+                .map(|(cid, src, sid, off, txt)| {
+                    let v = embeddings::embed_local(&txt);
+                    (cid, src, sid, off, txt, v)
+                })
+                .collect();
+            db_idx.upsert_embeddings(target, embeddings::LOCAL_MODEL_ID, &rows)?;
+            Ok(())
+        })
+        .await;
+    });
+
+    Ok(())
 }
 
 #[tauri::command]

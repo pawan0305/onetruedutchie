@@ -35,6 +35,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { SpeakersModal } from "./components/SpeakersModal";
 import { SpeakerDossierPopover } from "./components/SpeakerDossierPopover";
 import { SlidePreviewModal } from "./components/SlidePreviewModal";
+import { MergeMeetingModal } from "./components/MergeMeetingModal";
 import { ToastBar, type ToastAction } from "./components/ToastBar";
 
 const EMPTY_SEGMENTS: Segment[] = [];
@@ -99,6 +100,7 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showSpeakers, setShowSpeakers] = useState(false);
   const [previewSlide, setPreviewSlide] = useState<MeetingSlide | null>(null);
+  const [mergeSource, setMergeSource] = useState<MeetingSummaryRow | null>(null);
   const [dossierAnchor, setDossierAnchor] = useState<{
     name: string;
     rect: DOMRect;
@@ -903,12 +905,10 @@ export function App() {
       try {
         await api.mergeMeetings(source, target);
         refreshHistory();
-        if (viewedMeetingRef.current?.id === source) {
-          setViewedMeeting(await api.loadMeeting(target));
-        } else if (viewedMeetingRef.current?.id === target) {
+        if (viewedMeetingRef.current?.id === source || viewedMeetingRef.current?.id === target) {
           setViewedMeeting(await api.loadMeeting(target));
         }
-        showToast("Meetings merged", "success");
+        showToast("Meetings merged — ready to refresh recap", "success");
       } catch (err) {
         pushError(`Merge: ${err}`);
       }
@@ -1097,6 +1097,22 @@ export function App() {
   const externalAgentActive = Boolean(
     settings?.agent_provider && settings.agent_provider !== "server",
   );
+  const openMergeForCurrent = useCallback(() => {
+    const cur = viewedMeetingRef.current;
+    if (!cur || (runningRef.current && cur.id === liveMeetingRef.current?.id)) return;
+    const row = history.find((r) => r.id === cur.id) ?? {
+      id: cur.id,
+      title: cur.title,
+      started_at: cur.started_at,
+      ended_at: cur.ended_at,
+      segment_count: cur.segments.length,
+      tags: cur.tags,
+      speakers: [],
+      has_bookmarks: cur.segments.some((s) => s.bookmarked),
+    };
+    setMergeSource(row);
+  }, [history]);
+
   const currentKeepLocal = Boolean(
     viewedMeeting?.no_external_llm && viewedMeeting?.no_external_context,
   );
@@ -1186,6 +1202,7 @@ export function App() {
             onRename={renameHistoryMeeting}
             onDelete={deleteHistoryMeeting}
             onMerge={mergeHistoryMeetings}
+            onRequestMerge={setMergeSource}
           />
         )}
 
@@ -1267,6 +1284,11 @@ export function App() {
               onAsk={ask}
               onClickSpeakerPill={(name, rect) => setDossierAnchor({ name, rect })}
               onOpenSlide={setPreviewSlide}
+              onRequestMerge={
+                !running || viewedMeeting.id !== liveMeeting?.id
+                  ? openMergeForCurrent
+                  : undefined
+              }
               onToast={(msg) => showToast(msg)}
               onError={pushError}
             />
@@ -1337,6 +1359,11 @@ export function App() {
         onOpenSpeakers={() => setShowSpeakers(true)}
         onOpenSettings={() => setShowSettings(true)}
         onSwitchModel={selectModelPreset}
+        onMergeCurrent={
+          viewedMeeting && (!running || viewedMeeting.id !== liveMeeting?.id)
+            ? openMergeForCurrent
+            : undefined
+        }
         onAskCurrent={viewedMeeting ? (q) => ask(q).catch(() => {}) : undefined}
       />
 
@@ -1382,6 +1409,16 @@ export function App() {
         <SlidePreviewModal
           slide={previewSlide}
           onClose={() => setPreviewSlide(null)}
+        />
+      )}
+
+      {mergeSource && (
+        <MergeMeetingModal
+          source={mergeSource}
+          rows={history}
+          liveMeetingId={running ? liveMeeting?.id ?? null : null}
+          onConfirm={mergeHistoryMeetings}
+          onClose={() => setMergeSource(null)}
         />
       )}
     </div>

@@ -86,6 +86,76 @@ pub fn delete_meeting_media(data_dir: &Path, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// Stage-copy `source`'s slide thumbnails (and `.m4a` audio if `target` has none) into
+/// `media/{target}/` so `merge_meetings_tx` is rollback-safe before deleting `source`.
+/// Returns `(thumb_path_rewrites, adopted_audio, staged_files_for_rollback)`.
+pub fn stage_copy_media_for_merge(
+    data_dir: &Path,
+    source: Uuid,
+    target: Uuid,
+) -> Result<(Vec<(String, String)>, bool, Vec<PathBuf>)> {
+    let src_dir = meeting_media_dir(data_dir, source);
+    if !src_dir.exists() {
+        return Ok((Vec::new(), false, Vec::new()));
+    }
+    let mut rewrites = Vec::new();
+    let mut staged = Vec::new();
+    let mut adopted_audio = false;
+
+    let src_slides = src_dir.join("slides");
+    let src_audio = src_dir.join("audio.m4a");
+    let tgt_audio = meeting_audio_path(data_dir, target);
+
+    let has_slides_to_copy = src_slides.exists()
+        && fs::read_dir(&src_slides)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+    let need_audio_copy = src_audio.exists() && !tgt_audio.exists();
+
+    if !has_slides_to_copy && !need_audio_copy {
+        return Ok((rewrites, false, staged));
+    }
+
+    prepare_meeting_media_dir(data_dir, target)?;
+
+    if has_slides_to_copy {
+        let tgt_slides = slides_dir(data_dir, target);
+        let prefix = &source.to_string()[..8];
+        for entry in fs::read_dir(&src_slides)?.flatten() {
+            let old_path = entry.path();
+            if !old_path.is_file() {
+                continue;
+            }
+            let Some(name) = old_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let mut dst = tgt_slides.join(name);
+            if dst.exists() {
+                dst = tgt_slides.join(format!("{prefix}_{name}"));
+            }
+            fs::copy(&old_path, &dst)
+                .with_context(|| format!("copy slide {old_path:?} -> {dst:?}"))?;
+            set_mode(&dst, 0o600);
+            let _ = macos_window::exclude_from_backup(&dst);
+            rewrites.push((
+                old_path.to_string_lossy().to_string(),
+                dst.to_string_lossy().to_string(),
+            ));
+            staged.push(dst);
+        }
+    }
+
+    if need_audio_copy {
+        fs::copy(&src_audio, &tgt_audio)
+            .with_context(|| format!("copy audio {src_audio:?} -> {tgt_audio:?}"))?;
+        let _ = finalize_audio_file(&tgt_audio);
+        adopted_audio = true;
+        staged.push(tgt_audio);
+    }
+
+    Ok((rewrites, adopted_audio, staged))
+}
+
 /// Delete only the `.m4a` recording (keeping transcript and slide thumbnails intact).
 pub fn delete_meeting_audio(data_dir: &Path, id: Uuid) -> Result<()> {
     let path = meeting_audio_path(data_dir, id);

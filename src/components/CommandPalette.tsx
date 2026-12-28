@@ -7,6 +7,7 @@ import {
   FlagIcon,
   HeadphonesIcon,
   ImageIcon,
+  MergeIcon,
   MicIcon,
   SearchIcon,
   SettingsIcon,
@@ -40,6 +41,7 @@ interface Props {
   onOpenSpeakers: () => void;
   onOpenSettings: () => void;
   onSwitchModel: (preset: string) => void;
+  onMergeCurrent?: () => void;
   onAskCurrent?: (q: string) => void;
 }
 
@@ -59,6 +61,7 @@ export function CommandPalette({
   onOpenSpeakers,
   onOpenSettings,
   onSwitchModel,
+  onMergeCurrent,
   onAskCurrent,
 }: Props) {
   const [query, setQuery] = useState("");
@@ -187,6 +190,14 @@ export function CommandPalette({
         run: onOpenSettings,
       },
     ];
+    if (onMergeCurrent) {
+      base.push({
+        id: "merge-current",
+        label: "Merge current meeting into…",
+        icon: <MergeIcon size={13} />,
+        run: onMergeCurrent,
+      });
+    }
     if (running) {
       base.splice(1, 0, {
         id: "flag",
@@ -209,6 +220,7 @@ export function CommandPalette({
     onExportMarkdown,
     onOpenSpeakers,
     onOpenSettings,
+    onMergeCurrent,
   ]);
 
   const trimmed = query.trim().toLowerCase();

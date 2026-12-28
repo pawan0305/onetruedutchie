@@ -268,6 +268,156 @@ impl Database {
         Ok(())
     }
 
+    /// Atomically merge `source` into `target` in a single SQLite transaction:
+    /// - Re-parents `draft_segments`, `slides`, and `beats` BEFORE deleting `source`.
+    /// - Unions `segments` (sorted chronologically, deduped, `offset_ms` recomputed),
+    ///   `notes`, `tags`, `attendees`, `speaker_names`, `chat`, and `cost`.
+    /// - Clears stale cached `summaries` rows on both meetings so summary resets cleanly.
+    /// - Rewrites copied slide thumbnail paths and clears stale embeddings for reindex.
+    pub fn merge_meetings_tx(
+        &self,
+        source: Uuid,
+        target: Uuid,
+        slide_path_rewrites: &[(String, String)],
+        adopted_audio: bool,
+    ) -> Result<Meeting> {
+        if source == target {
+            return Err(anyhow!("cannot merge a meeting into itself"));
+        }
+        let src_id = source.to_string();
+        let tgt_id = target.to_string();
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction().context("begin merge_meetings tx")?;
+
+        let src = load_meeting_from_conn(&tx, source)?;
+        let mut tgt = load_meeting_from_conn(&tx, target)?;
+        let old_tgt_start = tgt.started_at;
+        let old_src_start = src.started_at;
+        let new_start = old_src_start.min(old_tgt_start);
+        let tgt_shift_ms = (old_tgt_start - new_start).num_milliseconds().max(0);
+        let src_shift_ms = (old_src_start - new_start).num_milliseconds().max(0);
+
+        tgt.started_at = new_start;
+        tgt.ended_at = match (tgt.ended_at, src.ended_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        // Union & dedup segments by UUID, sort chronologically, recompute offset_ms.
+        let mut seen_segs: HashSet<Uuid> = tgt.segments.iter().map(|s| s.id).collect();
+        for seg in src.segments {
+            if seen_segs.insert(seg.id) {
+                tgt.segments.push(seg);
+            }
+        }
+        tgt.segments.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        for seg in &mut tgt.segments {
+            seg.offset_ms = Some((seg.started_at - new_start).num_milliseconds().max(0));
+        }
+
+        // Union chat messages chronologically.
+        tgt.chat.extend(src.chat);
+        tgt.chat.sort_by(|a, b| a.at.cmp(&b.at));
+
+        // Union notes, tags, attendees, speaker_names, cost.
+        if !src.notes.trim().is_empty() {
+            if tgt.notes.trim().is_empty() {
+                tgt.notes = src.notes;
+            } else {
+                tgt.notes.push_str("\n\n---\n\n");
+                tgt.notes.push_str(&src.notes);
+            }
+        }
+        for t in src.tags {
+            if !tgt.tags.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                tgt.tags.push(t);
+            }
+        }
+        for a in src.attendees {
+            if !tgt.attendees.iter().any(|x| x.eq_ignore_ascii_case(&a)) {
+                tgt.attendees.push(a);
+            }
+        }
+        for (k, v) in src.speaker_names {
+            tgt.speaker_names.entry(k).or_insert(v);
+        }
+        tgt.cost.deepgram_audio_secs += src.cost.deepgram_audio_secs;
+        tgt.cost.anthropic_input_tokens += src.cost.anthropic_input_tokens;
+        tgt.cost.anthropic_output_tokens += src.cost.anthropic_output_tokens;
+        tgt.cost.anthropic_cache_read_tokens += src.cost.anthropic_cache_read_tokens;
+
+        // Union beats (chapters) with shifted start_ms & target meeting_id.
+        for b in &mut tgt.beats {
+            b.start_ms = b.start_ms.saturating_add(tgt_shift_ms);
+        }
+        let mut seen_beats: HashSet<String> = tgt.beats.iter().map(|b| b.id.clone()).collect();
+        for mut b in src.beats {
+            if seen_beats.insert(b.id.clone()) {
+                b.meeting_id = target;
+                b.start_ms = b.start_ms.saturating_add(src_shift_ms);
+                tgt.beats.push(b);
+            }
+        }
+        tgt.beats.sort_by_key(|b| b.start_ms);
+
+        // Adopt source audio when target has none.
+        if adopted_audio {
+            tgt.has_audio = true;
+            if tgt.audio_duration_ms.is_none() {
+                tgt.audio_duration_ms = src.audio_duration_ms;
+            }
+        }
+
+        // Preserve strictest privacy flags across merged meetings.
+        tgt.no_mcp = tgt.no_mcp || src.no_mcp;
+        tgt.no_external_llm = tgt.no_external_llm || src.no_external_llm;
+        tgt.no_external_context = tgt.no_external_context || src.no_external_context;
+
+        // Clear stale summaries on both target and source.
+        tgt.summary = None;
+        tgt.summary_updated_at = None;
+        tgt.summary_template = None;
+        tgt.summaries_by_template.clear();
+
+        // Re-parent immutable `draft_segments` and `slides` BEFORE deleting `source`!
+        tx.execute(
+            "UPDATE draft_segments SET meeting_id = ?1 WHERE meeting_id = ?2",
+            params![tgt_id, src_id],
+        )?;
+        if tgt_shift_ms > 0 {
+            tx.execute(
+                "UPDATE slides SET offset_ms = offset_ms + ?1 WHERE meeting_id = ?2",
+                params![tgt_shift_ms, tgt_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE slides SET meeting_id = ?1, offset_ms = offset_ms + ?2 WHERE meeting_id = ?3",
+            params![tgt_id, src_shift_ms, src_id],
+        )?;
+        for (old_p, new_p) in slide_path_rewrites {
+            tx.execute(
+                "UPDATE slides SET thumb_path = ?1 WHERE meeting_id = ?2 AND thumb_path = ?3",
+                params![new_p, tgt_id, old_p],
+            )?;
+        }
+
+        // Remove stale summaries, embeddings, queues, and finally source meeting row.
+        tx.execute("DELETE FROM summaries WHERE meeting_id IN (?1, ?2)", params![tgt_id, src_id])?;
+        tx.execute("DELETE FROM meetings_fts WHERE meeting_id IN (?1, ?2)", params![tgt_id, src_id])?;
+        tx.execute("DELETE FROM embeddings WHERE meeting_id IN (?1, ?2)", params![tgt_id, src_id])?;
+        tx.execute("DELETE FROM polish_queue WHERE meeting_id = ?1", [&src_id])?;
+        tx.execute("DELETE FROM polish_revisions WHERE meeting_id = ?1", [&src_id])?;
+        tx.execute("DELETE FROM context_packs WHERE meeting_id = ?1", [&src_id])?;
+        tx.execute("DELETE FROM meetings WHERE id = ?1", [&src_id])?;
+
+        // Persist merged target meeting (also updates `has_slides`, `segment_count`, and rebuilds FTS5).
+        upsert_meeting_tx(&tx, &tgt, false)?;
+        tx.commit().context("commit merge_meetings tx")?;
+        Ok(tgt)
+    }
+
     pub fn list_meetings(&self) -> Result<Vec<MeetingSummaryRow>> {
         let conn = self.writer.lock();
         list_meetings_from_conn(&conn, false)
@@ -2581,6 +2731,152 @@ mod tests {
 
         db.remove_folder_docs("/tmp/demo").unwrap();
         assert!(db.search_context_docs("gateway rollout", 5).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_meetings_tx_preserves_slides_beats_drafts_notes_and_clears_stale_summaries() {
+        let root = std::env::temp_dir().join(format!("otd_merge_tx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open_at(&root.join("test.db")).unwrap();
+
+        let t0 = Utc::now() - chrono::Duration::minutes(30);
+        let t1 = t0 + chrono::Duration::minutes(10);
+
+        let mut src = Meeting::new("Part 1".into());
+        src.started_at = t0;
+        src.ended_at = Some(t0 + chrono::Duration::minutes(8));
+        src.notes = "Notes from part one".into();
+        src.tags = vec!["alpha".into(), "shared".into()];
+        src.attendees = vec!["Alex".into()];
+        src.no_external_llm = true;
+        let mut s_pol = mk_seg("First sentence", "Alex", 1000);
+        s_pol.started_at = t0 + chrono::Duration::seconds(1);
+        s_pol.revision = Some("polished".into());
+        let s_pol_id = s_pol.id;
+        src.segments = vec![s_pol];
+        src.beats = vec![MeetingBeat {
+            id: "b1".into(),
+            meeting_id: src.id,
+            title: "Opening".into(),
+            summary: "Intro".into(),
+            start_ms: 2000,
+            cited_segment_ids: vec![s_pol_id],
+        }];
+        db.save_meeting(&src).unwrap();
+        // Ensure immutable draft_segments row exists for polished source segment.
+        {
+            let conn = db.writer.lock();
+            conn.execute(
+                "INSERT INTO draft_segments (id, meeting_id, seq, started_at, dutch, offset_ms)
+                 VALUES (?1, ?2, 0, ?3, 'Original raw first', 1000)",
+                params![s_pol_id.to_string(), src.id.to_string(), t0.to_rfc3339()],
+            )
+            .unwrap();
+        }
+        db.insert_slide(&MeetingSlide {
+            id: "sl_src".into(),
+            meeting_id: src.id,
+            offset_ms: 3000,
+            captured_at: t0,
+            app_bundle: "us.zoom.xos".into(),
+            window_title: "Deck".into(),
+            text: "Architecture diagram".into(),
+            terms: vec!["Envoy".into()],
+            thumb_path: "/tmp/old/sl.jpg".into(),
+            thumb_url: String::new(),
+        })
+        .unwrap();
+        db.save_summary(
+            src.id,
+            &SummaryRecord {
+                template: "executive".into(),
+                summary: "Stale src summary".into(),
+                updated_at: t0,
+            },
+        )
+        .unwrap();
+
+        let mut tgt = Meeting::new("Part 2".into());
+        tgt.started_at = t1;
+        tgt.ended_at = Some(t1 + chrono::Duration::minutes(12));
+        tgt.notes = "Notes from part two".into();
+        tgt.tags = vec!["Shared".into(), "beta".into()];
+        tgt.attendees = vec!["Sam".into()];
+        let mut s2 = mk_seg("Second sentence", "Sam", 5000);
+        s2.started_at = t1 + chrono::Duration::seconds(5);
+        tgt.segments = vec![s2];
+        tgt.beats = vec![MeetingBeat {
+            id: "b2".into(),
+            meeting_id: tgt.id,
+            title: "Follow-up".into(),
+            summary: "Next steps".into(),
+            start_ms: 5000,
+            cited_segment_ids: vec![],
+        }];
+        db.save_meeting(&tgt).unwrap();
+        db.save_summary(
+            tgt.id,
+            &SummaryRecord {
+                template: "executive".into(),
+                summary: "Stale tgt summary".into(),
+                updated_at: t1,
+            },
+        )
+        .unwrap();
+
+        let merged = db
+            .merge_meetings_tx(
+                src.id,
+                tgt.id,
+                &[("/tmp/old/sl.jpg".into(), "/tmp/new/sl.jpg".into())],
+                true,
+            )
+            .unwrap();
+
+        assert!(db.load_meeting(src.id).is_err(), "source must be deleted");
+        assert_eq!(merged.started_at, t0);
+        assert_eq!(merged.segments.len(), 2);
+        assert_eq!(merged.segments[0].dutch, "First sentence");
+        assert_eq!(merged.segments[0].offset_ms, Some(1000));
+        assert_eq!(merged.segments[1].offset_ms, Some(605_000));
+        assert_eq!(merged.notes, "Notes from part two\n\n---\n\nNotes from part one");
+        assert_eq!(merged.tags, vec!["Shared", "beta", "alpha"]);
+        assert_eq!(merged.attendees, vec!["Sam", "Alex"]);
+        assert!(merged.has_audio);
+        assert!(merged.no_external_llm, "strictest privacy flag preserved");
+        assert!(merged.summary.is_none());
+        assert!(db.get_summaries(tgt.id).unwrap().is_empty(), "stale summaries cleared");
+
+        let beats = db.get_beats(tgt.id).unwrap();
+        assert_eq!(beats.len(), 2);
+        assert_eq!(beats[0].id, "b1");
+        assert_eq!(beats[0].start_ms, 2000);
+        assert_eq!(beats[1].id, "b2");
+        assert_eq!(beats[1].start_ms, 605_000);
+
+        let slides = db.get_slides(tgt.id).unwrap();
+        assert_eq!(slides.len(), 1);
+        assert_eq!(slides[0].id, "sl_src");
+        assert_eq!(slides[0].thumb_path, "/tmp/new/sl.jpg");
+
+        let draft_count: i64 = db
+            .open_read_only()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM draft_segments WHERE meeting_id = ?1 AND id = ?2",
+                params![tgt.id.to_string(), s_pol_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(draft_count, 1, "source draft_segments preserved across merge");
+
+        let hits = db
+            .hybrid_search("Architecture diagram", None, None, 5, false, None)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meeting_id, tgt.id);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
