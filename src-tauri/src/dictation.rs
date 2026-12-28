@@ -1,19 +1,20 @@
-//! Dutchie Flow (`v2.2.0`): system-wide private voice dictation engine.
+//! Dutchie Flow (`v2.2.1`): system-wide private voice dictation engine.
 //!
 //! - Works IDLE (lightweight `AVAudioEngine` `--mic-only-stream`, zero `ScreenCaptureKit`!)
 //!   AND MID-MEETING (raw pre-mute `ch0` tap via `DictationTap`, suppressing meeting `ch0`
 //!   so private dictation never leaks into the live meeting transcript — RAII guaranteed!).
 //! - Supports `clean` (Wispr Flow style), `raw` (instant verbatim, 0 LLM), and `translate`.
 //! - Supports Push-to-Talk (`Right ⌥`) and Hands-Free (`⌘⇧D` / tray) with 90 s safety cap,
-//!   <0.3 s short-clip ignore, and ~2.5 s trailing-silence stop in hands-free mode.
+//!   0.22 s minimum clip threshold, 200 ms trailing-audio tail on release/stop (no clipped
+//!   final syllable), and ~2.5 s trailing-silence stop in hands-free mode.
+//! - Uses per-session `DictationStopSignal` created synchronously before spawning async work
+//!   so rapid Right-`⌥` taps can never race or overwrite a stop signal.
 //! - Auto-pastes via `NSPasteboard` + synthetic `⌘V` (with clipboard fallback if Accessibility
 //!   is not yet granted). NEVER logs dictated text!
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -26,29 +27,46 @@ use crate::audio::{self, DictationTap};
 use crate::macos_window;
 use crate::private_server::{self, DictateRequest};
 use crate::settings;
-use crate::state::{AppState, DictationLevelPayload, DictationRecord, DictationStatePayload};
+use crate::state::{
+    AppState, DictationLevelPayload, DictationRecord, DictationStatePayload, DictationStopSignal,
+};
 use crate::tray;
 
 const SAMPLE_RATE: u32 = 16_000;
 const BYTES_PER_SEC: usize = 32_000; // 16 kHz mono Int16 LE
-const MIN_CLIP_BYTES: usize = 9_600; // 0.3 s minimum before hitting server
+const MIN_CLIP_BYTES: usize = 7_040; // 0.22 s minimum before hitting server
 const MAX_CLIP_BYTES: usize = 90 * BYTES_PER_SEC; // 90 s safety cap
 const MAX_RECORD_SECS: u64 = 90;
+const TAIL_DRAIN_MS: u64 = 200; // keep capturing briefly after stop so final syllable never clips
 const HANDS_FREE_SILENCE_STOP_MS: u64 = 2_500;
 const SPEECH_RMS_THRESHOLD: f32 = 0.025;
 const AUTO_HIDE_DELAY_MS: u64 = 1_400;
+const COPIED_HIDE_DELAY_MS: u64 = 3_200;
 
 /// RAII guard guaranteeing `dictation_tap.end()` ALWAYS executes on exit, cancel, timeout, or panic.
 struct DictationTapGuard {
     tap: Arc<DictationTap>,
     state: Arc<AppState>,
+    session_id: u64,
 }
 
 impl Drop for DictationTapGuard {
     fn drop(&mut self) {
         self.tap.end();
-        let _ = self.state.dictation_cancel.lock().take();
+        clear_session_handles(&self.state, self.session_id);
         tray::sync_tray(&self.state.app_handle);
+    }
+}
+
+fn clear_session_handles(state: &Arc<AppState>, session_id: u64) {
+    let mut c = state.dictation_cancel.lock();
+    if c.as_ref().map(|(id, _)| *id) == Some(session_id) {
+        *c = None;
+    }
+    drop(c);
+    let mut s = state.dictation_stop.lock();
+    if s.as_ref().map(|sig| sig.session_id) == Some(session_id) {
+        *s = None;
     }
 }
 
@@ -61,19 +79,18 @@ fn emit_state(
     text: Option<String>,
     error: Option<String>,
 ) {
+    let payload = DictationStatePayload {
+        phase: phase.to_string(),
+        mode: mode.to_string(),
+        trigger: trigger.to_string(),
+        during_meeting,
+        text,
+        error,
+        accessibility_trusted: macos_window::is_accessibility_trusted(),
+    };
     state.set_dictation_phase(phase);
-    state.emit_dictation(
-        "dictation:state",
-        DictationStatePayload {
-            phase: phase.to_string(),
-            mode: mode.to_string(),
-            trigger: trigger.to_string(),
-            during_meeting,
-            text,
-            error,
-            accessibility_trusted: macos_window::is_accessibility_trusted(),
-        },
-    );
+    state.set_dictation_last_state(payload.clone());
+    state.emit_dictation("dictation:state", payload);
     tray::sync_tray(&state.app_handle);
 }
 
@@ -95,43 +112,81 @@ fn compute_rms_level(pcm: &[u8]) -> f32 {
     (rms * 4.5).clamp(0.0, 1.0)
 }
 
+fn can_start_from_phase(phase: &str) -> bool {
+    matches!(phase, "idle" | "pasted" | "copied" | "error")
+}
+
 /// Entry point invoked by the zero-TCC Right-Option PTT monitor in `macos_window.rs`.
+/// Creates the per-session stop handle synchronously on press so fast releases never race.
 pub fn on_ptt_change(state: Arc<AppState>, held: bool) {
     if !settings::read_dictation_enabled() {
+        if !held {
+            state.dictation_ptt_active.store(false, Ordering::Release);
+            state
+                .dictation_ptt_restart_queued
+                .store(false, Ordering::Release);
+        }
         return;
     }
     let trigger = settings::read_dictation_trigger();
     if trigger == "hotkey" {
+        if !held {
+            state.dictation_ptt_active.store(false, Ordering::Release);
+            state
+                .dictation_ptt_restart_queued
+                .store(false, Ordering::Release);
+        }
         return;
     }
+
+    let phase = state.current_dictation_phase();
+    tracing::info!(held, %phase, trigger = "right_option", "dictation ptt edge");
+
     if held {
-        state.dictation_ptt_active.store(true, std::sync::atomic::Ordering::Release);
-        let phase = state.current_dictation_phase();
-        if phase == "idle" || phase == "pasted" || phase == "copied" || phase == "error" {
-            let st = Arc::clone(&state);
-            tauri::async_runtime::spawn(async move {
-                let _ = start_dictation(st, None, "right_option").await;
-            });
+        state.dictation_ptt_active.store(true, Ordering::Release);
+        if can_start_from_phase(&phase) {
+            state
+                .dictation_ptt_restart_queued
+                .store(false, Ordering::Release);
+            let _ = start_dictation_sync(&state, None, "right_option");
+        } else if phase == "polishing" {
+            // Do not swallow a fresh hold pressed while the previous clip is polishing.
+            state
+                .dictation_ptt_restart_queued
+                .store(true, Ordering::Release);
         }
-    } else if state
-        .dictation_ptt_active
-        .swap(false, std::sync::atomic::Ordering::AcqRel)
-    {
-        request_stop(&state);
+    } else {
+        state
+            .dictation_ptt_restart_queued
+            .store(false, Ordering::Release);
+        let was_active = state.dictation_ptt_active.swap(false, Ordering::AcqRel);
+        if was_active && phase == "listening" {
+            request_stop(&state);
+        } else if was_active {
+            // If a listening session registered between reading `phase` and clearing `ptt_active`, stop it.
+            if state.current_dictation_phase() == "listening" {
+                request_stop(&state);
+            }
+        }
     }
 }
 
 pub fn request_stop(state: &Arc<AppState>) {
-    STOP_REQUESTED.store(true, Ordering::Release);
-    state.dictation_stop_notify.notify_waiters();
+    if let Some(sig) = state.dictation_stop.lock().as_ref().cloned() {
+        sig.request_stop();
+    }
 }
 
 pub fn request_cancel(state: &Arc<AppState>) {
-    STOP_REQUESTED.store(true, Ordering::Release);
-    if let Some(tok) = state.dictation_cancel.lock().take() {
+    state
+        .dictation_ptt_restart_queued
+        .store(false, Ordering::Release);
+    if let Some((_, tok)) = state.dictation_cancel.lock().take() {
         tok.cancel();
     }
-    state.dictation_stop_notify.notify_waiters();
+    if let Some(sig) = state.dictation_stop.lock().take() {
+        sig.request_stop();
+    }
     state.dictation_tap.end();
     macos_window::hide_dictation_pill(&state.app_handle);
     emit_state(
@@ -143,6 +198,19 @@ pub fn request_cancel(state: &Arc<AppState>) {
         None,
         None,
     );
+}
+
+fn maybe_start_queued_ptt(state: &Arc<AppState>) {
+    if state
+        .dictation_ptt_restart_queued
+        .swap(false, Ordering::AcqRel)
+        && state.dictation_ptt_active.load(Ordering::Acquire)
+        && settings::read_dictation_enabled()
+        && settings::read_dictation_trigger() != "hotkey"
+    {
+        tracing::info!(trigger = "right_option", "starting queued dictation ptt hold");
+        let _ = start_dictation_sync(state, None, "right_option");
+    }
 }
 
 pub async fn toggle_dictation(
@@ -160,28 +228,26 @@ pub async fn toggle_dictation(
         }
         "polishing" => Ok("polishing".to_string()),
         _ => {
-            start_dictation(state, mode_override, trigger).await?;
+            start_dictation_sync(&state, mode_override, trigger)?;
             Ok("listening".to_string())
         }
     }
 }
 
-pub async fn start_dictation(
-    state: Arc<AppState>,
+/// Atomically claim the listening slot, install the per-session cancel/stop signals,
+/// show the floating pill, emit `listening`, and spawn `run_session`.
+pub fn start_dictation_sync(
+    state: &Arc<AppState>,
     mode_override: Option<String>,
     trigger: &'static str,
 ) -> Result<(), String> {
     if !settings::read_dictation_enabled() {
         return Err("Dictation is disabled".into());
     }
-    let phase = state.current_dictation_phase();
-    if phase == "listening" || phase == "polishing" {
-        return Ok(());
-    }
     let (server_url, server_token) = settings::read_server_config();
     if server_url.trim().is_empty() {
         emit_state(
-            &state,
+            state,
             "error",
             &settings::read_dictation_mode(),
             trigger,
@@ -192,6 +258,20 @@ pub async fn start_dictation(
         return Err("Private GPU Server URL not configured".into());
     }
 
+    let (session_id, cancel, stop_signal) = {
+        let mut phase_w = state.dictation_phase.write();
+        if !can_start_from_phase(phase_w.as_str()) {
+            return Ok(());
+        }
+        let session_id = state.next_dictation_session_id();
+        let cancel = CancellationToken::new();
+        let stop_signal = DictationStopSignal::new(session_id);
+        *phase_w = "listening".to_string();
+        *state.dictation_cancel.lock() = Some((session_id, cancel.clone()));
+        *state.dictation_stop.lock() = Some(stop_signal.clone());
+        (session_id, cancel, stop_signal)
+    };
+
     let mode = mode_override
         .as_deref()
         .map(settings::normalize_dictation_mode)
@@ -200,21 +280,19 @@ pub async fn start_dictation(
     let during_meeting = state.current().is_some();
     let front_app = macos_window::frontmost_app();
 
-    let cancel = CancellationToken::new();
-    STOP_REQUESTED.store(false, Ordering::Release);
-    *state.dictation_cancel.lock() = Some(cancel.clone());
-    // Clear any stale stop notifications before launching.
-    let stop_notify = Arc::clone(&state.dictation_stop_notify);
+    tracing::info!(session_id, trigger, %mode, during_meeting, "dictation started");
 
+    // Always order pill front BEFORE emitting listening state.
     macos_window::show_dictation_pill(&state.app_handle);
-    emit_state(&state, "listening", &mode, trigger, during_meeting, None, None);
+    emit_state(state, "listening", &mode, trigger, during_meeting, None, None);
 
-    let st = Arc::clone(&state);
+    let st = Arc::clone(state);
     tauri::async_runtime::spawn(async move {
         let res = run_session(
             st.clone(),
+            session_id,
             cancel,
-            stop_notify,
+            stop_signal,
             mode.clone(),
             trigger,
             during_meeting,
@@ -224,10 +302,14 @@ pub async fn start_dictation(
         )
         .await;
         if let Err(err) = res {
-            tracing::warn!(%err, mode, during_meeting, "dictation session failed");
+            tracing::warn!(session_id, trigger, %err, %mode, during_meeting, "dictation session failed");
+            clear_session_handles(&st, session_id);
             emit_state(&st, "error", &mode, trigger, during_meeting, None, Some(err));
+            maybe_start_queued_ptt(&st);
             tokio::time::sleep(Duration::from_millis(AUTO_HIDE_DELAY_MS + 400)).await;
-            if st.current_dictation_phase() == "error" {
+            if st.current_dictation_session_id() == session_id
+                && st.current_dictation_phase() == "error"
+            {
                 macos_window::hide_dictation_pill(&st.app_handle);
                 emit_state(&st, "idle", &mode, trigger, st.current().is_some(), None, None);
             }
@@ -240,8 +322,9 @@ pub async fn start_dictation(
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     state: Arc<AppState>,
+    session_id: u64,
     cancel: CancellationToken,
-    stop_notify: Arc<tokio::sync::Notify>,
+    stop_signal: DictationStopSignal,
     mode: String,
     trigger: &'static str,
     during_meeting: bool,
@@ -270,6 +353,7 @@ async fn run_session(
         _tap_guard = Some(DictationTapGuard {
             tap,
             state: Arc::clone(&state),
+            session_id,
         });
     } else {
         let sidecar_cancel = cancel.child_token();
@@ -288,32 +372,48 @@ async fn run_session(
     let mut silence_tick = tokio::time::interval(Duration::from_millis(200));
     silence_tick.tick().await;
     let max_deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_RECORD_SECS);
-    let stop_fut = stop_notify.notified();
+    let stop_fut = stop_signal.notify.notified();
     tokio::pin!(stop_fut);
     stop_fut.as_mut().enable();
 
+    let mut draining_until: Option<tokio::time::Instant> = None;
     let mut cancelled = false;
     loop {
         if cancel.is_cancelled() {
             cancelled = true;
             break;
         }
-        if STOP_REQUESTED.load(Ordering::Acquire) || pcm.len() >= MAX_CLIP_BYTES {
+        if pcm.len() >= MAX_CLIP_BYTES {
             break;
+        }
+        if draining_until.is_none() && stop_signal.is_stopped() {
+            draining_until = Some(tokio::time::Instant::now() + Duration::from_millis(TAIL_DRAIN_MS));
         }
         tokio::select! {
             _ = cancel.cancelled() => {
                 cancelled = true;
                 break;
             }
-            _ = &mut stop_fut => {
+            _ = &mut stop_fut, if draining_until.is_none() => {
+                draining_until = Some(tokio::time::Instant::now() + Duration::from_millis(TAIL_DRAIN_MS));
+            }
+            _ = async {
+                match draining_until {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 break;
             }
             _ = tokio::time::sleep_until(max_deadline) => {
                 break;
             }
             _ = silence_tick.tick() => {
-                if is_hands_free && saw_speech && last_speech_at.elapsed() >= Duration::from_millis(HANDS_FREE_SILENCE_STOP_MS) {
+                if draining_until.is_none()
+                    && is_hands_free
+                    && saw_speech
+                    && last_speech_at.elapsed() >= Duration::from_millis(HANDS_FREE_SILENCE_STOP_MS)
+                {
                     break;
                 }
             }
@@ -361,7 +461,7 @@ async fn run_session(
         }
     }
 
-    // Release mid-meeting ch0 suppression & stop idle mic-only sidecar IMMEDIATELY.
+    // Release mid-meeting ch0 suppression & stop idle mic-only sidecar IMMEDIATELY after tail drain.
     drop(_tap_guard);
     if let Some(ctrl) = idle_ctrl {
         let _ = tokio::time::timeout(
@@ -373,20 +473,40 @@ async fn run_session(
     if let Some(sc) = sidecar_cancel_guard {
         sc.cancel();
     }
-    let _ = state.dictation_cancel.lock().take();
+    clear_session_handles(&state, session_id);
 
     state.emit_dictation("dictation:level", DictationLevelPayload { level: 0.0 });
 
+    let duration_ms = ((pcm.len() as f64 / BYTES_PER_SEC as f64) * 1000.0).round() as i64;
     if cancelled {
+        tracing::info!(
+            session_id,
+            trigger,
+            duration_ms,
+            bytes = pcm.len(),
+            during_meeting,
+            reason = "cancelled",
+            "dictation ended"
+        );
         macos_window::hide_dictation_pill(&state.app_handle);
         emit_state(&state, "idle", &mode, trigger, state.current().is_some(), None, None);
         return Ok(());
     }
 
-    let duration_ms = ((pcm.len() as f64 / BYTES_PER_SEC as f64) * 1000.0).round() as i64;
     if pcm.len() < MIN_CLIP_BYTES {
+        tracing::info!(
+            session_id,
+            trigger,
+            duration_ms,
+            bytes = pcm.len(),
+            min_bytes = MIN_CLIP_BYTES,
+            during_meeting,
+            reason = "too_short",
+            "dictation ended"
+        );
         macos_window::hide_dictation_pill(&state.app_handle);
         emit_state(&state, "idle", &mode, trigger, state.current().is_some(), None, None);
+        maybe_start_queued_ptt(&state);
         return Ok(());
     }
 
@@ -433,8 +553,20 @@ async fn run_session(
         return Err(err_msg);
     }
     if final_text.is_empty() {
+        tracing::info!(
+            session_id,
+            trigger,
+            duration_ms,
+            bytes = pcm.len(),
+            latency_ms,
+            during_meeting,
+            reason = "empty_text",
+            stt_engine = %resp.stt_engine,
+            "dictation ended"
+        );
         macos_window::hide_dictation_pill(&state.app_handle);
         emit_state(&state, "idle", &mode, trigger, state.current().is_some(), None, None);
+        maybe_start_queued_ptt(&state);
         return Ok(());
     }
 
@@ -468,10 +600,13 @@ async fn run_session(
 
     // Never log dictated text — metadata only.
     tracing::info!(
+        session_id,
+        trigger,
         mode = %rec.mode,
         server_mode = %resp.mode,
         llm_used = resp.llm_used,
         duration_ms = rec.duration_ms,
+        bytes = pcm.len(),
         latency_ms = rec.latency_ms,
         total_ms = t_start.elapsed().as_millis() as u64,
         pasted = rec.pasted,
@@ -496,8 +631,17 @@ async fn run_session(
         None,
     );
 
-    tokio::time::sleep(Duration::from_millis(AUTO_HIDE_DELAY_MS)).await;
-    if state.current_dictation_phase() == end_phase {
+    maybe_start_queued_ptt(&state);
+
+    let hide_delay = if pasted {
+        AUTO_HIDE_DELAY_MS
+    } else {
+        COPIED_HIDE_DELAY_MS
+    };
+    tokio::time::sleep(Duration::from_millis(hide_delay)).await;
+    if state.current_dictation_session_id() == session_id
+        && state.current_dictation_phase() == end_phase
+    {
         macos_window::hide_dictation_pill(&state.app_handle);
         emit_state(&state, "idle", &mode, trigger, state.current().is_some(), None, None);
     }
@@ -545,5 +689,16 @@ mod tests {
         }
         let lvl = compute_rms_level(&loud);
         assert!(lvl > 0.5 && lvl <= 1.0, "expected loud rms in (0.5, 1.0], got {lvl}");
+    }
+
+    #[test]
+    fn stop_signals_are_isolated_per_session() {
+        let s1 = DictationStopSignal::new(1);
+        let s2 = DictationStopSignal::new(2);
+        assert!(!s1.is_stopped());
+        assert!(!s2.is_stopped());
+        s1.request_stop();
+        assert!(s1.is_stopped());
+        assert!(!s2.is_stopped());
     }
 }

@@ -8,7 +8,7 @@ use tauri::State;
 use crate::dictation;
 use crate::macos_window;
 use crate::settings::{self, DictationSettingsPatch, SettingsView};
-use crate::state::{AppState, DictationRecord};
+use crate::state::{AppState, DictationRecord, DictationStatePayload};
 
 pub fn toggle_dictation_from_tray(state: &Arc<AppState>) {
     let st = Arc::clone(state);
@@ -38,6 +38,13 @@ pub async fn set_dictation_settings(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     settings::settings_view().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_dictation_state(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DictationStatePayload, String> {
+    Ok(state.current_dictation_state())
 }
 
 #[tauri::command]

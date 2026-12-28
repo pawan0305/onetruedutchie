@@ -785,6 +785,34 @@ impl MeetingHandle {
     }
 }
 
+/// Per-session stop signal for Dutchie Flow dictation so a release/stop from one
+/// session can never race with or leak into a subsequent session.
+#[derive(Clone)]
+pub struct DictationStopSignal {
+    pub session_id: u64,
+    stop: Arc<AtomicBool>,
+    pub notify: Arc<Notify>,
+}
+
+impl DictationStopSignal {
+    pub fn new(session_id: u64) -> Self {
+        Self {
+            session_id,
+            stop: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
 pub struct AppState {
     pub app_handle: AppHandle,
     pub data_dir: PathBuf,
@@ -803,9 +831,12 @@ pub struct AppState {
     pub speaker_undo: Mutex<Option<SpeakerUndoEntry>>,
     pub dictation_tap: Arc<DictationTap>,
     pub dictation_phase: RwLock<String>,
-    pub dictation_cancel: Mutex<Option<CancellationToken>>,
-    pub dictation_stop_notify: Arc<Notify>,
+    pub dictation_last_state: RwLock<Option<DictationStatePayload>>,
+    pub dictation_session_seq: std::sync::atomic::AtomicU64,
+    pub dictation_cancel: Mutex<Option<(u64, CancellationToken)>>,
+    pub dictation_stop: Mutex<Option<DictationStopSignal>>,
     pub dictation_ptt_active: AtomicBool,
+    pub dictation_ptt_restart_queued: AtomicBool,
     #[allow(dead_code)]
     pub last_pre_brief_id: Mutex<Option<String>>,
     inner: RwLock<Inner>,
@@ -852,9 +883,12 @@ impl AppState {
             speaker_undo: Mutex::new(None),
             dictation_tap: DictationTap::new(),
             dictation_phase: RwLock::new("idle".to_string()),
+            dictation_last_state: RwLock::new(None),
+            dictation_session_seq: std::sync::atomic::AtomicU64::new(0),
             dictation_cancel: Mutex::new(None),
-            dictation_stop_notify: Arc::new(Notify::new()),
+            dictation_stop: Mutex::new(None),
             dictation_ptt_active: AtomicBool::new(false),
+            dictation_ptt_restart_queued: AtomicBool::new(false),
             last_pre_brief_id: Mutex::new(None),
             inner: RwLock::new(Inner::default()),
         }
@@ -882,6 +916,35 @@ impl AppState {
 
     pub fn set_dictation_phase(&self, phase: &str) {
         *self.dictation_phase.write() = phase.to_string();
+    }
+
+    pub fn next_dictation_session_id(&self) -> u64 {
+        self.dictation_session_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn current_dictation_session_id(&self) -> u64 {
+        self.dictation_session_seq.load(Ordering::Acquire)
+    }
+
+    pub fn set_dictation_last_state(&self, payload: DictationStatePayload) {
+        *self.dictation_last_state.write() = Some(payload);
+    }
+
+    pub fn current_dictation_state(&self) -> DictationStatePayload {
+        if let Some(mut s) = self.dictation_last_state.read().clone() {
+            s.during_meeting = self.current().is_some();
+            s.accessibility_trusted = crate::macos_window::is_accessibility_trusted();
+            return s;
+        }
+        DictationStatePayload {
+            phase: self.current_dictation_phase(),
+            mode: settings::read_dictation_mode(),
+            trigger: settings::read_dictation_trigger(),
+            during_meeting: self.current().is_some(),
+            text: None,
+            error: None,
+            accessibility_trusted: crate::macos_window::is_accessibility_trusted(),
+        }
     }
 
     pub fn is_overlay_rescue_open(&self) -> bool {
@@ -924,8 +987,12 @@ impl AppState {
             handle.cancel.cancel();
         }
         self.preempt_polish();
-        if let Some(tok) = self.dictation_cancel.lock().take() {
+        self.dictation_ptt_restart_queued.store(false, Ordering::Release);
+        if let Some((_, tok)) = self.dictation_cancel.lock().take() {
             tok.cancel();
+        }
+        if let Some(sig) = self.dictation_stop.lock().take() {
+            sig.request_stop();
         }
     }
 
@@ -978,8 +1045,12 @@ impl AppState {
         inner.call_detected = false;
         drop(inner);
         self.preempt_polish();
-        if let Some(tok) = self.dictation_cancel.lock().take() {
+        self.dictation_ptt_restart_queued.store(false, Ordering::Release);
+        if let Some((_, tok)) = self.dictation_cancel.lock().take() {
             tok.cancel();
+        }
+        if let Some(sig) = self.dictation_stop.lock().take() {
+            sig.request_stop();
         }
     }
 

@@ -481,6 +481,8 @@ export const api = {
     invoke<{ phase: string }>("toggle_dictation", { mode }),
   stopDictation: () => invoke<void>("stop_dictation"),
   cancelDictation: () => invoke<void>("cancel_dictation"),
+  getDictationState: () =>
+    invoke<DictationStatePayload>("get_dictation_state"),
   listDictations: (limit?: number) =>
     invoke<DictationRecord[]>("list_dictations", { limit }),
   copyDictation: (id: string) => invoke<string>("copy_dictation", { id }),

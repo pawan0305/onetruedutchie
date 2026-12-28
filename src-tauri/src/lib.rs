@@ -174,7 +174,7 @@ pub fn run() {
             .with_env_filter(env_filter)
             .try_init();
     }
-    tracing::info!("OneTrueDutchie v2.2.0 starting");
+    tracing::info!("OneTrueDutchie v2.2.1 starting");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -368,6 +368,7 @@ pub fn run() {
             commands::agent::build_context_pack,
             // v2.2 Dutchie Flow (system-wide dictation)
             commands::dictation::set_dictation_settings,
+            commands::dictation::get_dictation_state,
             commands::dictation::get_accessibility_status,
             commands::dictation::request_accessibility_access,
             commands::dictation::open_accessibility_settings,
@@ -393,8 +394,11 @@ pub fn run() {
                     handle.cancel.cancel();
                 }
                 state.preempt_polish();
-                if let Some(tok) = state.dictation_cancel.lock().take() {
+                if let Some((_, tok)) = state.dictation_cancel.lock().take() {
                     tok.cancel();
+                }
+                if let Some(sig) = state.dictation_stop.lock().take() {
+                    sig.request_stop();
                 }
                 state.dictation_tap.end();
                 if let Some(tok) = state.mcp_cancel.lock().take() {

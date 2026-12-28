@@ -1034,6 +1034,7 @@ pub fn show_dictation_pill(app: &AppHandle) {
     const PILL_BOTTOM_MARGIN: f64 = 84.0;
 
     let Some(win) = app.get_webview_window("dictation") else {
+        tracing::warn!("dictation pill window not found");
         return;
     };
     if let Some(mon) = target_monitor_for_cursor(app) {
@@ -1043,6 +1044,7 @@ pub fn show_dictation_pill(app: &AppHandle) {
         let _ = win.set_size(LogicalSize::new(PILL_W, PILL_H));
     }
     let _ = win.set_focusable(false);
+    let _ = win.show();
 
     #[cfg(target_os = "macos")]
     {
@@ -1069,6 +1071,7 @@ pub fn show_dictation_pill(app: &AppHandle) {
                 ns_win.setHasShadow(false);
                 ns_win.setMovableByWindowBackground(false);
                 ns_win.setAnimationBehavior(NSWindowAnimationBehavior::None);
+                ns_win.setAlphaValue(1.0);
                 ns_win.setIgnoresMouseEvents(true);
                 ns_win.setSharingType(NSWindowSharingType(0)); // Always hidden from screen shares.
                 ns_win.orderFrontRegardless();
@@ -1092,9 +1095,10 @@ pub fn hide_dictation_pill(app: &AppHandle) {
     hide_overlay(&win);
 }
 
-/// Zero-TCC Right-Option push-to-talk monitor (`kVK_RightOption = 61` / `NX_DEVICERALTKEYMASK = 0x40`).
-/// Ignores chords containing Cmd/Ctrl/Shift and requires a 150 ms hold before firing (prevents
-/// false triggers when typing accented EU/Dutch characters) with a snappy 60 ms release debounce.
+/// Zero-TCC Right-Option push-to-talk monitor (`kVK_RightOption = 61` / `NX_DEVICERALTKEYMASK = 0x40`)
+/// reading hardware state via `kCGEventSourceStateHIDSystemState (1)`.
+/// Ignores chords containing Cmd/Ctrl/Shift and requires a 70 ms hold before firing (cuts start-clip
+/// while still ignoring stray quick taps) with a snappy 50 ms release debounce.
 #[cfg(target_os = "macos")]
 pub fn spawn_dictation_ptt_monitor(
     _state: Arc<AppState>,
@@ -1102,12 +1106,12 @@ pub fn spawn_dictation_ptt_monitor(
 ) {
     use std::time::Instant;
 
-    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
     const K_VK_RIGHT_OPTION: u16 = 61; // kVK_RightOption (0x3D)
     const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
     const CHORD_MASKS: u64 = 0x0010_0000 | 0x0004_0000 | 0x0002_0000; // Cmd | Ctrl | Shift
-    const HOLD_DEBOUNCE: Duration = Duration::from_millis(180);
-    const RELEASE_DEBOUNCE: Duration = Duration::from_millis(60);
+    const HOLD_DEBOUNCE: Duration = Duration::from_millis(70);
+    const RELEASE_DEBOUNCE: Duration = Duration::from_millis(50);
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -1121,16 +1125,14 @@ pub fn spawn_dictation_ptt_monitor(
         let mut up_since: Option<Instant> = None;
 
         loop {
-            let ptt_enabled = settings::settings_view()
-                .map(|v| {
-                    v.dictation_enabled
-                        && matches!(v.dictation_trigger.as_str(), "right_option" | "both")
-                })
-                .unwrap_or(false);
+            let enabled = settings::read_dictation_enabled();
+            let trigger = settings::read_dictation_trigger();
+            let ptt_enabled = enabled && matches!(trigger.as_str(), "right_option" | "both");
 
             if !ptt_enabled {
                 if active {
                     active = false;
+                    tracing::info!(held = false, "dictation right-option edge");
                     on_change(false);
                 }
                 down_since = None;
@@ -1139,10 +1141,10 @@ pub fn spawn_dictation_ptt_monitor(
                 continue;
             }
 
-            // SAFETY: Pure read-only CoreGraphics key/modifier queries (zero TCC required).
-            let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION) };
+            // SAFETY: Pure read-only CoreGraphics hardware HID key/modifier queries (zero TCC required).
+            let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) };
             let r_key = unsafe {
-                CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_VK_RIGHT_OPTION)
+                CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, K_VK_RIGHT_OPTION)
             };
             let has_chord = (flags & CHORD_MASKS) != 0;
             let raw_down = (r_key || (flags & NX_DEVICERALTKEYMASK) != 0) && !has_chord;
@@ -1153,6 +1155,7 @@ pub fn spawn_dictation_ptt_monitor(
                     let start = *down_since.get_or_insert_with(Instant::now);
                     if start.elapsed() >= HOLD_DEBOUNCE {
                         active = true;
+                        tracing::info!(held = true, "dictation right-option edge");
                         on_change(true);
                     }
                 }
@@ -1162,12 +1165,13 @@ pub fn spawn_dictation_ptt_monitor(
                     let start = *up_since.get_or_insert_with(Instant::now);
                     if start.elapsed() >= RELEASE_DEBOUNCE {
                         active = false;
+                        tracing::info!(held = false, "dictation right-option edge");
                         on_change(false);
                     }
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
 }

@@ -75,6 +75,25 @@ body,
   border-color: rgba(229, 169, 59, 0.52);
 }
 
+.flow-pill.with-hint {
+  height: 46px;
+  padding: 0 15px;
+}
+
+.flow-copied-stack {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.18;
+  gap: 1px;
+}
+
+.flow-subhint {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #b8c1d1;
+  white-space: nowrap;
+}
+
 .flow-pill.error {
   border-color: rgba(229, 83, 83, 0.56);
 }

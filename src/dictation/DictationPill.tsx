@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { api } from "../lib/tauri";
 import type {
   DictationLevelPayload,
   DictationMode,
@@ -43,6 +44,7 @@ export function DictationPill() {
   useEffect(() => {
     const unsubs: UnlistenFn[] = [];
     let cancelled = false;
+    let sawEvent = false;
     let raf = 0;
 
     const tick = (now: number) => {
@@ -74,6 +76,21 @@ export function DictationPill() {
       }
     };
 
+    const applyState = (next: DictationStatePayload) => {
+      phaseRef.current = next.phase;
+      setState(next);
+      if (next.phase === "listening") {
+        ensureLoop();
+      } else {
+        targetLevelRef.current = 0;
+        if (raf) {
+          window.cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        smoothLevelRef.current = 0;
+      }
+    };
+
     const register = (p: Promise<UnlistenFn>) => {
       p.then((fn) => {
         if (cancelled) fn();
@@ -83,18 +100,8 @@ export function DictationPill() {
 
     register(
       listen<DictationStatePayload>("dictation:state", (e) => {
-        phaseRef.current = e.payload.phase;
-        setState(e.payload);
-        if (e.payload.phase === "listening") {
-          ensureLoop();
-        } else {
-          targetLevelRef.current = 0;
-          if (raf) {
-            window.cancelAnimationFrame(raf);
-            raf = 0;
-          }
-          smoothLevelRef.current = 0;
-        }
+        sawEvent = true;
+        applyState(e.payload);
       }),
     );
 
@@ -105,6 +112,16 @@ export function DictationPill() {
       }),
     );
 
+    // Hydrate current state on first mount so early phase transitions are never missed.
+    api
+      .getDictationState()
+      .then((snap) => {
+        if (!cancelled && !sawEvent && snap) {
+          applyState(snap);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
       if (raf) window.cancelAnimationFrame(raf);
@@ -112,12 +129,13 @@ export function DictationPill() {
     };
   }, []);
 
-  const { phase, mode, during_meeting, text, error } = state;
+  const { phase, mode, during_meeting, text, error, accessibility_trusted } = state;
   const preview = truncate(text, 22);
+  const showAxHint = phase === "copied" && !accessibility_trusted;
 
   return (
     <div className="flow-shell" aria-live="polite" aria-atomic="true">
-      <div className={`flow-pill ${phase}`}>
+      <div className={`flow-pill ${phase}${showAxHint ? " with-hint" : ""}`}>
         {phase === "listening" && (
           <>
             <span className="flow-dot listening" />
@@ -161,7 +179,14 @@ export function DictationPill() {
             <svg className="flow-check copied" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <polyline points="5 12.5 9.5 17 19 7.5" />
             </svg>
-            <span className="flow-label">Copied · ⌘V</span>
+            {showAxHint ? (
+              <div className="flow-copied-stack">
+                <span className="flow-label">Copied · ⌘V</span>
+                <span className="flow-subhint">Grant Accessibility to auto-paste</span>
+              </div>
+            ) : (
+              <span className="flow-label">Copied · ⌘V</span>
+            )}
           </>
         )}
 
